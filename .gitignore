@@ -1,0 +1,45 @@
+.conda/
+.conda-pkgs/
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+.coverage
+htmlcov/
+coverage.xml
+*.egg-info/
+build/
+dist/
+
+# Local secrets and machine-specific settings
+.env
+.env.*
+!.env.example
+config/*.local.*
+config/secrets.*
+
+# Runtime data; project files should be managed in their own repositories
+data/*.db
+data/*.db-*
+logs/*
+!logs/.gitkeep
+downloads/*
+!downloads/.gitkeep
+backups/*
+!backups/.gitkeep
+projects/*
+!projects/.gitkeep
+
+# Frontend dependencies and build output
+node_modules/
+frontend/dist/
+
+# OS noise
+Thumbs.db
+.DS_Store
