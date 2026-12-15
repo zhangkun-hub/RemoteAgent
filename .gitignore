@@ -23,22 +23,29 @@ dist/
 !.env.example
 config/*.local.*
 config/secrets.*
+/secrets/
 
 # Runtime data; project files should be managed in their own repositories
 data/*.db
 data/*.db-*
-logs/*
-!logs/.gitkeep
-downloads/*
-!downloads/.gitkeep
-backups/*
-!backups/.gitkeep
-projects/*
-!projects/.gitkeep
+/logs/
+/downloads/
+/backups/
+/projects/
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+*.bak
 
 # Frontend dependencies and build output
 node_modules/
 frontend/dist/
+
+# IDE state (keep the shared VS Code interpreter settings)
+.idea/
+.vscode/*
+!.vscode/settings.json
 
 # OS noise
 Thumbs.db
