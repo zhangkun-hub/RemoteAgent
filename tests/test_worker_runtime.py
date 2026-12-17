@@ -46,6 +46,39 @@ def make_worker(factory, settings, worker_id, **kwargs):
     )
 
 
+def test_worker_retains_ownership_and_does_not_reclaim_after_supervisor_outage(file_store):
+    _engine, factory = file_store
+    task_id, *_ = add_task(factory)
+
+    class UnavailableAdapter:
+        def execute(self, _task, *, emit, cancellation_requested, process_supervisor):
+            raise SupervisorUnavailable("simulated supervisor outage during execution")
+
+    worker = make_worker(
+        factory,
+        Settings(worker_heartbeat_interval=0.1, worker_stale_after=1),
+        f"retain-{uuid4().hex}",
+        adapter=UnavailableAdapter(),
+    )
+    worker.start()
+    try:
+        assert worker.run_once() is True
+        with factory() as db:
+            assert db.get(Task, task_id).status == "running"
+            record = db.scalar(select(WorkerRecord).where(WorkerRecord.worker_id == worker.worker_id))
+            assert record.current_task_id == task_id
+
+        # A second run_once must not claim a new task and must not crash.
+        assert worker.run_once() is False
+        with factory() as db:
+            assert db.get(Task, task_id).status == "running"
+            record = db.scalar(select(WorkerRecord).where(WorkerRecord.worker_id == worker.worker_id))
+            assert record.current_task_id == task_id
+    finally:
+        worker.stop()
+        worker._shutdown()
+
+
 @pytest.fixture
 def file_store(tmp_path):
     engine = create_engine(

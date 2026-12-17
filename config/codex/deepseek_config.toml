@@ -1,0 +1,12 @@
+# RemoteAgent Codex static template for the DeepSeek provider.
+# Deployed once into data/codex_home_deepseek/config.toml if missing.
+# The API key is NOT stored here; it is read from DEEPSEEK_API_KEY at runtime.
+model = "deepseek-v4-pro"
+model_provider = "deepseek"
+
+[model_providers.deepseek]
+name = "DeepSeek"
+base_url = "https://api.deepseek.com/"
+wire_api = "responses"
+env_key = "DEEPSEEK_API_KEY"
+requires_openai_auth = false

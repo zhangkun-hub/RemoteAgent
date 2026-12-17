@@ -18,6 +18,7 @@ from backend.process.ipc import ExecutionLost, SupervisorClient, SupervisorNotRe
 from backend.process.supervisor import ProcessSupervisor
 from backend.security.redaction import redact_text
 from backend.services.db import transaction
+from backend.services.errors import DomainError
 from backend.services.task_state_machine import TaskStateMachine, append_event
 from backend.settings import Settings
 from backend.storage.models import Task, TaskEvent, Worker as WorkerRecord
@@ -47,6 +48,8 @@ class Worker:
             worker_id=self.worker_id,
             instance_id=str(self.instance_id),
             process_id=os.getpid(),
+            connect_retries=settings.supervisor_ipc_connect_retries,
+            connect_backoff=settings.supervisor_ipc_connect_backoff,
         )
         self._remote_supervisor = isinstance(self.process_supervisor, SupervisorClient)
         self._stop = threading.Event()
@@ -130,6 +133,13 @@ class Worker:
             raise RuntimeError("Worker.start() must be called first")
         if self._remote_supervisor:
             self.process_supervisor.assert_ready()
+        if self._has_owned_task():
+            logger.warning(
+                "Worker still owns an in-flight task; waiting for recovery worker_id=%s instance_id=%s",
+                self.worker_id,
+                self.instance_id,
+            )
+            return False
         with self.session_factory() as db:
             claim = Scheduler(db).claim_next(self.worker_id, self.instance_id)
         if claim is None:
@@ -152,10 +162,32 @@ class Worker:
                     logger.warning("Process Supervisor is not READY; Worker will wait before claiming tasks")
                     self._stop.wait(self.settings.worker_poll_interval)
                     continue
+                except DomainError as exc:
+                    if exc.status_code == 409 and self._has_owned_task():
+                        logger.warning(
+                            "Worker retains task ownership; waiting for Supervisor recovery before claiming "
+                            "worker_id=%s instance_id=%s detail=%s",
+                            self.worker_id,
+                            self.instance_id,
+                            exc.detail,
+                        )
+                        self._stop.wait(self.settings.worker_poll_interval)
+                        continue
+                    raise
                 if not did_work:
                     self._stop.wait(self.settings.worker_poll_interval)
         finally:
             self._shutdown()
+
+    def _has_owned_task(self) -> bool:
+        with self.session_factory() as db:
+            record = db.scalar(
+                select(WorkerRecord).where(
+                    WorkerRecord.worker_id == self.worker_id,
+                    WorkerRecord.instance_id == self.instance_id,
+                )
+            )
+            return record is not None and record.current_task_id is not None
 
     def stop(self) -> None:
         self._stop.set()

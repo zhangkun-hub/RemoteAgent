@@ -272,3 +272,75 @@ def test_timeout_terminates_and_raises(db_factory, tmp_path):
             process_supervisor=supervisor,
         )
     assert supervisor.terminated is True
+
+
+class DrainBlockSupervisor:
+    """stdout reaches EOF after turn.completed; stderr never reaches EOF."""
+
+    def __init__(self):
+        self.argv = None
+        self.stdin = bytearray()
+        self.closed = False
+        self.terminated = False
+        self.stdout = (
+            b'{"type":"thread.started","thread_id":"t-drain"}\n'
+            b'{"type":"turn.started"}\n'
+            b'{"type":"turn.completed","usage":{}}\n'
+        )
+
+    def start(self, command, *, cwd=None, env=None, stdio=False):
+        self.argv = list(command)
+        self.cwd = cwd
+        self.env = env
+        return SimpleNamespace(process_id=1, process_started_at="2026-01-01T00:00:00+00:00")
+
+    def write_stdin(self, data):
+        self.stdin.extend(data)
+        return {"accepted": True, "pending": 0}
+
+    def flush_stdin(self, timeout=None):
+        return {
+            "flushed": True,
+            "written_bytes": len(self.stdin),
+            "pending_bytes": 0,
+            "closed": self.closed,
+            "error": None,
+        }
+
+    def close_stdin(self):
+        self.closed = True
+
+    def read_output(self, stream, *, after_seq=0, max_bytes=65536):
+        if stream == "stdout":
+            if after_seq >= len(self.stdout):
+                return "stdout", after_seq, b"", True
+            return "stdout", len(self.stdout), self.stdout, True
+        return "stderr", after_seq, b"", False
+
+    def wait(self, managed, *, timeout_seconds=None, cancellation_requested=None, poll_interval=0.1):
+        return SimpleNamespace(state="succeeded", exit_code=0)
+
+    def terminate(self, managed, *, exit_code=1):
+        self.terminated = True
+        return 1
+
+
+def test_eof_drain_timeout_terminates_after_turn_completed(db_factory, tmp_path):
+    root = tmp_path / "proj"
+    root.mkdir()
+    task_id, _u, _s, project_id = seed_codex_task(db_factory, root, timeout=30)
+    adapter = CodexAdapter(
+        db_factory,
+        Settings(codex_output_poll_interval=0.01, codex_output_eof_timeout=0.2),
+        cli_paths=make_cli_paths(tmp_path / "cli"),
+        project_root=tmp_path,
+    )
+    supervisor = DrainBlockSupervisor()
+    with pytest.raises(TaskTimedOut, match="drain"):
+        adapter.execute(
+            TaskInput(task_id, project_id, "codex", "hello", 30),
+            emit=lambda t, c, m: None,
+            cancellation_requested=lambda: False,
+            process_supervisor=supervisor,
+        )
+    assert supervisor.terminated is True

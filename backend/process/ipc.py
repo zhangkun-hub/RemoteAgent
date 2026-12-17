@@ -33,6 +33,33 @@ class OutputOverflowError(SupervisorUnavailable):
     """The Supervisor terminated the Job because output exceeded its quota."""
 
 
+ERROR_FILE_NOT_FOUND = 2
+
+
+def _open_named_pipe(kernel32, name: str, *, retries: int = 3, backoff: float = 0.05):
+    """Open a named pipe, retrying only transient ERROR_FILE_NOT_FOUND (2).
+
+    ``WaitNamedPipeW`` returns ERROR_FILE_NOT_FOUND immediately when no pipe
+    instance exists for the name.  The Supervisor listener re-creates instances
+    one at a time, so a client polling rapidly can observe a brief zero-instance
+    window.  A bounded retry on WinError 2 absorbs that window without masking a
+    Supervisor that has actually died (other errors fail immediately).
+    """
+    for attempt in range(retries + 1):
+        if kernel32.WaitNamedPipeW(name, 1500):
+            handle = kernel32.CreateFileW(name, 0xC0000000, 0, None, 3, 0, None)
+            if handle != ctypes.c_void_p(-1).value:
+                return handle, 0
+            error = kernel32.GetLastError()
+        else:
+            error = kernel32.GetLastError()
+        if error == ERROR_FILE_NOT_FOUND and attempt < retries:
+            time.sleep(backoff)
+            continue
+        return None, error
+    return None, 0
+
+
 def _token_user_sid(token) -> str:
     advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -284,12 +311,16 @@ class SupervisorClient:
         worker_id: str,
         instance_id: str,
         process_id: int,
+        connect_retries: int = 3,
+        connect_backoff: float = 0.05,
     ):
         self.pipe_name = pipe_name
         self.pipe_path = rf"\\.\pipe\{pipe_name}"
         self.worker_id = worker_id
         self.instance_id = instance_id
         self.process_id = process_id
+        self.connect_retries = connect_retries
+        self.connect_backoff = connect_backoff
         self.execution_id: str | None = None
         self.job_id: str | None = None
 
@@ -315,13 +346,14 @@ class SupervisorClient:
         kernel32.WriteFile.restype = wintypes.BOOL
         kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
         name = f"\\\\.\\pipe\\{self.pipe_name}"
-        if not kernel32.WaitNamedPipeW(name, 1500):
-            error = ctypes.get_last_error()
+        handle, error = _open_named_pipe(
+            kernel32,
+            name,
+            retries=self.connect_retries,
+            backoff=self.connect_backoff,
+        )
+        if handle is None:
             raise SupervisorUnavailable(f"Process Supervisor pipe is unavailable (WinError {error})")
-        handle = kernel32.CreateFileW(name, 0xC0000000, 0, None, 3, 0, None)
-        if handle == ctypes.c_void_p(-1).value:
-            error = ctypes.get_last_error()
-            raise SupervisorUnavailable(f"Could not connect to Process Supervisor (WinError {error})")
         try:
             request = {
                 "operation": command,

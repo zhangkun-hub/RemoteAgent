@@ -21,6 +21,7 @@ from backend.adapters.codex_cli import (
     build_argv,
     build_env,
 )
+from backend.adapters.codex_provider import build_provider_env, resolve_provider
 from backend.adapters.codex_jsonl import (
     CodexEvent,
     CodexJsonlError,
@@ -52,13 +53,7 @@ class CodexAdapter:
     ):
         self.session_factory = session_factory
         self.settings = settings
-        self.cli_paths = cli_paths or CodexCliPaths(
-            node_exe=settings.codex_node_exe,
-            js_entry=settings.codex_js_entry,
-            codex_home=settings.codex_home,
-            expected_version=settings.codex_expected_version,
-            config_template=settings.codex_config_template,
-        )
+        self.cli_paths = cli_paths
         self.sandbox = sandbox or settings.codex_sandbox
         self.project_root = project_root
 
@@ -72,22 +67,30 @@ class CodexAdapter:
     ) -> AdapterResult:
         if self.sandbox not in SAFE_SANDBOX_MODES:
             raise CodexCliError(f"Refusing unsafe Codex sandbox mode: {self.sandbox!r}")
-        self.cli_paths.validate(self.project_root)
-        self.cli_paths.verify_version()
+        spec = resolve_provider(self.settings)
+        paths = self.cli_paths or CodexCliPaths(
+            node_exe=self.settings.codex_node_exe,
+            js_entry=self.settings.codex_js_entry,
+            codex_home=spec.home,
+            expected_version=self.settings.codex_expected_version,
+            config_template=spec.config_template,
+        )
+        paths.validate(self.project_root)
+        paths.verify_version()
 
         working_directory, native_session_id, agent_session_id, session_id, user_id = (
             self._prepare_agent_session(task.id)
         )
         argv = build_argv(
-            self.cli_paths,
+            paths,
             cwd=working_directory,
             sandbox=self.sandbox,
             resume_id=native_session_id,
-            model=self.settings.codex_model,
+            model=spec.model,
             skip_git_repo_check=self.settings.codex_skip_git_repo_check,
         )
         assert_no_forbidden_arguments(argv)
-        env = build_env(self.cli_paths)
+        env = build_env(paths, extra=build_provider_env(self.settings, spec))
 
         emit("task.progress", "Starting Codex CLI", {"agent": "codex", "phase": "start"})
         try:
@@ -119,6 +122,7 @@ class CodexAdapter:
         stdout_eof = False
         stderr_eof = False
         deadline = None if task.timeout_seconds is None else time.monotonic() + task.timeout_seconds
+        eof_deadline = None
 
         try:
             while not (stdout_eof and stderr_eof):
@@ -128,6 +132,15 @@ class CodexAdapter:
                 if deadline is not None and time.monotonic() >= deadline:
                     process_supervisor.terminate(managed)
                     raise TaskTimedOut("Codex execution timed out")
+                if state["turn_completed"]:
+                    if eof_deadline is None:
+                        eof_deadline = time.monotonic() + self.settings.codex_output_eof_timeout
+                    if time.monotonic() >= eof_deadline:
+                        process_supervisor.terminate(managed)
+                        raise TaskTimedOut(
+                            "Codex turn completed but its process tree did not stop within "
+                            "the output drain timeout"
+                        )
 
                 progressed = False
                 if not stdout_eof:

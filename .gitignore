@@ -29,6 +29,7 @@ config/secrets.*
 data/*.db
 data/*.db-*
 data/codex_home/
+data/codex_home_deepseek/
 /logs/
 /downloads/
 /backups/

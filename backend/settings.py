@@ -31,6 +31,8 @@ class Settings(BaseSettings):
     supervisor_spool_global_limit: int = Field(default=1024 * 1024 * 1024, gt=0)
     supervisor_stdin_max_pending: int = Field(default=32, gt=0, le=1000)
     supervisor_stdin_flush_timeout: float = Field(default=30.0, gt=0, le=300)
+    supervisor_ipc_connect_retries: int = Field(default=3, ge=0, le=20)
+    supervisor_ipc_connect_backoff: float = Field(default=0.05, ge=0, le=5)
     supervisor_output_chunk_size: int = Field(default=64 * 1024, ge=1024, le=1024 * 1024)
     codex_node_exe: str = "D:/nodejs/node.exe"
     codex_js_entry: str = "C:/Users/ZhangKun/AppData/Roaming/npm/node_modules/@openai/codex/bin/codex.js"
@@ -42,6 +44,13 @@ class Settings(BaseSettings):
     codex_skip_git_repo_check: bool = False
     codex_jsonl_max_record_bytes: int = Field(default=1_000_000, gt=0)
     codex_output_poll_interval: float = Field(default=0.05, gt=0, le=10)
+    codex_output_eof_timeout: float = Field(default=60.0, gt=0, le=3600)
+    codex_provider: str = "openai"
+    codex_deepseek_home: str = "D:/RemoteAgent/data/codex_home_deepseek"
+    codex_deepseek_config_template: str = "D:/RemoteAgent/config/codex/deepseek_config.toml"
+    codex_deepseek_model: str = "deepseek-v4-pro"
+    codex_proxy_url: str | None = None
+    codex_no_proxy: str = "127.0.0.1,localhost,::1"
 
     model_config = SettingsConfigDict(
         env_prefix="REMOTE_AGENT_",
