@@ -1,0 +1,206 @@
+from datetime import UTC, datetime
+from uuid import uuid4
+
+import pytest
+from alembic import command
+from alembic.config import Config
+from alembic.autogenerate import compare_metadata
+from alembic.migration import MigrationContext
+from sqlalchemy import create_engine, event, inspect, text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import StaticPool
+
+from backend.storage.models import Base, Project, SessionRecord, Task, User, Worker
+from backend.storage.models.base import utc_now
+
+
+PREVIOUS_REVISION = "e663574735dd"
+
+
+def _migrate(engine, revision: str, *, downgrade: bool = False) -> None:
+    config = Config("alembic.ini")
+    config.set_main_option("path_separator", "os")
+    with engine.connect() as connection:
+        config.attributes["connection"] = connection
+        if downgrade:
+            command.downgrade(config, revision)
+        else:
+            command.upgrade(config, revision)
+
+
+def test_worker_schema_migration_and_constraints():
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+
+    @event.listens_for(engine, "connect")
+    def enable_foreign_keys(connection, _record):
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute("PRAGMA busy_timeout=5000")
+
+    try:
+        _migrate(engine, PREVIOUS_REVISION)
+        old_time = datetime.now(UTC).replace(tzinfo=None).isoformat(sep=" ")
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO workers "
+                    "(id, worker_id, status, created_at, updated_at) "
+                    "VALUES (:id, :worker_id, 'stopped', :created_at, :updated_at)"
+                ),
+                {
+                    "id": uuid4().hex,
+                    "worker_id": "legacy-worker",
+                    "created_at": old_time,
+                    "updated_at": old_time,
+                },
+            )
+
+        _migrate(engine, "head")
+        inspector = inspect(engine)
+        assert set(inspector.get_table_names()) == {
+            "users", "user_identities", "projects", "sessions", "agent_sessions",
+            "tasks", "task_events", "approvals", "workers", "alembic_version",
+        }
+        columns = {column["name"]: column for column in inspector.get_columns("workers")}
+        assert {"instance_id", "process_id", "process_started_at"} <= columns.keys()
+        assert columns["instance_id"]["nullable"] is False
+        assert columns["process_id"]["nullable"] is True
+        assert columns["process_started_at"]["nullable"] is True
+        unique_names = {item["name"] for item in inspector.get_unique_constraints("workers")}
+        assert {"uq_workers_instance_id", "uq_workers_current_task_id"} <= unique_names
+        worker_fks = inspector.get_foreign_keys("workers")
+        assert any(
+            fk["referred_table"] == "tasks"
+            and fk["options"].get("ondelete") == "SET NULL"
+            for fk in worker_fks
+        )
+        with engine.connect() as connection:
+            legacy_instance = connection.execute(
+                text("SELECT instance_id FROM workers WHERE worker_id='legacy-worker'")
+            ).scalar_one()
+            assert len(legacy_instance) == 32
+            assert connection.execute(text("PRAGMA foreign_keys")).scalar_one() == 1
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "b71f2c95a4d3"
+            assert not compare_metadata(MigrationContext.configure(connection), Base.metadata)
+
+        # Exercise UUID/UTC ORM round-trip, nullable process data, relationships,
+        # and both unique constraints against the migrated on-disk database.
+        now = utc_now()
+        with Session(engine, expire_on_commit=False) as db:
+            user = User(username="migration-user", display_name="Migration", status="active")
+            project = Project(
+                owner=user,
+                name="migration-project",
+                root_path="D:/RemoteAgent/projects/migration-project",
+                project_type="managed",
+                status="active",
+            )
+            remote_session = SessionRecord(user=user, project=project, title="test", status="active")
+            task = Task(
+                session=remote_session,
+                project=project,
+                user=user,
+                task_type="agent_task",
+                description="schema migration test",
+                status="queued",
+                priority=5,
+            )
+            second_task = Task(
+                session=remote_session,
+                project=project,
+                user=user,
+                task_type="agent_task",
+                description="second schema migration test",
+                status="queued",
+                priority=5,
+            )
+            db.add_all([user, project, remote_session, task, second_task])
+            db.flush()
+            task_id = task.id
+            second_task_id = second_task.id
+            first_instance_id = uuid4()
+            first = Worker(
+                worker_id="worker-a",
+                instance_id=first_instance_id,
+                process_id=4321,
+                process_started_at=now,
+                status="running",
+                current_task=task,
+                started_at=now,
+            )
+            second = Worker(
+                worker_id="worker-b", instance_id=uuid4(), status="idle"
+            )
+            third = Worker(
+                worker_id="worker-c", instance_id=uuid4(), status="idle"
+            )
+            db.add_all([first, second, third])
+            db.commit()
+            assert first.instance_id == first_instance_id
+            assert first.process_started_at == now
+            assert second.process_id is None and second.process_started_at is None
+            assert first.current_task.id == task_id
+            assert task.workers[0].worker_id == "worker-a"
+            third.current_task_id = second_task_id
+            db.commit()
+
+            duplicate_instance = Worker(
+                worker_id="worker-duplicate-instance",
+                instance_id=first_instance_id,
+                status="idle",
+            )
+            db.add(duplicate_instance)
+            with pytest.raises(IntegrityError):
+                db.commit()
+            db.rollback()
+
+            duplicate_task = Worker(
+                worker_id="worker-duplicate-task",
+                instance_id=uuid4(),
+                status="running",
+                current_task_id=task_id,
+            )
+            db.add(duplicate_task)
+            with pytest.raises(IntegrityError):
+                db.commit()
+            db.rollback()
+
+            # Multiple NULL task references are legal; releasing ownership makes
+            # the task available for another worker reference.
+            second = db.query(Worker).filter_by(worker_id="worker-b").one()
+            first = db.query(Worker).filter_by(worker_id="worker-a").one()
+            first.current_task_id = None
+            db.commit()
+            second.current_task_id = task_id
+            db.commit()
+            assert db.query(Worker).filter(Worker.current_task_id.is_(None)).count() >= 1
+            assert db.query(Worker).filter_by(current_task_id=second_task_id).one().worker_id == "worker-c"
+            with pytest.raises(IntegrityError):
+                db.execute(
+                    text("UPDATE workers SET current_task_id=:task_id WHERE worker_id='worker-b'"),
+                    {"task_id": uuid4().hex},
+                )
+                db.commit()
+            db.rollback()
+
+        _migrate(engine, PREVIOUS_REVISION, downgrade=True)
+        downgraded = inspect(engine)
+        downgraded_columns = {column["name"] for column in downgraded.get_columns("workers")}
+        assert not {"instance_id", "process_id", "process_started_at"} & downgraded_columns
+        downgraded_unique_names = {item["name"] for item in downgraded.get_unique_constraints("workers")}
+        assert not {"uq_workers_instance_id", "uq_workers_current_task_id"} & downgraded_unique_names
+        assert {"worker_id", "status", "current_task_id", "last_heartbeat", "started_at"} <= downgraded_columns
+        assert "tasks" in downgraded.get_table_names()
+        _migrate(engine, "head")
+        upgraded_again = inspect(engine)
+        assert {"instance_id", "process_id", "process_started_at"} <= {
+            column["name"] for column in upgraded_again.get_columns("workers")
+        }
+        with engine.connect() as connection:
+            assert not compare_metadata(MigrationContext.configure(connection), Base.metadata)
+    finally:
+        engine.dispose()

@@ -1,0 +1,144 @@
+"""Task creation, querying, cancellation, and event history."""
+
+from __future__ import annotations
+
+from uuid import UUID
+
+from sqlalchemy import select, update
+from sqlalchemy.orm import Session
+
+from backend.services.db import transaction
+from backend.services.errors import DomainError
+from backend.security.redaction import redact_text
+from backend.services.task_state_machine import TaskStateMachine, append_event
+from backend.storage.models import Approval, Project, SessionRecord, Task, TaskEvent, User
+from backend.storage.models.base import utc_now
+
+
+class TaskService:
+    def __init__(self, db: Session):
+        self.db = db
+        self.state_machine = TaskStateMachine(db)
+
+    def create(self, user: User, *, project_id: UUID, session_id: UUID, agent_type: str | None, task_type: str, description: str, priority: int, timeout_seconds: int | None, approval_required: bool = True) -> Task:
+        if user.status != "active":
+            raise DomainError(403, "User is inactive")
+        description = description.strip()
+        if not description:
+            raise DomainError(422, "Task description cannot be empty")
+        if agent_type not in {None, "codex", "claude_code"}:
+            raise DomainError(422, "Unsupported agent_type")
+        with transaction(self.db):
+            self.db.execute(
+                update(Project)
+                .where(Project.id == project_id, Project.owner_id == user.id)
+                .values(updated_at=Project.updated_at)
+            )
+            project = self.db.scalar(select(Project).where(Project.id == project_id, Project.owner_id == user.id))
+            if project is None:
+                raise DomainError(404, "Project not found")
+            session = self.db.scalar(select(SessionRecord).where(SessionRecord.id == session_id, SessionRecord.user_id == user.id))
+            if session is None:
+                raise DomainError(404, "Session not found")
+            if session.project_id != project.id:
+                raise DomainError(409, "Session does not belong to the requested project")
+            if session.status != "active":
+                raise DomainError(409, "Session is closed")
+            if project.status != "active":
+                raise DomainError(409, "Project is inactive")
+            active_project = self.db.execute(update(Project).where(Project.id == project.id, Project.status == "active").values(updated_at=Project.updated_at))
+            active_session = self.db.execute(update(SessionRecord).where(SessionRecord.id == session.id, SessionRecord.status == "active").values(updated_at=SessionRecord.updated_at))
+            if active_project.rowcount != 1 or active_session.rowcount != 1:
+                raise DomainError(409, "Project or session became inactive; retry")
+            task = Task(
+                session_id=session.id,
+                project_id=project.id,
+                user_id=user.id,
+                agent_type=agent_type,
+                task_type=task_type,
+                description=description,
+                status="pending_approval" if approval_required else "queued",
+                priority=priority,
+                timeout_seconds=timeout_seconds,
+                queued_at=None if approval_required else utc_now(),
+            )
+            self.db.add(task)
+            self.db.flush()
+            session.last_activity_at = utc_now()
+            append_event(self.db, task, "task.created", "Task created")
+            if approval_required:
+                approval = Approval(
+                    task_id=task.id,
+                    approval_type="task_execution",
+                    status="pending",
+                    requested_by=user.id,
+                    request_details={"task_type": task_type, "project_id": str(project.id), "description": redact_text(description)},
+                )
+                self.db.add(approval)
+                self.db.flush()
+                append_event(self.db, task, "task.approval_requested", "Task requires approval")
+            else:
+                append_event(self.db, task, "task.queued", "Task queued")
+        return task
+
+    def get(self, user: User, task_id: UUID) -> Task:
+        task = self.db.scalar(select(Task).where(Task.id == task_id, Task.user_id == user.id))
+        if task is None:
+            raise DomainError(404, "Task not found")
+        return task
+
+    def list(self, user: User, *, offset: int, limit: int, project_id: UUID | None, session_id: UUID | None, status: str | None) -> list[Task]:
+        query = select(Task).where(Task.user_id == user.id)
+        if project_id:
+            query = query.where(Task.project_id == project_id)
+        if session_id:
+            query = query.where(Task.session_id == session_id)
+        if status:
+            query = query.where(Task.status == status)
+        return list(self.db.scalars(query.order_by(Task.created_at.desc()).offset(offset).limit(limit)))
+
+    def cancel(self, user: User, task_id: UUID) -> Task:
+        with transaction(self.db):
+            self.db.execute(
+                update(Task)
+                .where(Task.id == task_id, Task.user_id == user.id)
+                .values(updated_at=Task.updated_at)
+            )
+            task = self.get(user, task_id)
+            if task.status == "running":
+                still_running = self.db.execute(
+                    update(Task)
+                    .where(Task.id == task_id, Task.status == "running")
+                    .values(updated_at=Task.updated_at)
+                )
+                if still_running.rowcount != 1:
+                    raise DomainError(409, "Task completed before cancellation could be requested")
+                self.db.refresh(task)
+                requested = self.db.scalar(
+                    select(TaskEvent.id).where(
+                        TaskEvent.task_id == task_id,
+                        TaskEvent.event_type == "task.cancel_requested",
+                    ).limit(1)
+                )
+                if requested is None:
+                    append_event(
+                        self.db,
+                        task,
+                        "task.cancel_requested",
+                        "Cancellation requested; waiting for the Worker to confirm execution has stopped",
+                        {"requested_by": str(user.id)},
+                    )
+                return task
+            if task.status not in {"pending_approval", "queued"}:
+                raise DomainError(409, "Task is already in a terminal state")
+            if task.status == "pending_approval":
+                approvals = self.db.scalars(select(Approval).where(Approval.task_id == task_id, Approval.status == "pending"))
+                for approval in approvals:
+                    approval.status = "expired"
+                    approval.decision_details = {"reason": "requester_cancelled"}
+                    approval.reviewed_at = utc_now()
+            return self.state_machine.transition(task_id, "cancelled", "task.cancelled", content="Task cancelled before execution")
+
+    def events(self, user: User, task_id: UUID, *, after_sequence: int, limit: int) -> list[TaskEvent]:
+        self.get(user, task_id)
+        return list(self.db.scalars(select(TaskEvent).where(TaskEvent.task_id == task_id, TaskEvent.sequence > after_sequence).order_by(TaskEvent.sequence).limit(limit)))

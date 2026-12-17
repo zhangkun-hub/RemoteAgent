@@ -38,6 +38,11 @@ data/*.db-*
 *.db-shm
 *.bak
 
+# Test run artifacts
+pytest-*/
+test-tmp-*/
+audit-pytest-*/
+
 # Frontend dependencies and build output
 node_modules/
 frontend/dist/

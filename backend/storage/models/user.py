@@ -1,0 +1,32 @@
+"""Internal user model."""
+
+from typing import TYPE_CHECKING
+
+from sqlalchemy import String, UniqueConstraint
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from backend.storage.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
+
+if TYPE_CHECKING:
+    from backend.storage.models.approval import Approval
+    from backend.storage.models.project import Project
+    from backend.storage.models.session import SessionRecord
+    from backend.storage.models.task import Task
+    from backend.storage.models.user_identity import UserIdentity
+
+
+class User(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    __tablename__ = "users"
+    __table_args__ = (UniqueConstraint("username", name="uq_users_username"),)
+
+    username: Mapped[str] = mapped_column(String(100), nullable=False)
+    display_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    password_hash: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="active", nullable=False)
+
+    identities: Mapped[list["UserIdentity"]] = relationship(back_populates="user")
+    projects: Mapped[list["Project"]] = relationship(back_populates="owner")
+    sessions: Mapped[list["SessionRecord"]] = relationship(back_populates="user")
+    tasks: Mapped[list["Task"]] = relationship(back_populates="user")
+    requested_approvals: Mapped[list["Approval"]] = relationship(back_populates="requester", foreign_keys="Approval.requested_by")
+    reviewed_approvals: Mapped[list["Approval"]] = relationship(back_populates="reviewer", foreign_keys="Approval.reviewed_by")

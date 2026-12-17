@@ -1,0 +1,1332 @@
+import json
+import asyncio
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+from uuid import UUID, uuid4
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import create_engine, event, select, update
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import sessionmaker
+
+from backend.adapters.base import AdapterResult
+from backend.services.approval_service import ApprovalService
+from backend.services.db import transaction
+from backend.services.errors import DomainError
+from backend.services.task_service import TaskService
+from backend.services.task_state_machine import TaskStateMachine, append_event
+from backend.process.supervisor import ProcessSupervisor
+from backend.process.identity import process_identity_matches, process_started_at
+from backend.process.ipc import NamedPipe, SupervisorClient, SupervisorNotReady, SupervisorUnavailable
+from backend.settings import Settings
+from backend.storage.models import Approval, Project, SessionRecord, Task, TaskEvent, User, Worker as WorkerRecord
+from backend.storage.models.base import utc_now
+from backend.workers.recovery import WorkerRecovery
+from backend.workers.scheduler import ExecutionClaim, Scheduler
+from backend.workers.worker import Worker
+
+
+def make_worker(factory, settings, worker_id, **kwargs):
+    # Unit tests use an in-process controller; Named Pipe behavior is tested
+    # with an independent Supervisor process in Windows integration tests.
+    return Worker(
+        factory,
+        settings,
+        process_supervisor=ProcessSupervisor(),
+        worker_id=worker_id,
+        **kwargs,
+    )
+
+
+@pytest.fixture
+def file_store(tmp_path):
+    engine = create_engine(
+        f"sqlite:///{(tmp_path / 'worker-runtime.sqlite3').as_posix()}",
+        connect_args={"check_same_thread": False},
+    )
+
+    @event.listens_for(engine, "connect")
+    def configure_sqlite(connection, _record):
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute("PRAGMA busy_timeout=5000")
+
+    from backend.storage.models import Base
+
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)
+    yield engine, factory
+    engine.dispose()
+
+
+def add_task(
+    factory,
+    *,
+    project_name="project-a",
+    description="Task",
+    priority=5,
+    timeout=None,
+    approval=False,
+    shared_context=None,
+):
+    with factory() as db:
+        if shared_context is None:
+            user = User(username=f"user-{uuid4().hex}", display_name="Worker test", status="active")
+            project = Project(
+                owner=user,
+                name=f"{project_name}-{uuid4().hex[:8]}",
+                root_path=f"D:/RemoteAgent/projects/{uuid4().hex}",
+                project_type="managed",
+                status="active",
+            )
+            remote_session = SessionRecord(user=user, project=project, status="active", title="test")
+            db.add_all([user, project, remote_session])
+            db.flush()
+        else:
+            user_id, project_id, session_id = shared_context
+            user = db.get(User, user_id)
+            project = db.get(Project, project_id)
+            remote_session = db.get(SessionRecord, session_id)
+        task = Task(
+            user=user,
+            project=project,
+            session=remote_session,
+            task_type="mock",
+            description=description,
+            priority=priority,
+            timeout_seconds=timeout,
+            status="pending_approval" if approval else "queued",
+            queued_at=None if approval else utc_now(),
+        )
+        db.add(task)
+        if approval:
+            db.add(
+                Approval(
+                    task=task,
+                    approval_type="task_execution",
+                    status="pending",
+                    requested_by=user.id,
+                    request_details={},
+                )
+            )
+        db.commit()
+        return task.id, user.id, project.id, remote_session.id
+
+
+def add_worker(factory, worker_id):
+    instance_id = uuid4()
+    with factory.begin() as db:
+        db.add(
+            WorkerRecord(
+                worker_id=worker_id,
+                instance_id=instance_id,
+                status="idle",
+                process_id=None,
+                process_started_at=None,
+                last_heartbeat=utc_now(),
+            )
+        )
+    return instance_id
+
+
+def test_worker_registers_heartbeats_executes_and_stops(file_store):
+    _engine, factory = file_store
+    task_id, _user_id, _project_id, _session_id = add_task(
+        factory,
+        description=json.dumps({"mode": "success", "duration_seconds": 0.12, "message": "done"}),
+    )
+    settings = Settings(worker_heartbeat_interval=0.05, worker_stale_after=0.5, worker_progress_interval=0.03)
+    worker = make_worker(factory, settings, f"test-{uuid4().hex}")
+    worker.start()
+    with factory() as db:
+        before = db.scalar(select(WorkerRecord).where(WorkerRecord.worker_id == worker.worker_id)).last_heartbeat
+    time.sleep(0.08)
+    with factory() as db:
+        after = db.scalar(select(WorkerRecord).where(WorkerRecord.worker_id == worker.worker_id)).last_heartbeat
+    assert after >= before
+    assert worker.run_once() is True
+    with factory() as db:
+        task = db.get(Task, task_id)
+        record = db.scalar(select(WorkerRecord).where(WorkerRecord.worker_id == worker.worker_id))
+        events = list(db.scalars(select(TaskEvent).where(TaskEvent.task_id == task_id).order_by(TaskEvent.sequence)))
+        assert task.status == "succeeded" and task.result_summary == "done"
+        assert record.current_task_id is None and record.status == "idle"
+        assert [item.sequence for item in events] == list(range(1, len(events) + 1))
+        assert "task.started" in [item.event_type for item in events]
+        assert "task.succeeded" == events[-1].event_type
+        assert any(item.event_type == "task.progress" for item in events)
+    worker.stop()
+    worker._shutdown()
+    with factory() as db:
+        assert db.scalar(select(WorkerRecord).where(WorkerRecord.worker_id == worker.worker_id)).status == "stopped"
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [("failure", "failed"), ("exception", "failed"), ("timeout", "timed_out")],
+)
+def test_mock_adapter_failure_exception_and_timeout(file_store, mode, expected):
+    _engine, factory = file_store
+    task_id, *_ = add_task(
+        factory,
+        description=json.dumps({"mode": mode, "duration_seconds": 0.1, "message": "mock outcome"}),
+        timeout=10 if mode == "timeout" else None,
+    )
+    worker = make_worker(factory, Settings(worker_heartbeat_interval=0.1, worker_stale_after=1), f"test-{uuid4().hex}")
+    worker.start()
+    try:
+        assert worker.run_once()
+    finally:
+        worker.stop()
+        worker._shutdown()
+    with factory() as db:
+        task = db.get(Task, task_id)
+        assert task.status == expected
+        assert db.scalar(select(TaskEvent).where(TaskEvent.task_id == task_id, TaskEvent.event_type == f"task.{expected}") ) is not None
+
+
+def test_task_timeout_stops_mock_execution(file_store):
+    _engine, factory = file_store
+    task_id, *_ = add_task(
+        factory,
+        description=json.dumps({"mode": "delay", "duration_seconds": 2}),
+        timeout=1,
+    )
+    worker = make_worker(factory, Settings(worker_heartbeat_interval=0.1, worker_stale_after=1), f"test-{uuid4().hex}")
+    worker.start()
+    try:
+        assert worker.run_once()
+    finally:
+        worker.stop()
+        worker._shutdown()
+    with factory() as db:
+        assert db.get(Task, task_id).status == "timed_out"
+
+
+def test_running_cancel_waits_for_mock_execution_to_stop(file_store):
+    _engine, factory = file_store
+    task_id, user_id, _project_id, _session_id = add_task(
+        factory,
+        description=json.dumps({"mode": "delay", "duration_seconds": 3}),
+    )
+    worker = make_worker(factory, Settings(worker_heartbeat_interval=0.1, worker_stale_after=1), f"test-{uuid4().hex}")
+    worker.start()
+    runner = threading.Thread(target=worker.run_once)
+    runner.start()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        with factory() as db:
+            task = db.get(Task, task_id)
+            if task.status == "running":
+                user = db.get(User, user_id)
+                returned = TaskService(db).cancel(user, task_id)
+                assert returned.status == "running"  # Request is not a false termination claim.
+                break
+        time.sleep(0.02)
+    else:
+        pytest.fail("Worker did not start the queued task")
+    runner.join(timeout=5)
+    assert not runner.is_alive()
+    worker.stop()
+    worker._shutdown()
+    with factory() as db:
+        assert db.get(Task, task_id).status == "cancelled"
+        events = list(db.scalars(select(TaskEvent).where(TaskEvent.task_id == task_id)))
+        assert {event.event_type for event in events} >= {"task.cancel_requested", "task.cancelled"}
+
+
+def test_scheduler_respects_priority_and_project_serialization(file_store):
+    _engine, factory = file_store
+    low_id, user_id, project_id, session_id = add_task(factory, project_name="shared", description="low", priority=2)
+    shared_context = (user_id, project_id, session_id)
+    high_id, _user, _project_id, _session_id = add_task(factory, project_name="shared", description="high", priority=9, shared_context=shared_context)
+    other_id, _user, other_project, _session_id = add_task(factory, project_name="other", description="other")
+    worker_a = f"a-{uuid4().hex}"
+    worker_b = f"b-{uuid4().hex}"
+    worker_c = f"c-{uuid4().hex}"
+    instance_a = add_worker(factory, worker_a)
+    instance_b = add_worker(factory, worker_b)
+    instance_c = add_worker(factory, worker_c)
+
+    with factory() as db:
+        first = Scheduler(db).claim_next(worker_a, instance_a)
+    with factory() as db:
+        second = Scheduler(db).claim_next(worker_b, instance_b)
+    with factory() as db:
+        third = Scheduler(db).claim_next(worker_c, instance_c)
+    assert first.task_id == high_id
+    assert second.task_id == other_id
+    assert third is None  # The remaining queued task shares an active project.
+    with factory() as db:
+        assert db.get(Task, low_id).status == "queued"
+        running_projects = set(db.scalars(select(Task.project_id).where(Task.status == "running")))
+        assert running_projects == {project_id, other_project}
+
+
+def test_scheduler_aging_prevents_old_low_priority_starvation(file_store):
+    _engine, factory = file_store
+    old_id, user_id, project_id, session_id = add_task(factory, description="old low priority", priority=1)
+    with factory.begin() as db:
+        db.execute(update(Task).where(Task.id == old_id).values(created_at=utc_now() - timedelta(hours=24)))
+    high_id, *_ = add_task(
+        factory,
+        description="new high priority",
+        priority=9,
+        shared_context=(user_id, project_id, session_id),
+    )
+    worker_id = f"aging-{uuid4().hex}"
+    instance_id = add_worker(factory, worker_id)
+    with factory() as db:
+        assert Scheduler(db).claim_next(worker_id, instance_id).task_id == old_id
+    with factory() as db:
+        assert db.get(Task, high_id).status == "queued"
+
+
+def test_different_projects_execute_concurrently(file_store):
+    _engine, factory = file_store
+    task_ids = [
+        add_task(factory, project_name=f"parallel-{index}", description="Parallel task")[0]
+        for index in range(2)
+    ]
+    rendezvous = threading.Barrier(2)
+
+    class RendezvousAdapter:
+        def execute(self, _task, *, emit, cancellation_requested, process_supervisor):
+            rendezvous.wait(timeout=5)
+            return AdapterResult(True, "finished", exit_code=0)
+
+    workers = [
+        make_worker(
+            factory,
+            Settings(worker_heartbeat_interval=0.1, worker_stale_after=1),
+            f"parallel-worker-{uuid4().hex}",
+            adapter=RendezvousAdapter(),
+        )
+        for _ in range(2)
+    ]
+    for worker in workers:
+        worker.start()
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(worker.run_once) for worker in workers]
+            assert [future.result(timeout=10) for future in futures] == [True, True]
+    finally:
+        for worker in workers:
+            worker.stop()
+            worker._shutdown()
+    with factory() as db:
+        assert {db.get(Task, item).status for item in task_ids} == {"succeeded"}
+
+
+def test_two_workers_cannot_claim_the_same_task(file_store):
+    _engine, factory = file_store
+    task_id, *_ = add_task(factory)
+    worker_ids = [f"race-{uuid4().hex}" for _ in range(2)]
+    instances = [add_worker(factory, worker_id) for worker_id in worker_ids]
+    barrier = threading.Barrier(2)
+
+    def claim(index):
+        barrier.wait()
+        try:
+            with factory() as db:
+                return Scheduler(db).claim_next(worker_ids[index], instances[index])
+        except DomainError as exc:
+            if exc.status_code == 409:
+                return None
+            raise
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        claims = list(pool.map(claim, range(2)))
+    assert sum(claim.task_id == task_id for claim in claims if claim is not None) == 1
+    assert claims.count(None) == 1
+    with factory() as db:
+        assert db.scalar(select(Task).where(Task.id == task_id)).status == "running"
+        assert db.scalar(select(WorkerRecord).where(WorkerRecord.current_task_id == task_id)) is not None
+
+
+def test_sqlite_busy_returns_conflict_without_partial_state(file_store):
+    engine, factory = file_store
+    task_id, *_ = add_task(factory)
+    blocker = engine.connect()
+    blocker.exec_driver_sql("BEGIN IMMEDIATE")
+    blocked = engine.connect()
+    blocked.exec_driver_sql("PRAGMA busy_timeout=50")
+    db = factory(bind=blocked)
+    try:
+        with pytest.raises(DomainError) as error:
+            TaskStateMachine(db).transition(task_id, "running", "task.started")
+        assert error.value.status_code == 409
+        db.rollback()
+        with factory() as check:
+            assert check.get(Task, task_id).status == "queued"
+            assert list(check.scalars(select(TaskEvent).where(TaskEvent.task_id == task_id))) == []
+    finally:
+        db.close()
+        blocker.rollback()
+        blocker.close()
+
+
+def test_event_sequence_is_safe_across_independent_connections(file_store):
+    _engine, factory = file_store
+    task_id, *_ = add_task(factory)
+    barrier = threading.Barrier(8)
+
+    def write_event(index):
+        barrier.wait()
+        with factory() as db:
+            with transaction(db):
+                db.execute(update(Task).where(Task.id == task_id).values(updated_at=Task.updated_at))
+                task = db.get(Task, task_id)
+                append_event(db, task, "task.progress", metadata={"worker": index})
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(write_event, range(8)))
+    with factory() as db:
+        sequences = list(
+            db.scalars(
+                select(TaskEvent.sequence)
+                .where(TaskEvent.task_id == task_id)
+                .order_by(TaskEvent.sequence)
+            )
+        )
+    assert sequences == list(range(1, 9))
+
+
+def test_concurrent_approval_decisions_are_single_winner(file_store):
+    _engine, factory = file_store
+    task_id, user_id, _project_id, _session_id = add_task(factory, approval=True)
+    with factory() as db:
+        approval_id = db.scalar(select(Approval.id).where(Approval.task_id == task_id))
+    barrier = threading.Barrier(2)
+
+    def decide(approve):
+        barrier.wait()
+        try:
+            with factory() as db:
+                user = db.get(User, user_id)
+                ApprovalService(db).decide(user, approval_id, approve=approve, reason="race")
+                db.commit()
+                return "approved" if approve else "rejected"
+        except DomainError as exc:
+            if exc.status_code == 409:
+                return "conflict"
+            raise
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(decide, [True, False]))
+    assert outcomes.count("conflict") == 1
+    with factory() as db:
+        approval = db.get(Approval, approval_id)
+        task = db.get(Task, task_id)
+        assert approval.status in {"approved", "rejected"}
+        assert (task.status == "queued") == (approval.status == "approved")
+
+
+def test_state_transition_race_has_one_terminal_event(file_store):
+    _engine, factory = file_store
+    task_id, *_ = add_task(factory)
+    with factory() as db:
+        TaskStateMachine(db).transition(task_id, "running", "task.started")
+    barrier = threading.Barrier(2)
+
+    def finish(status):
+        barrier.wait()
+        try:
+            with factory() as db:
+                TaskStateMachine(db).transition(task_id, status, f"task.{status}")
+                return status
+        except DomainError as exc:
+            if exc.status_code == 409:
+                return "conflict"
+            raise
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(finish, ["succeeded", "failed"]))
+    assert sum(value != "conflict" for value in outcomes) == 1
+    with factory() as db:
+        task = db.get(Task, task_id)
+        terminal_events = list(
+            db.scalars(
+                select(TaskEvent).where(
+                    TaskEvent.task_id == task_id,
+                    TaskEvent.event_type.in_(["task.succeeded", "task.failed"]),
+                )
+            )
+        )
+        assert task.status in {"succeeded", "failed"}
+        assert len(terminal_events) == 1
+
+
+@pytest.mark.parametrize("identity_result", [False, None, True])
+def test_stale_worker_recovery_is_conservative(file_store, monkeypatch, identity_result):
+    _engine, factory = file_store
+    task_id, *_ = add_task(factory)
+    worker_id = f"stale-{uuid4().hex}"
+    instance_id = uuid4()
+    with factory() as db:
+        TaskStateMachine(db).transition(task_id, "running", "task.started")
+        db.add(
+            WorkerRecord(
+                worker_id=worker_id,
+                instance_id=instance_id,
+                status="running",
+                process_id=999999,
+                process_started_at=utc_now() - timedelta(hours=1),
+                current_task_id=task_id,
+                last_heartbeat=utc_now() - timedelta(hours=1),
+            )
+        )
+        db.commit()
+    monkeypatch.setattr("backend.workers.recovery.process_identity_matches", lambda *_args: identity_result)
+    recovery = WorkerRecovery(factory, stale_after=1)
+    result = recovery.recover_stale_workers()
+    with factory() as db:
+        task = db.get(Task, task_id)
+        record = db.scalar(select(WorkerRecord).where(WorkerRecord.worker_id == worker_id))
+        if identity_result is False:
+            assert result == [worker_id]
+            assert task.status == "running"
+            assert record.current_task_id == task_id and record.status == "error"
+            assert recovery.recover_stale_workers() == []
+            assert not list(db.scalars(select(TaskEvent).where(TaskEvent.task_id == task_id, TaskEvent.event_type == "task.interrupted")))
+        elif identity_result is None:
+            assert result == []
+            assert task.status == "running"
+            assert record.current_task_id == task_id and record.status == "error"
+        else:
+            assert result == []
+            assert task.status == "running"
+            assert record.current_task_id == task_id and record.status == "running"
+
+
+def test_worker_does_not_release_stale_peer_task(file_store):
+    _engine, factory = file_store
+    task_id, *_ = add_task(factory)
+    with factory() as db:
+        TaskStateMachine(db).transition(task_id, "running", "task.started")
+    monitor = make_worker(
+        factory,
+        Settings(worker_heartbeat_interval=0.05, worker_stale_after=0.2),
+        f"monitor-{uuid4().hex}",
+    )
+    monitor.start()
+    stale_id = f"crashed-peer-{uuid4().hex}"
+    stale_instance = uuid4()
+    with factory.begin() as db:
+        db.add(
+            WorkerRecord(
+                worker_id=stale_id,
+                instance_id=stale_instance,
+                status="running",
+                process_id=0,
+                process_started_at=utc_now() - timedelta(hours=1),
+                current_task_id=task_id,
+                last_heartbeat=utc_now() - timedelta(hours=1),
+            )
+        )
+    try:
+        time.sleep(0.3)
+        with factory() as db:
+            assert db.get(Task, task_id).status == "running"
+            stale_worker = db.scalar(select(WorkerRecord).where(WorkerRecord.worker_id == stale_id))
+            assert stale_worker.current_task_id == task_id
+    finally:
+        monitor.stop()
+        monitor._shutdown()
+
+
+@pytest.mark.parametrize("state", ["RECOVERING", "DEGRADED"])
+def test_worker_does_not_claim_when_supervisor_is_not_ready(file_store, monkeypatch, state):
+    _engine, factory = file_store
+    task_id, *_ = add_task(factory)
+    worker_id = f"not-ready-{uuid4().hex}"
+    worker = Worker(
+        factory,
+        Settings(worker_heartbeat_interval=0.1, worker_stale_after=1),
+        worker_id=worker_id,
+    )
+    worker.process_supervisor.health = lambda: state
+    worker.process_started_at = __import__("backend.process.identity", fromlist=["process_started_at"]).process_started_at(os.getpid())
+    worker._register()
+    worker._started = True
+    try:
+        with pytest.raises(SupervisorNotReady):
+            worker.run_once()
+        with factory() as db:
+            assert db.get(Task, task_id).status == "queued"
+            record = db.scalar(select(WorkerRecord).where(WorkerRecord.worker_id == worker_id))
+            assert record.current_task_id is None
+    finally:
+        worker._started = False
+
+
+def test_stop_confirmation_failure_keeps_task_and_project_owned(file_store):
+    _engine, factory = file_store
+    task_id, *_ = add_task(factory)
+
+    class UnavailableSupervisor(SupervisorClient):
+        def __init__(self):
+            super().__init__("unused", worker_id=f"failure-{uuid4().hex}", instance_id="", process_id=os.getpid())
+
+        def assert_ready(self):
+            return None
+
+        def bind_execution(self, task_id, execution_id, job_id):
+            self.task_id, self.execution_id, self.job_id = task_id, execution_id, job_id
+
+        @property
+        def active_process_count(self):
+            return 0
+
+        def close(self):
+            raise SupervisorUnavailable("simulated stop event persistence failure")
+
+    worker = Worker(
+        factory,
+        Settings(worker_heartbeat_interval=0.1, worker_stale_after=1),
+        process_supervisor=UnavailableSupervisor(),
+        worker_id=f"event-failure-{uuid4().hex}",
+    )
+    worker.start()
+    try:
+        assert worker.run_once()
+        with factory() as db:
+            assert db.get(Task, task_id).status == "running"
+            record = db.scalar(select(WorkerRecord).where(WorkerRecord.worker_id == worker.worker_id))
+            assert record.current_task_id == task_id
+    finally:
+        worker.stop()
+        worker._shutdown()
+
+
+def _prepare_stopped_execution(factory, task_id, worker_id):
+    worker_instance_id = uuid4()
+    execution_id = uuid4()
+    job_id = uuid4()
+    with factory() as db:
+        with transaction(db):
+            TaskStateMachine(db).transition(task_id, "running", "task.started")
+            task = db.get(Task, task_id)
+            append_event(
+                db,
+                task,
+                "execution.created",
+                metadata={"execution_id": str(execution_id), "job_id": str(job_id)},
+            )
+            append_event(
+                db,
+                task,
+                "process.stop_confirmed",
+                metadata={"execution_id": str(execution_id), "job_id": str(job_id)},
+            )
+            db.add(
+                WorkerRecord(
+                    worker_id=worker_id,
+                    instance_id=worker_instance_id,
+                    process_id=os.getpid(),
+                    process_started_at=process_started_at(os.getpid()),
+                    status="running",
+                    current_task_id=task_id,
+                    last_heartbeat=utc_now(),
+                )
+            )
+    return worker_instance_id, execution_id, job_id
+
+
+@pytest.mark.parametrize("mismatch", ["task_id", "execution_id", "job_id"])
+def test_worker_finish_rejects_stop_confirmation_with_wrong_identity(file_store, mismatch):
+    _engine, factory = file_store
+    task_id, *_ = add_task(factory)
+    worker_id = f"wrong-stop-identity-{uuid4().hex}"
+    worker_instance_id, execution_id, job_id = _prepare_stopped_execution(factory, task_id, worker_id)
+    wrong_execution_id = uuid4() if mismatch == "execution_id" else execution_id
+    wrong_job_id = uuid4() if mismatch == "job_id" else job_id
+    if mismatch == "task_id":
+        other_task_id, *_ = add_task(factory, project_name="wrong-task-stop-event")
+        with factory.begin() as db:
+            db.execute(
+                update(TaskEvent)
+                .where(TaskEvent.task_id == task_id, TaskEvent.event_type == "process.stop_confirmed")
+                .values(event_type="process.stop_requested")
+            )
+            other_task = db.get(Task, other_task_id)
+            append_event(
+                db,
+                other_task,
+                "process.stop_confirmed",
+                metadata={"execution_id": str(execution_id), "job_id": str(job_id)},
+            )
+    else:
+        with factory.begin() as db:
+            db.execute(
+                update(TaskEvent)
+                .where(TaskEvent.task_id == task_id, TaskEvent.event_type == "process.stop_confirmed")
+                .values(
+                    metadata_json={"execution_id": str(wrong_execution_id), "job_id": str(wrong_job_id)}
+                )
+            )
+
+    supervisor = SupervisorClient(
+        "unused",
+        worker_id=worker_id,
+        instance_id=str(worker_instance_id),
+        process_id=os.getpid(),
+    )
+    worker = Worker(factory, Settings(), process_supervisor=supervisor, worker_id=worker_id)
+    with pytest.raises(RuntimeError, match="durable process.stop_confirmed"):
+        worker._finish(
+            task_id,
+            "succeeded",
+            "task.succeeded",
+            content="done",
+            claim=ExecutionClaim(task_id, execution_id, job_id),
+        )
+
+    from backend.process.supervisor_service import SupervisorService
+
+    with factory() as db:
+        record = db.scalar(select(WorkerRecord).where(WorkerRecord.worker_id == worker_id))
+        with pytest.raises(RuntimeError, match="persisted process.stop_confirmed"):
+            SupervisorService(factory, Settings())._interrupt_task(task_id, record, execution_id, job_id)
+
+    with factory() as db:
+        assert db.get(Task, task_id).status == "running"
+        record = db.scalar(select(WorkerRecord).where(WorkerRecord.worker_id == worker_id))
+        assert record.current_task_id == task_id
+        assert db.scalar(
+            select(TaskEvent.id).where(TaskEvent.task_id == task_id, TaskEvent.event_type == "task.succeeded")
+        ) is None
+
+
+def test_final_task_transaction_failure_keeps_execution_and_project_locked(file_store, monkeypatch):
+    engine, factory = file_store
+    task_id, user_id, project_id, session_id = add_task(factory, project_name="commit-failure")
+    sibling_id, *_ = add_task(
+        factory,
+        project_name="commit-failure-sibling",
+        shared_context=(user_id, project_id, session_id),
+    )
+    worker_id = f"commit-failure-{uuid4().hex}"
+    worker_instance_id, execution_id, job_id = _prepare_stopped_execution(factory, task_id, worker_id)
+    other_task_id, *_ = add_task(factory, project_name="other-project")
+    other_worker_id = f"other-execution-{uuid4().hex}"
+    other_instance_id, other_execution_id, other_job_id = _prepare_stopped_execution(
+        factory, other_task_id, other_worker_id
+    )
+
+    supervisor = SupervisorClient(
+        "unused",
+        worker_id=worker_id,
+        instance_id=str(worker_instance_id),
+        process_id=os.getpid(),
+    )
+    worker = Worker(factory, Settings(), process_supervisor=supervisor, worker_id=worker_id)
+
+    def fail_terminal_event_insert(_connection, _cursor, statement, _parameters, _context, _many):
+        if statement.lstrip().upper().startswith("INSERT INTO TASK_EVENTS"):
+            raise sqlite3.OperationalError("injected terminal event write failure")
+
+    event.listen(engine, "before_cursor_execute", fail_terminal_event_insert)
+    try:
+        with pytest.raises(OperationalError, match="injected terminal event write failure"):
+            worker._finish(
+                task_id,
+                "succeeded",
+                "task.succeeded",
+                content="done",
+                claim=ExecutionClaim(task_id, execution_id, job_id),
+            )
+    finally:
+        event.remove(engine, "before_cursor_execute", fail_terminal_event_insert)
+
+    from backend.process.supervisor_service import SupervisorService, SupervisorState
+
+    service = SupervisorService(factory, Settings())
+    service._set_state(SupervisorState.READY)
+    with factory() as db:
+        task = db.get(Task, task_id)
+        record = db.scalar(select(WorkerRecord).where(WorkerRecord.worker_id == worker_id))
+        assert task.status == "running"
+        assert record.current_task_id == task_id
+        assert db.scalar(
+            select(TaskEvent.id).where(
+                TaskEvent.task_id == task_id,
+                TaskEvent.event_type.in_(["task.succeeded", "task.failed", "task.cancelled", "task.timed_out"]),
+            )
+        ) is None
+        assert SupervisorService._has_stop_confirmed_in_session(db, task_id, execution_id, job_id)
+        other_task = db.get(Task, other_task_id)
+        other_record = db.scalar(select(WorkerRecord).where(WorkerRecord.worker_id == other_worker_id))
+        assert other_task.status == "running"
+        assert other_record.current_task_id == other_task_id
+        assert SupervisorService._has_stop_confirmed_in_session(
+            db, other_task_id, other_execution_id, other_job_id
+        )
+
+    with pytest.raises(PermissionError, match="already has durable"):
+        service._start_process(
+            object(),
+            task,
+            execution_id,
+            job_id,
+            {"argv": [sys.executable, "-c", "pass"]},
+        )
+
+    scheduler_worker = f"scheduler-after-failure-{uuid4().hex}"
+    scheduler_instance = add_worker(factory, scheduler_worker)
+    with factory() as db:
+        assert Scheduler(db).claim_next(scheduler_worker, scheduler_instance) is None
+    with factory() as db:
+        assert db.get(Task, sibling_id).status == "queued"
+        assert db.get(Task, task_id).status == "running"
+        assert db.scalar(select(WorkerRecord).where(WorkerRecord.worker_id == worker_id)).current_task_id == task_id
+
+
+def test_supervisor_rejects_unregistered_worker_identity(file_store):
+    _engine, factory = file_store
+    from backend.process.supervisor_service import SupervisorService, SupervisorState
+
+    service = SupervisorService(factory, Settings())
+    request = {
+        "worker_id": f"unknown-{uuid4().hex}",
+        "instance_id": str(uuid4()),
+        "task_id": str(uuid4()),
+        "execution_id": str(uuid4()),
+        "job_id": str(uuid4()),
+        "process_id": os.getpid(),
+    }
+    with pytest.raises(PermissionError, match="registered Worker"):
+        service._authorize(request, os.getpid())
+    with pytest.raises(PermissionError, match="PID"):
+        service._authorize(request, os.getpid() + 1)
+
+
+def test_supervisor_rejects_start_after_stop_confirmation(file_store):
+    _engine, factory = file_store
+    task_id, _user_id, _project_id, _session_id = add_task(factory)
+    execution_id = uuid4()
+    job_id = uuid4()
+    with factory() as db:
+        with transaction(db):
+            TaskStateMachine(db).transition(task_id, "running", "task.started")
+            task = db.get(Task, task_id)
+            append_event(db, task, "execution.created", metadata={"execution_id": str(execution_id), "job_id": str(job_id)})
+            append_event(db, task, "process.stop_confirmed", metadata={"execution_id": str(execution_id), "job_id": str(job_id)})
+            db.expunge(task)
+
+    from types import SimpleNamespace
+    from backend.process.supervisor_service import SupervisorService, SupervisorState
+
+    service = SupervisorService(factory, Settings())
+    service._set_state(SupervisorState.READY)
+    with pytest.raises(PermissionError, match="already has durable"):
+        service._start_process(SimpleNamespace(worker_id="test"), task, execution_id, job_id, {"argv": [sys.executable]})
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Named Pipe and Job Object integration requires Windows")
+def test_named_pipe_launches_and_stops_real_job_process(file_store):
+    _engine, factory = file_store
+    task_id, _user_id, _project_id, _session_id = add_task(factory)
+    worker_id = f"pipe-worker-{uuid4().hex}"
+    worker_instance_id = uuid4()
+    execution_id = uuid4()
+    job_id = uuid4()
+    started_at = process_started_at(os.getpid())
+    assert started_at is not None
+    with factory() as db:
+        with transaction(db):
+            TaskStateMachine(db).transition(task_id, "running", "task.started")
+            task = db.get(Task, task_id)
+            append_event(
+                db,
+                task,
+                "execution.created",
+                metadata={"execution_id": str(execution_id), "job_id": str(job_id)},
+            )
+            db.add(
+                WorkerRecord(
+                    worker_id=worker_id,
+                    instance_id=worker_instance_id,
+                    process_id=os.getpid(),
+                    process_started_at=started_at,
+                    status="running",
+                    current_task_id=task_id,
+                    last_heartbeat=utc_now(),
+                )
+            )
+
+    from backend.process.supervisor_service import SupervisorService, SupervisorState
+
+    pipe_name = f"RemoteAgent.Test.{uuid4().hex}"
+    service = SupervisorService(factory, Settings(supervisor_pipe_name=pipe_name))
+    service._set_state(SupervisorState.READY)
+    pipe = NamedPipe(pipe_name)
+    server = threading.Thread(target=pipe.serve_forever, args=(service._dispatch,), daemon=True)
+    server.start()
+    assert pipe.ready.wait(3)
+    client = SupervisorClient(
+        pipe_name,
+        worker_id=worker_id,
+        instance_id=str(worker_instance_id),
+        process_id=os.getpid(),
+    )
+    client.bind_execution(str(task_id), str(execution_id), str(job_id))
+    try:
+        managed = client.start([sys.executable, "-c", "import time; time.sleep(30)"])
+        assert managed.process_id > 0
+        assert process_identity_matches(managed.process_id, datetime.fromisoformat(managed.process_started_at)) is True
+        assert client.terminate(managed) != 0
+        client.close()
+        client.acknowledge_finished()
+        assert process_identity_matches(managed.process_id, datetime.fromisoformat(managed.process_started_at)) is False
+        with factory() as db:
+            events = list(db.scalars(select(TaskEvent).where(TaskEvent.task_id == task_id)))
+            execution_events = {
+                event.event_type
+                for event in events
+                if isinstance(event.metadata_json, dict)
+                and event.metadata_json.get("execution_id") == str(execution_id)
+            }
+            assert {"process.start_requested", "process.job_created", "process.started", "process.stop_requested", "process.stop_confirmed"} <= execution_events
+    finally:
+        pipe.stop()
+        server.join(timeout=2)
+        if client.execution_id:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Named Pipe access control requires Windows")
+def test_named_pipe_rejects_worker_with_mismatched_process_identity(file_store):
+    _engine, factory = file_store
+    from backend.process.supervisor_service import SupervisorService, SupervisorState
+
+    pipe_name = f"RemoteAgent.Test.{uuid4().hex}"
+    service = SupervisorService(factory, Settings(supervisor_pipe_name=pipe_name))
+    service._set_state(SupervisorState.READY)
+    pipe = NamedPipe(pipe_name)
+    server = threading.Thread(target=pipe.serve_forever, args=(service._dispatch,), daemon=True)
+    server.start()
+    assert pipe.ready.wait(3)
+    client = SupervisorClient(
+        pipe_name,
+        worker_id=f"unregistered-{uuid4().hex}",
+        instance_id=str(uuid4()),
+        process_id=os.getpid() + 1,
+    )
+    client.bind_execution(str(uuid4()), str(uuid4()), str(uuid4()))
+    try:
+        with pytest.raises(SupervisorUnavailable, match="PID"):
+            client.start([sys.executable, "-c", "pass"])
+    finally:
+        pipe.stop()
+        server.join(timeout=1)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Worker process identity verification requires Windows")
+def test_killed_worker_is_interrupted_without_automatic_retry(file_store):
+    _engine, factory = file_store
+    task_id, user_id, project_id, session_id = add_task(
+        factory,
+        description=json.dumps({"mode": "delay", "duration_seconds": 30}),
+        priority=9,
+    )
+    sibling_id, *_ = add_task(
+        factory,
+        description=json.dumps({"mode": "success"}),
+        priority=1,
+        shared_context=(user_id, project_id, session_id),
+    )
+    database_url = "sqlite:///" + (factory.kw["bind"].url.database or "").replace("\\", "/")
+    environment = os.environ.copy()
+    pipe_name = f"RemoteAgent.Test.{uuid4().hex}"
+    environment.update(
+        {
+            "REMOTE_AGENT_DATABASE_URL": database_url,
+            "REMOTE_AGENT_SUPERVISOR_PIPE_NAME": pipe_name,
+            "REMOTE_AGENT_SUPERVISOR_RECOVERY_INTERVAL": "0.1",
+            "REMOTE_AGENT_SUPERVISOR_OPERATION_TIMEOUT": "3",
+            "REMOTE_AGENT_SUPERVISOR_STARTUP_TIMEOUT": "10",
+            "REMOTE_AGENT_WORKER_ID": f"crash-test-{uuid4().hex}",
+            "REMOTE_AGENT_WORKER_POLL_INTERVAL": "0.05",
+            "REMOTE_AGENT_WORKER_HEARTBEAT_INTERVAL": "0.05",
+            "REMOTE_AGENT_WORKER_STALE_AFTER": "0.2",
+        }
+    )
+    process = subprocess.Popen(
+        [sys.executable, "-m", "backend.workers.main"],
+        cwd=str(__import__("pathlib").Path(__file__).resolve().parents[1]),
+        env=environment,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+    )
+    supervisor_environment = environment.copy()
+    supervisor = subprocess.Popen(
+        [sys.executable, "-m", "backend.process.supervisor_main"],
+        cwd=str(__import__("pathlib").Path(__file__).resolve().parents[1]),
+        env=supervisor_environment,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+    )
+    health_client = SupervisorClient(
+        pipe_name,
+        worker_id="test-health",
+        instance_id=str(uuid4()),
+        process_id=os.getpid(),
+    )
+    try:
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            try:
+                if health_client.health() == "READY":
+                    break
+            except Exception:
+                pass
+            if supervisor.poll() is not None:
+                pytest.fail(f"Supervisor exited during startup: {supervisor.returncode}")
+            time.sleep(0.05)
+        else:
+            pytest.fail("Supervisor did not become READY")
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            with factory() as db:
+                status = db.get(Task, task_id).status
+            if status == "running":
+                break
+            if process.poll() is not None:
+                pytest.fail(f"Worker exited before claiming the task: {process.returncode}")
+            time.sleep(0.05)
+        else:
+            pytest.fail("Worker did not claim the crash-recovery test task")
+        process.terminate()
+        process.wait(timeout=5)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            with factory() as db:
+                if db.get(Task, task_id).status == "interrupted":
+                    break
+            time.sleep(0.05)
+        with factory() as db:
+            task = db.get(Task, task_id)
+            record = db.scalar(select(WorkerRecord).where(WorkerRecord.current_task_id.is_(None), WorkerRecord.status == "error"))
+            interrupted = list(
+                db.scalars(
+                    select(TaskEvent).where(
+                        TaskEvent.task_id == task_id,
+                        TaskEvent.event_type == "task.interrupted",
+                    )
+                )
+            )
+            assert task.status == "interrupted"
+            assert db.get(Task, sibling_id).status == "queued"
+            assert len(interrupted) == 1
+            assert not list(db.scalars(select(Task).where(Task.id == task_id, Task.status == "queued")))
+            assert record is not None
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=5)
+        if supervisor.poll() is None:
+            supervisor.terminate()
+            supervisor.wait(timeout=5)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Job Object recovery is Windows-specific")
+def test_supervisor_crash_kills_child_and_restart_recovers_task(file_store, tmp_path):
+    _engine, factory = file_store
+    task_id, user_id, project_id, session_id = add_task(factory, description="Real supervised process", priority=9)
+    sibling_id, *_ = add_task(
+        factory,
+        description="Must wait behind prior execution",
+        priority=1,
+        shared_context=(user_id, project_id, session_id),
+    )
+    database_url = "sqlite:///" + (factory.kw["bind"].url.database or "").replace("\\", "/")
+    pipe_name = f"RemoteAgent.Test.{uuid4().hex}"
+    worker_id = f"supervisor-crash-worker-{uuid4().hex}"
+    marker = tmp_path / "execution.txt"
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "REMOTE_AGENT_DATABASE_URL": database_url,
+            "REMOTE_AGENT_SUPERVISOR_PIPE_NAME": pipe_name,
+            "REMOTE_AGENT_SUPERVISOR_RECOVERY_INTERVAL": "0.1",
+            "REMOTE_AGENT_SUPERVISOR_OPERATION_TIMEOUT": "3",
+            "REMOTE_AGENT_SUPERVISOR_STARTUP_TIMEOUT": "10",
+            "REMOTE_AGENT_WORKER_ID": worker_id,
+            "REMOTE_AGENT_WORKER_POLL_INTERVAL": "0.05",
+            "REMOTE_AGENT_WORKER_HEARTBEAT_INTERVAL": "0.05",
+            "REMOTE_AGENT_WORKER_STALE_AFTER": "0.2",
+            "REMOTE_AGENT_TEST_EXECUTION_MARKER": str(marker),
+        }
+    )
+    supervisor = None
+    worker_process = None
+    health_client = SupervisorClient(
+        pipe_name,
+        worker_id="test-health",
+        instance_id=str(uuid4()),
+        process_id=os.getpid(),
+    )
+
+    def start_supervisor():
+        return subprocess.Popen(
+            [sys.executable, "-m", "backend.process.supervisor_main"],
+            cwd=str(__import__("pathlib").Path(__file__).resolve().parents[1]),
+            env=environment,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+        )
+
+    def wait_ready(process):
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            try:
+                if health_client.health() == "READY":
+                    return
+            except Exception:
+                pass
+            if process.poll() is not None:
+                detail = process.stderr.read().decode("utf-8", errors="replace") if process.stderr else ""
+                output = process.stdout.read().decode("utf-8", errors="replace") if process.stdout else ""
+                pytest.fail(f"Supervisor exited during startup: {process.returncode}; stdout={output}; stderr={detail}")
+            time.sleep(0.05)
+        pytest.fail("Supervisor did not become READY")
+
+    worker_script = '''
+import os, sys
+from pathlib import Path
+from backend.adapters.base import AdapterResult
+from backend.settings import get_settings
+from backend.storage.database import SessionLocal
+from backend.workers.worker import Worker
+class ProcessAdapter:
+    def execute(self, task, *, emit, cancellation_requested, process_supervisor):
+        managed = process_supervisor.start([sys.executable, "-c", "import time; time.sleep(60)"])
+        marker = Path(os.environ["REMOTE_AGENT_TEST_EXECUTION_MARKER"])
+        temporary_marker = marker.with_suffix(".pending")
+        temporary_marker.write_text(
+            f"{managed.process_id}|{managed.process_started_at}", encoding="ascii"
+        )
+        temporary_marker.replace(marker)
+        process_supervisor.wait(managed, poll_interval=0.05)
+        return AdapterResult(True, "finished")
+worker = Worker(SessionLocal, get_settings(), adapter=ProcessAdapter())
+worker.run_forever()
+'''
+    try:
+        supervisor = start_supervisor()
+        wait_ready(supervisor)
+        worker_process = subprocess.Popen(
+            [sys.executable, "-c", worker_script],
+            cwd=str(__import__("pathlib").Path(__file__).resolve().parents[1]),
+            env=environment,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+        )
+        deadline = time.monotonic() + 15
+        marker_value = ""
+        while time.monotonic() < deadline:
+            if marker.exists():
+                marker_value = marker.read_text(encoding="ascii")
+                if "|" in marker_value:
+                    break
+            if worker_process.poll() is not None:
+                pytest.fail(f"Worker exited before starting the supervised child: {worker_process.returncode}")
+            time.sleep(0.05)
+        child_pid_text, child_started_text = marker_value.split("|", 1)
+        child_pid = int(child_pid_text)
+        child_started_at = datetime.fromisoformat(child_started_text)
+        assert process_identity_matches(child_pid, child_started_at) is True
+
+        supervisor.kill()
+        supervisor.wait(timeout=5)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and process_identity_matches(child_pid, child_started_at) is not False:
+            time.sleep(0.025)
+        assert process_identity_matches(child_pid, child_started_at) is False
+
+        supervisor = start_supervisor()
+        wait_ready(supervisor)
+        worker_process.wait(timeout=10)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            with factory() as db:
+                if db.get(Task, task_id).status == "interrupted":
+                    break
+            time.sleep(0.05)
+        with factory() as db:
+            assert db.get(Task, task_id).status == "interrupted"
+            assert db.get(Task, sibling_id).status == "queued"
+            worker = db.scalar(select(WorkerRecord).where(WorkerRecord.worker_id == worker_id))
+            assert worker.current_task_id is None and worker.status == "error"
+            assert db.scalar(
+                select(TaskEvent.id).where(
+                    TaskEvent.task_id == task_id,
+                    TaskEvent.event_type == "process.stop_confirmed",
+                )
+            ) is not None
+    finally:
+        if worker_process is not None and worker_process.poll() is None:
+            worker_process.terminate()
+            worker_process.wait(timeout=5)
+        if supervisor is not None and supervisor.poll() is None:
+            supervisor.terminate()
+            supervisor.wait(timeout=5)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="The independent Worker process identity is Windows-specific")
+def test_fastapi_and_independent_worker_share_the_database(file_store):
+    _engine, factory = file_store
+    from backend.api.dependencies import get_current_user
+    from backend.main import app
+    from backend.storage.database import get_db
+
+    with factory() as db:
+        user = User(username=f"api-user-{uuid4().hex}", display_name="API worker test", status="active")
+        project = Project(
+            owner=user,
+            name=f"api-project-{uuid4().hex[:8]}",
+            root_path=f"D:/RemoteAgent/projects/{uuid4().hex}",
+            project_type="managed",
+            status="active",
+        )
+        remote_session = SessionRecord(user=user, project=project, status="active", title="API worker test")
+        db.add_all([user, project, remote_session])
+        db.commit()
+        user_id, project_id, session_id = user.id, project.id, remote_session.id
+
+    def override_db():
+        db = factory()
+        try:
+            yield db
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_db
+    app.dependency_overrides[get_current_user] = lambda: user
+    process = None
+    supervisor = None
+    try:
+        async def create_and_approve():
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                created = await client.post(
+                    "/api/tasks",
+                    json={
+                        "project_id": str(project_id),
+                        "session_id": str(session_id),
+                        "agent_type": "codex",
+                        "task_type": "mock",
+                        "description": "API created task for Worker process",
+                    },
+                )
+                assert created.status_code == 201
+                api_task_id = UUID(created.json()["id"])
+                with factory() as db:
+                    approval = db.scalar(select(Approval).where(Approval.task_id == api_task_id))
+                decided = await client.post(
+                    f"/api/approvals/{approval.id}/approve",
+                    json={"reason": "integration test"},
+                )
+                assert decided.status_code == 200 and decided.json()["status"] == "approved"
+                return api_task_id
+
+        api_task_id = asyncio.run(create_and_approve())
+        database_url = "sqlite:///" + (factory.kw["bind"].url.database or "").replace("\\", "/")
+        environment = os.environ.copy()
+        pipe_name = f"RemoteAgent.Test.{uuid4().hex}"
+        environment.update(
+            {
+                "REMOTE_AGENT_DATABASE_URL": database_url,
+                "REMOTE_AGENT_SUPERVISOR_PIPE_NAME": pipe_name,
+                "REMOTE_AGENT_SUPERVISOR_RECOVERY_INTERVAL": "0.1",
+                "REMOTE_AGENT_SUPERVISOR_STARTUP_TIMEOUT": "10",
+                "REMOTE_AGENT_WORKER_ID": f"integration-{uuid4().hex}",
+                "REMOTE_AGENT_WORKER_POLL_INTERVAL": "0.05",
+                "REMOTE_AGENT_WORKER_HEARTBEAT_INTERVAL": "0.1",
+                "REMOTE_AGENT_WORKER_STALE_AFTER": "1",
+            }
+        )
+        supervisor = subprocess.Popen(
+            [sys.executable, "-m", "backend.process.supervisor_main"],
+            cwd=str(__import__("pathlib").Path(__file__).resolve().parents[1]),
+            env=environment,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+        )
+        health_client = SupervisorClient(
+            pipe_name,
+            worker_id="test-health",
+            instance_id=str(uuid4()),
+            process_id=os.getpid(),
+        )
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            try:
+                if health_client.health() == "READY":
+                    break
+            except Exception:
+                pass
+            if supervisor.poll() is not None:
+                pytest.fail(f"Supervisor exited during startup: {supervisor.returncode}")
+            time.sleep(0.05)
+        else:
+            pytest.fail("Supervisor did not become READY")
+        process = subprocess.Popen(
+            [sys.executable, "-m", "backend.workers.main"],
+            cwd=str(__import__("pathlib").Path(__file__).resolve().parents[1]),
+            env=environment,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+        )
+        deadline = time.monotonic() + 15
+        status = None
+        while time.monotonic() < deadline:
+            with factory() as db:
+                    status = db.get(Task, api_task_id).status
+            if status in {"succeeded", "failed", "interrupted"} or process.poll() is not None:
+                break
+            time.sleep(0.05)
+        assert status == "succeeded", f"Independent Worker did not complete the API task; process exit={process.poll()}"
+        process.send_signal(signal.CTRL_BREAK_EVENT)
+        process.wait(timeout=10)
+        with factory() as db:
+            record = db.scalar(select(WorkerRecord).where(WorkerRecord.process_id == process.pid))
+            assert record is not None and record.status == "stopped"
+    finally:
+        if process is not None and process.poll() is None:
+            try:
+                process.send_signal(signal.CTRL_BREAK_EVENT)
+                process.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                process.terminate()
+                process.wait(timeout=5)
+        if supervisor is not None and supervisor.poll() is None:
+            supervisor.terminate()
+            supervisor.wait(timeout=5)
+        app.dependency_overrides.clear()
