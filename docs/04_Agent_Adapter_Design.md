@@ -18,6 +18,10 @@ class AgentAdapter(Protocol):
 ## 2. Codex Adapter
 
 - 本机版本：Codex CLI 0.148.0。
+- 运行环境使用 RemoteAgent 专用 CODEX_HOME（默认 `data/codex_home`），静态模板
+  `config/codex/config.toml` 仅在目标运行目录 `config.toml` 不存在时幂等部署；认证与
+  Session rollout 只允许落在运行目录，不继承用户默认 CODEX_HOME，也不自动传递
+  `CODEX_API_KEY`。运行目录必须解析在 RemoteAgent 根目录内，且不允许符号链接或重解析点。
 - `codex exec` 提供非交互任务运行，可通过 `--json` 获取 JSONL 事件；`-C` 绑定工作目录；默认会持久化会话，除非选择 `--ephemeral`。
 - `codex exec resume <SESSION_ID> <PROMPT>` 支持按明确 ID 继续。应用持久化 ID 并再次校验项目 cwd；禁止 `--last` 用于生产恢复。
 - 也可评估 Codex app-server/官方 SDK 作为长期交互和事件流方案；正式采用前比较当前安装版本的稳定性及自定义 Provider 兼容性。

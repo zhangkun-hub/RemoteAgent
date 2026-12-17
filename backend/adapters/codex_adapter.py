@@ -1,0 +1,332 @@
+"""Codex CLI adapter implementing the shared AgentAdapter contract."""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+from sqlalchemy import select
+from sqlalchemy.orm import selectinload, sessionmaker
+
+from backend.adapters.base import AdapterResult, TaskCancelled, TaskInput, TaskTimedOut
+from backend.adapters.codex_cli import (
+    SAFE_SANDBOX_MODES,
+    CodexCliError,
+    CodexCliPaths,
+    assert_no_forbidden_arguments,
+    build_argv,
+    build_env,
+)
+from backend.adapters.codex_jsonl import (
+    CodexEvent,
+    CodexJsonlError,
+    CodexJsonlParser,
+    extract_item_text,
+    extract_item_type,
+    extract_thread_id,
+    extract_usage,
+)
+from backend.process.ipc import OutputOverflowError, StdinBackpressure
+from backend.services.session_service import SessionService
+from backend.settings import Settings
+from backend.storage.models import AgentSession, Project, Task, User
+
+logger = logging.getLogger(__name__)
+
+
+class CodexAdapter:
+    """Run a RemoteAgent task through the pinned, Supervisor-managed Codex CLI."""
+
+    def __init__(
+        self,
+        session_factory: sessionmaker,
+        settings: Settings,
+        *,
+        cli_paths: CodexCliPaths | None = None,
+        sandbox: str | None = None,
+        project_root: Path | None = None,
+    ):
+        self.session_factory = session_factory
+        self.settings = settings
+        self.cli_paths = cli_paths or CodexCliPaths(
+            node_exe=settings.codex_node_exe,
+            js_entry=settings.codex_js_entry,
+            codex_home=settings.codex_home,
+            expected_version=settings.codex_expected_version,
+            config_template=settings.codex_config_template,
+        )
+        self.sandbox = sandbox or settings.codex_sandbox
+        self.project_root = project_root
+
+    def execute(
+        self,
+        task: TaskInput,
+        *,
+        emit: Callable[[str, str | None, dict | None], None],
+        cancellation_requested: Callable[[], bool],
+        process_supervisor,
+    ) -> AdapterResult:
+        if self.sandbox not in SAFE_SANDBOX_MODES:
+            raise CodexCliError(f"Refusing unsafe Codex sandbox mode: {self.sandbox!r}")
+        self.cli_paths.validate(self.project_root)
+        self.cli_paths.verify_version()
+
+        working_directory, native_session_id, agent_session_id, session_id, user_id = (
+            self._prepare_agent_session(task.id)
+        )
+        argv = build_argv(
+            self.cli_paths,
+            cwd=working_directory,
+            sandbox=self.sandbox,
+            resume_id=native_session_id,
+            model=self.settings.codex_model,
+            skip_git_repo_check=self.settings.codex_skip_git_repo_check,
+        )
+        assert_no_forbidden_arguments(argv)
+        env = build_env(self.cli_paths)
+
+        emit("task.progress", "Starting Codex CLI", {"agent": "codex", "phase": "start"})
+        try:
+            managed = process_supervisor.start(argv, cwd=working_directory, env=env, stdio=True)
+        except Exception as exc:
+            raise CodexCliError(f"Could not start Codex CLI: {exc}") from exc
+
+        if not self._deliver_prompt(process_supervisor, task.description.encode("utf-8")):
+            process_supervisor.terminate(managed)
+            return AdapterResult(
+                False,
+                "stdin delivery failed",
+                exit_code=1,
+                error_message="stdin delivery failed",
+            )
+        process_supervisor.close_stdin()
+
+        parser = CodexJsonlParser(max_record_bytes=self.settings.codex_jsonl_max_record_bytes)
+        state: dict[str, Any] = {
+            "thread_id": None,
+            "turn_completed": False,
+            "turn_failed": False,
+            "saw_error": False,
+            "final_text": "",
+            "usage": {},
+        }
+        stdout_seq = 0
+        stderr_seq = 0
+        stdout_eof = False
+        stderr_eof = False
+        deadline = None if task.timeout_seconds is None else time.monotonic() + task.timeout_seconds
+
+        try:
+            while not (stdout_eof and stderr_eof):
+                if cancellation_requested():
+                    process_supervisor.terminate(managed)
+                    raise TaskCancelled("Codex execution cancelled")
+                if deadline is not None and time.monotonic() >= deadline:
+                    process_supervisor.terminate(managed)
+                    raise TaskTimedOut("Codex execution timed out")
+
+                progressed = False
+                if not stdout_eof:
+                    _stream, stdout_seq, data, stdout_eof = process_supervisor.read_output(
+                        "stdout",
+                        after_seq=stdout_seq,
+                        max_bytes=self.settings.supervisor_output_chunk_size,
+                    )
+                    if data:
+                        progressed = True
+                        for event in parser.feed(data):
+                            self._apply_event(event, state, emit)
+                            self._persist_thread_id(
+                                event, state, native_session_id, session_id, user_id, agent_session_id
+                            )
+                if not stderr_eof:
+                    _stream, stderr_seq, data, stderr_eof = process_supervisor.read_output(
+                        "stderr",
+                        after_seq=stderr_seq,
+                        max_bytes=self.settings.supervisor_output_chunk_size,
+                    )
+                    if data:
+                        progressed = True
+                        emit(
+                            "task.log",
+                            data.decode("utf-8", errors="replace")[:4000],
+                            {"agent": "codex", "stream": "stderr"},
+                        )
+                if not progressed:
+                    time.sleep(self.settings.codex_output_poll_interval)
+
+            for event in parser.finalize():
+                self._apply_event(event, state, emit)
+                self._persist_thread_id(
+                    event, state, native_session_id, session_id, user_id, agent_session_id
+                )
+
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            result = process_supervisor.wait(
+                managed,
+                timeout_seconds=remaining,
+                cancellation_requested=cancellation_requested,
+                poll_interval=self.settings.codex_output_poll_interval,
+            )
+            if result.state == "cancelled":
+                raise TaskCancelled("Codex execution cancelled")
+            if result.state == "timed_out":
+                raise TaskTimedOut("Codex execution timed out")
+            exit_code = result.exit_code
+        except OutputOverflowError as exc:
+            return AdapterResult(
+                False, "Codex output overflowed", exit_code=1, error_message=str(exc)
+            )
+        except CodexJsonlError as exc:
+            process_supervisor.terminate(managed)
+            return AdapterResult(
+                False, "Codex output could not be parsed", exit_code=1, error_message=str(exc)
+            )
+        except (TaskCancelled, TaskTimedOut):
+            raise
+
+        succeeded = (
+            state["turn_completed"]
+            and not state["turn_failed"]
+            and not state["saw_error"]
+            and exit_code == 0
+        )
+        summary = state["final_text"] or ("Codex completed" if succeeded else "Codex failed")
+        error_message = None if succeeded else "Codex run did not reach a successful terminal state"
+        return AdapterResult(
+            succeeded,
+            summary[:2000],
+            exit_code=exit_code,
+            error_message=error_message,
+        )
+
+    def _deliver_prompt(self, supervisor, prompt: bytes) -> bool:
+        chunk_size = 64 * 1024
+        deadline = time.monotonic() + self.settings.supervisor_stdin_flush_timeout
+        for offset in range(0, len(prompt), chunk_size):
+            chunk = prompt[offset : offset + chunk_size]
+            while True:
+                if time.monotonic() >= deadline:
+                    return False
+                try:
+                    response = supervisor.write_stdin(chunk)
+                except StdinBackpressure:
+                    time.sleep(self.settings.codex_output_poll_interval)
+                    continue
+                if response.get("accepted"):
+                    break
+                time.sleep(self.settings.codex_output_poll_interval)
+        status = supervisor.flush_stdin(self.settings.supervisor_stdin_flush_timeout)
+        return bool(status.get("flushed"))
+
+    @staticmethod
+    def _apply_event(
+        event: CodexEvent,
+        state: dict[str, Any],
+        emit: Callable[[str, str | None, dict | None], None],
+    ) -> None:
+        event_type = event.type
+        if event_type == "thread.started":
+            thread_id = extract_thread_id(event)
+            if thread_id:
+                state["thread_id"] = thread_id
+            emit("agent.session", None, {"agent": "codex", "thread_id": thread_id})
+        elif event_type == "turn.started":
+            emit("task.progress", "Codex turn started", {"agent": "codex"})
+        elif event_type == "item.started":
+            emit("task.progress", None, {"agent": "codex", "item_type": extract_item_type(event)})
+        elif event_type == "item.completed":
+            text = extract_item_text(event)
+            item_type = extract_item_type(event)
+            if text and item_type == "agent_message":
+                state["final_text"] = text
+            emit(
+                "agent.output",
+                text[:2000] if text else None,
+                {"agent": "codex", "item_type": item_type},
+            )
+        elif event_type == "turn.completed":
+            state["turn_completed"] = True
+            state["usage"] = extract_usage(event)
+            emit("turn.completed", None, {"agent": "codex", "usage": state["usage"]})
+        elif event_type == "turn.failed":
+            state["turn_failed"] = True
+            emit("task.error", "Codex turn failed", {"agent": "codex"})
+        elif event_type == "error":
+            state["saw_error"] = True
+            emit(
+                "task.error",
+                str(event.data.get("message", "Codex error"))[:1000],
+                {"agent": "codex"},
+            )
+        else:
+            emit("agent.event", None, {"agent": "codex", "event_type": event_type})
+
+    def _persist_thread_id(
+        self,
+        event: CodexEvent,
+        state: dict[str, Any],
+        native_session_id: str | None,
+        session_id: UUID,
+        user_id: UUID,
+        agent_session_id: UUID | None,
+    ) -> None:
+        if event.type != "thread.started" or native_session_id is not None:
+            return
+        thread_id = state.get("thread_id")
+        if not thread_id or agent_session_id is None:
+            return
+        try:
+            with self.session_factory() as db:
+                user = db.get(User, user_id)
+                SessionService(db).patch_agent_session(
+                    user,
+                    session_id,
+                    agent_session_id,
+                    native_session_id=thread_id,
+                    status=None,
+                )
+                db.commit()
+        except Exception:
+            logger.exception("Could not persist Codex native_session_id session_id=%s", session_id)
+
+    def _prepare_agent_session(self, task_id: UUID) -> tuple[str, UUID | None, UUID | None, UUID, UUID]:
+        with self.session_factory() as db:
+            task = db.scalar(
+                select(Task)
+                .where(Task.id == task_id)
+                .options(selectinload(Task.user), selectinload(Task.project), selectinload(Task.session))
+            )
+            if task is None or task.user is None or task.project is None:
+                raise CodexCliError("Task or its owner/project is missing")
+            if task.agent_type not in (None, "codex"):
+                raise CodexCliError(f"CodexAdapter cannot run agent_type {task.agent_type!r}")
+            if task.project.status != "active":
+                raise CodexCliError("Project is not active")
+            root = Path(task.project.root_path).resolve()
+            if not root.is_dir():
+                raise CodexCliError("Project root directory does not exist")
+            working_directory = str(root)
+            agent = db.scalar(
+                select(AgentSession).where(
+                    AgentSession.session_id == task.session_id,
+                    AgentSession.agent_type == "codex",
+                    AgentSession.working_directory == working_directory,
+                )
+            )
+            if agent is None:
+                record = SessionService(db).create_agent_session(
+                    task.user,
+                    task.session_id,
+                    agent_type="codex",
+                    working_directory=working_directory,
+                    native_session_id=None,
+                )
+                db.commit()
+                return working_directory, None, record.id, task.session_id, task.user.id
+            native = agent.native_session_id if agent.status == "active" else None
+            return working_directory, native, agent.id, task.session_id, task.user.id

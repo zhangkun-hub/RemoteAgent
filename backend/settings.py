@@ -32,6 +32,16 @@ class Settings(BaseSettings):
     supervisor_stdin_max_pending: int = Field(default=32, gt=0, le=1000)
     supervisor_stdin_flush_timeout: float = Field(default=30.0, gt=0, le=300)
     supervisor_output_chunk_size: int = Field(default=64 * 1024, ge=1024, le=1024 * 1024)
+    codex_node_exe: str = "D:/nodejs/node.exe"
+    codex_js_entry: str = "C:/Users/ZhangKun/AppData/Roaming/npm/node_modules/@openai/codex/bin/codex.js"
+    codex_expected_version: str = "0.148.0"
+    codex_home: str = "D:/RemoteAgent/data/codex_home"
+    codex_config_template: str = "D:/RemoteAgent/config/codex/config.toml"
+    codex_sandbox: str = "read-only"
+    codex_model: str | None = None
+    codex_skip_git_repo_check: bool = False
+    codex_jsonl_max_record_bytes: int = Field(default=1_000_000, gt=0)
+    codex_output_poll_interval: float = Field(default=0.05, gt=0, le=10)
 
     model_config = SettingsConfigDict(
         env_prefix="REMOTE_AGENT_",

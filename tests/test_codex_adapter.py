@@ -1,0 +1,274 @@
+import json
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import create_engine, event, select
+from sqlalchemy.orm import sessionmaker
+
+from backend.adapters.base import AdapterResult, TaskCancelled, TaskInput, TaskTimedOut
+from backend.adapters.codex_adapter import CodexAdapter
+from backend.adapters.codex_cli import CodexCliError, CodexCliPaths
+from backend.settings import Settings
+from backend.storage.models import Base, Project, SessionRecord, Task, User
+from backend.storage.models.agent_session import AgentSession
+from backend.storage.models.base import utc_now
+
+
+@pytest.fixture
+def db_factory(tmp_path):
+    engine = create_engine(
+        f"sqlite:///{(tmp_path / 'adapter.sqlite3').as_posix()}",
+        connect_args={"check_same_thread": False},
+    )
+
+    @event.listens_for(engine, "connect")
+    def configure_sqlite(connection, _record):
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute("PRAGMA busy_timeout=5000")
+
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False, autoflush=False)
+    yield factory
+    engine.dispose()
+
+
+def seed_codex_task(factory, root, *, agent_type="codex", timeout=None, description="hello"):
+    with factory() as db:
+        user = User(username=f"u-{uuid4().hex}", display_name="Codex test", status="active")
+        project = Project(
+            owner=user,
+            name=f"p-{uuid4().hex[:8]}",
+            root_path=str(root),
+            project_type="managed",
+            status="active",
+        )
+        remote_session = SessionRecord(user=user, project=project, status="active", title="t")
+        task = Task(
+            user=user,
+            project=project,
+            session=remote_session,
+            agent_type=agent_type,
+            task_type="codex",
+            description=description,
+            priority=5,
+            timeout_seconds=timeout,
+            status="running",
+            queued_at=utc_now(),
+        )
+        db.add_all([user, project, remote_session, task])
+        db.commit()
+        return task.id, user.id, remote_session.id, project.id
+
+
+def make_cli_paths(tmp_path, version="0.148.0"):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    node = tmp_path / "node.exe"
+    node.write_text("fake")
+    codex_dir = tmp_path / "node_modules" / "@openai" / "codex"
+    (codex_dir / "bin").mkdir(parents=True)
+    codex = codex_dir / "bin" / "codex.js"
+    codex.write_text("// fake")
+    (codex_dir / "package.json").write_text(json.dumps({"version": version}))
+    home = tmp_path / "CODEX_HOME"
+    return CodexCliPaths(str(node), str(codex), str(home), "0.148.0")
+
+
+class FakeSupervisor:
+    def __init__(self, stdout=b"", stderr=b"", exit_code=0, state="succeeded", blocking=False):
+        self.stdout = stdout
+        self.stderr = stderr
+        self.exit_code = exit_code
+        self.state = state
+        self.argv = None
+        self.cwd = None
+        self.env = None
+        self.stdin = bytearray()
+        self.closed = False
+        self.terminated = False
+        self._stdout_seq = 0
+        self._stderr_seq = 0
+        self.blocking = blocking
+
+    def start(self, command, *, cwd=None, env=None, stdio=False):
+        self.argv = list(command)
+        self.cwd = cwd
+        self.env = env
+        return SimpleNamespace(process_id=123, process_started_at="2026-01-01T00:00:00+00:00")
+
+    def write_stdin(self, data):
+        self.stdin.extend(data)
+        return {"accepted": True, "pending": 0}
+
+    def flush_stdin(self, timeout=None):
+        return {
+            "flushed": True,
+            "written_bytes": len(self.stdin),
+            "pending_bytes": 0,
+            "closed": self.closed,
+            "error": None,
+        }
+
+    def close_stdin(self):
+        self.closed = True
+
+    def read_output(self, stream, *, after_seq=0, max_bytes=65536):
+        if self.blocking:
+            return stream, 0, b"", False
+        payload = self.stdout if stream == "stdout" else self.stderr
+        attr = "_stdout_seq" if stream == "stdout" else "_stderr_seq"
+        seq = getattr(self, attr)
+        if seq >= len(payload):
+            return stream, seq, b"", True
+        chunk = payload[seq : seq + max_bytes]
+        setattr(self, attr, seq + len(chunk))
+        return stream, seq + len(chunk), chunk, seq + len(chunk) >= len(payload)
+
+    def wait(self, managed, *, timeout_seconds=None, cancellation_requested=None, poll_interval=0.1):
+        return SimpleNamespace(state=self.state, exit_code=self.exit_code)
+
+    def terminate(self, managed, *, exit_code=1):
+        self.terminated = True
+        return 1
+
+
+def jsonl(thread_id="thread-abc"):
+    return (
+        f'{{"type":"thread.started","thread_id":"{thread_id}"}}\n'
+        '{"type":"turn.started"}\n'
+        '{"type":"item.completed","item":{"type":"agent_message","text":"hello world"}}\n'
+        '{"type":"turn.completed","usage":{"input_tokens":5}}\n'
+    ).encode("utf-8")
+
+
+def test_new_session_succeeds_and_persists_thread_id(db_factory, tmp_path):
+    root = tmp_path / "proj"
+    root.mkdir()
+    task_id, user_id, session_id, project_id = seed_codex_task(db_factory, root)
+    adapter = CodexAdapter(db_factory, Settings(codex_output_poll_interval=0.01), cli_paths=make_cli_paths(tmp_path / "cli"), project_root=tmp_path)
+    supervisor = FakeSupervisor(stdout=jsonl())
+    events = []
+    result = adapter.execute(
+        TaskInput(task_id, project_id, "codex", "hello", 30),
+        emit=lambda t, c, m: events.append((t, c, m)),
+        cancellation_requested=lambda: False,
+        process_supervisor=supervisor,
+    )
+    assert result.succeeded is True
+    assert "resume" not in supervisor.argv
+    assert "--json" in supervisor.argv
+    with db_factory() as db:
+        agent = db.scalar(
+            select(AgentSession).where(
+                AgentSession.session_id == session_id,
+                AgentSession.agent_type == "codex",
+            )
+        )
+        assert agent is not None and agent.native_session_id == "thread-abc"
+    assert any(kind == "agent.output" for kind, _c, _m in events)
+
+
+def test_existing_native_session_is_resumed(db_factory, tmp_path):
+    root = tmp_path / "proj"
+    root.mkdir()
+    task_id, user_id, session_id, project_id = seed_codex_task(db_factory, root)
+    with db_factory() as db:
+        db.add(
+            AgentSession(
+                session_id=session_id,
+                agent_type="codex",
+                native_session_id="existing-thread",
+                working_directory=str(root.resolve()),
+                status="active",
+            )
+        )
+        db.commit()
+    adapter = CodexAdapter(db_factory, Settings(codex_output_poll_interval=0.01), cli_paths=make_cli_paths(tmp_path / "cli"), project_root=tmp_path)
+    supervisor = FakeSupervisor(stdout=jsonl("existing-thread"))
+    result = adapter.execute(
+        TaskInput(task_id, project_id, "codex", "hello", 30),
+        emit=lambda t, c, m: None,
+        cancellation_requested=lambda: False,
+        process_supervisor=supervisor,
+    )
+    assert result.succeeded is True
+    assert "resume" in supervisor.argv
+    assert "existing-thread" in supervisor.argv
+
+
+def test_turn_failed_maps_to_failure(db_factory, tmp_path):
+    root = tmp_path / "proj"
+    root.mkdir()
+    task_id, _u, _s, project_id = seed_codex_task(db_factory, root)
+    adapter = CodexAdapter(db_factory, Settings(codex_output_poll_interval=0.01), cli_paths=make_cli_paths(tmp_path / "cli"), project_root=tmp_path)
+    stdout = b'{"type":"thread.started","thread_id":"t"}\n{"type":"turn.failed"}\n'
+    supervisor = FakeSupervisor(stdout=stdout, exit_code=1, state="failed")
+    result = adapter.execute(
+        TaskInput(task_id, project_id, "codex", "hello", 30),
+        emit=lambda t, c, m: None,
+        cancellation_requested=lambda: False,
+        process_supervisor=supervisor,
+    )
+    assert result.succeeded is False
+
+
+def test_missing_turn_completed_is_not_success(db_factory, tmp_path):
+    root = tmp_path / "proj"
+    root.mkdir()
+    task_id, _u, _s, project_id = seed_codex_task(db_factory, root)
+    adapter = CodexAdapter(db_factory, Settings(codex_output_poll_interval=0.01), cli_paths=make_cli_paths(tmp_path / "cli"), project_root=tmp_path)
+    stdout = b'{"type":"thread.started","thread_id":"t"}\n{"type":"turn.started"}\n'
+    supervisor = FakeSupervisor(stdout=stdout, exit_code=0, state="succeeded")
+    result = adapter.execute(
+        TaskInput(task_id, project_id, "codex", "hello", 30),
+        emit=lambda t, c, m: None,
+        cancellation_requested=lambda: False,
+        process_supervisor=supervisor,
+    )
+    assert result.succeeded is False
+
+
+def test_agent_type_mismatch_is_rejected(db_factory, tmp_path):
+    root = tmp_path / "proj"
+    root.mkdir()
+    task_id, _u, _s, project_id = seed_codex_task(db_factory, root, agent_type="claude_code")
+    adapter = CodexAdapter(db_factory, Settings(), cli_paths=make_cli_paths(tmp_path / "cli"), project_root=tmp_path)
+    with pytest.raises(CodexCliError, match="agent_type"):
+        adapter.execute(
+            TaskInput(task_id, project_id, "claude_code", "hello", 30),
+            emit=lambda t, c, m: None,
+            cancellation_requested=lambda: False,
+            process_supervisor=FakeSupervisor(),
+        )
+
+
+def test_cancellation_terminates_and_raises(db_factory, tmp_path):
+    root = tmp_path / "proj"
+    root.mkdir()
+    task_id, _u, _s, project_id = seed_codex_task(db_factory, root)
+    adapter = CodexAdapter(db_factory, Settings(codex_output_poll_interval=0.01), cli_paths=make_cli_paths(tmp_path / "cli"), project_root=tmp_path)
+    supervisor = FakeSupervisor()
+    with pytest.raises(TaskCancelled):
+        adapter.execute(
+            TaskInput(task_id, project_id, "codex", "hello", 30),
+            emit=lambda t, c, m: None,
+            cancellation_requested=lambda: True,
+            process_supervisor=supervisor,
+        )
+    assert supervisor.terminated is True
+
+
+def test_timeout_terminates_and_raises(db_factory, tmp_path):
+    root = tmp_path / "proj"
+    root.mkdir()
+    task_id, _u, _s, project_id = seed_codex_task(db_factory, root, timeout=1)
+    adapter = CodexAdapter(db_factory, Settings(codex_output_poll_interval=0.01), cli_paths=make_cli_paths(tmp_path / "cli"), project_root=tmp_path)
+    supervisor = FakeSupervisor(blocking=True)
+    with pytest.raises(TaskTimedOut):
+        adapter.execute(
+            TaskInput(task_id, project_id, "codex", "hello", 1),
+            emit=lambda t, c, m: None,
+            cancellation_requested=lambda: False,
+            process_supervisor=supervisor,
+        )
+    assert supervisor.terminated is True

@@ -1,0 +1,3 @@
+# RemoteAgent Codex static configuration template.
+# Deployed once into the runtime CODEX_HOME (data/codex_home/config.toml) if
+# that file does not exist. No MCP servers, credentials, or trust grants here.

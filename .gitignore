@@ -28,6 +28,7 @@ config/secrets.*
 # Runtime data; project files should be managed in their own repositories
 data/*.db
 data/*.db-*
+data/codex_home/
 /logs/
 /downloads/
 /backups/
