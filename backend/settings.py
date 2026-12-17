@@ -24,6 +24,14 @@ class Settings(BaseSettings):
     supervisor_recovery_interval: float = Field(default=3.0, gt=0, le=300)
     supervisor_operation_timeout: float = Field(default=15.0, gt=0, le=300)
     supervisor_startup_timeout: float = Field(default=120.0, gt=0, le=900)
+    supervisor_spool_dir: str = "D:/RemoteAgent/data/spool"
+    supervisor_output_memory_limit: int = Field(default=8 * 1024 * 1024, gt=0)
+    supervisor_output_memory_global_limit: int = Field(default=256 * 1024 * 1024, gt=0)
+    supervisor_output_execution_limit: int = Field(default=256 * 1024 * 1024, gt=0)
+    supervisor_spool_global_limit: int = Field(default=1024 * 1024 * 1024, gt=0)
+    supervisor_stdin_max_pending: int = Field(default=32, gt=0, le=1000)
+    supervisor_stdin_flush_timeout: float = Field(default=30.0, gt=0, le=300)
+    supervisor_output_chunk_size: int = Field(default=64 * 1024, ge=1024, le=1024 * 1024)
 
     model_config = SettingsConfigDict(
         env_prefix="REMOTE_AGENT_",

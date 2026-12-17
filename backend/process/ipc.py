@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import base64
 import json
 import os
 import threading
@@ -22,6 +23,14 @@ class SupervisorNotReady(SupervisorUnavailable):
 
 class ExecutionLost(RuntimeError):
     """The Supervisor confirmed this execution no longer has a live Job."""
+
+
+class StdinBackpressure(SupervisorUnavailable):
+    """The Supervisor stdin queue is full; retry or stop the task."""
+
+
+class OutputOverflowError(SupervisorUnavailable):
+    """The Supervisor terminated the Job because output exceeded its quota."""
 
 
 def _token_user_sid(token) -> str:
@@ -283,7 +292,6 @@ class SupervisorClient:
         self.process_id = process_id
         self.execution_id: str | None = None
         self.job_id: str | None = None
-        self._has_process = False
 
     def bind_execution(self, task_id: str, execution_id: str, job_id: str) -> None:
         self.task_id = task_id
@@ -338,6 +346,10 @@ class SupervisorClient:
                 raise SupervisorNotReady(response.get("detail", "Supervisor is not READY"))
             if response.get("error") == "ExecutionLost":
                 raise ExecutionLost(response.get("detail", "Execution has stopped"))
+            if response.get("error") == "StdinBackpressure":
+                raise StdinBackpressure(response.get("detail", "stdin queue is full"))
+            if response.get("error") == "OutputOverflow":
+                raise OutputOverflowError(response.get("detail", "output quota exceeded"))
             raise SupervisorUnavailable(response.get("detail", "Supervisor rejected the request"))
         return response["result"]
 
@@ -374,20 +386,58 @@ class SupervisorClient:
             raise ExecutionLost("Supervisor confirmed the execution Job is stopped")
         return True
 
-    def start(self, command, *, cwd=None, env=None):
+    def start(self, command, *, cwd=None, env=None, stdio=False):
         if not self.execution_id or not self.job_id:
             raise RuntimeError("No execution is bound to this Worker")
-        result = self._request("start", argv=list(command), cwd=cwd, env=env)
-        self._has_process = True
+        result = self._request("start", argv=list(command), cwd=cwd, env=env, stdio=stdio)
         return RemoteManagedProcess(self, int(result["pid"]), result["process_started_at"])
 
-    @property
-    def active_process_count(self) -> int:
-        return 1 if self._has_process else 0
+    def active_processes(self) -> int:
+        """Query the Supervisor for the real Job active-process count."""
+        if not self.execution_id or not self.job_id:
+            return 0
+        result = self._request("active_processes")
+        count = int(result.get("count") or 0)
+        return max(0, count)
+
+    def write_stdin(self, data: bytes) -> dict[str, Any]:
+        if not isinstance(data, bytes):
+            raise TypeError("stdin data must be bytes")
+        result = self._request("write_stdin", data_b64=base64.b64encode(data).decode("ascii"))
+        return {"accepted": bool(result.get("accepted")), "pending": int(result.get("pending", 0))}
+
+    def close_stdin(self) -> None:
+        self._request("close_stdin")
+
+    def flush_stdin(self, timeout: float | None = None) -> dict[str, Any]:
+        result = self._request("stdin_flush", timeout=timeout)
+        return {
+            "flushed": bool(result.get("flushed")),
+            "written_bytes": int(result.get("written_bytes", 0)),
+            "pending_bytes": int(result.get("pending_bytes", 0)),
+            "closed": bool(result.get("closed")),
+            "error": result.get("error"),
+        }
+
+    def stdin_status(self) -> dict[str, Any]:
+        return dict(self._request("stdin_status"))
+
+    def read_output(self, stream: str, *, after_seq: int = 0, max_bytes: int = 64 * 1024):
+        result = self._request(
+            "read_output",
+            stream=stream,
+            after_seq=int(after_seq),
+            max_bytes=int(max_bytes),
+        )
+        return (
+            result["stream"],
+            int(result["sequence"]),
+            base64.b64decode(result["data_b64"]),
+            bool(result["eof"]),
+        )
 
     def terminate(self, managed, *, exit_code: int = 1) -> int:
         result = self._request("terminate", exit_code=exit_code)
-        self._has_process = False
         return int(result.get("exit_code") or 0)
 
     def wait(self, managed, *, timeout_seconds=None, cancellation_requested=None, poll_interval=0.1):
@@ -395,7 +445,6 @@ class SupervisorClient:
         while True:
             status = self._request("process_status")
             if status["stopped"]:
-                self._has_process = False
                 return RemoteProcessResult(status["state"], status.get("exit_code"))
             cancelled = cancellation_requested() if callable(cancellation_requested) else bool(
                 cancellation_requested and cancellation_requested.is_set()
@@ -411,7 +460,6 @@ class SupervisorClient:
     def close(self) -> None:
         if self.execution_id:
             result = self._request("stop_execution")
-            self._has_process = False
             if not result.get("confirmed"):
                 raise SupervisorUnavailable("Supervisor did not confirm execution process-tree shutdown")
 
@@ -420,7 +468,6 @@ class SupervisorClient:
             self._request("execution_finished")
             self.execution_id = None
             self.job_id = None
-            self._has_process = False
 
 
 class RemoteManagedProcess:

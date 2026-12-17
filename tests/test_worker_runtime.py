@@ -581,8 +581,7 @@ def test_stop_confirmation_failure_keeps_task_and_project_owned(file_store):
         def bind_execution(self, task_id, execution_id, job_id):
             self.task_id, self.execution_id, self.job_id = task_id, execution_id, job_id
 
-        @property
-        def active_process_count(self):
+        def active_processes(self):
             return 0
 
         def close(self):
@@ -895,6 +894,144 @@ def test_named_pipe_launches_and_stops_real_job_process(file_store):
                 and event.metadata_json.get("execution_id") == str(execution_id)
             }
             assert {"process.start_requested", "process.job_created", "process.started", "process.stop_requested", "process.stop_confirmed"} <= execution_events
+    finally:
+        pipe.stop()
+        server.join(timeout=2)
+        if client.execution_id:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+
+def _seed_running_execution(factory, task_id):
+    worker_id = f"pipe-stdio-{uuid4().hex}"
+    worker_instance_id = uuid4()
+    execution_id = uuid4()
+    job_id = uuid4()
+    started_at = process_started_at(os.getpid())
+    assert started_at is not None
+    with factory() as db:
+        with transaction(db):
+            TaskStateMachine(db).transition(task_id, "running", "task.started")
+            task = db.get(Task, task_id)
+            append_event(
+                db,
+                task,
+                "execution.created",
+                metadata={"execution_id": str(execution_id), "job_id": str(job_id)},
+            )
+            db.add(
+                WorkerRecord(
+                    worker_id=worker_id,
+                    instance_id=worker_instance_id,
+                    process_id=os.getpid(),
+                    process_started_at=started_at,
+                    status="running",
+                    current_task_id=task_id,
+                    last_heartbeat=utc_now(),
+                )
+            )
+    return worker_id, worker_instance_id, execution_id, job_id
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Named Pipe stdio requires Windows")
+def test_named_pipe_stdio_write_read_and_sequence_resume(file_store, tmp_path):
+    _engine, factory = file_store
+    task_id, *_ = add_task(factory)
+    worker_id, worker_instance_id, execution_id, job_id = _seed_running_execution(factory, task_id)
+
+    from backend.process.supervisor_service import SupervisorService, SupervisorState
+
+    pipe_name = f"RemoteAgent.Test.{uuid4().hex}"
+    service = SupervisorService(
+        factory,
+        Settings(supervisor_pipe_name=pipe_name, supervisor_spool_dir=str(tmp_path / "spool")),
+    )
+    service._set_state(SupervisorState.READY)
+    pipe = NamedPipe(pipe_name)
+    server = threading.Thread(target=pipe.serve_forever, args=(service._dispatch,), daemon=True)
+    server.start()
+    assert pipe.ready.wait(3)
+    client = SupervisorClient(
+        pipe_name,
+        worker_id=worker_id,
+        instance_id=str(worker_instance_id),
+        process_id=os.getpid(),
+    )
+    client.bind_execution(str(task_id), str(execution_id), str(job_id))
+    script = "import sys; d=sys.stdin.buffer.read(); sys.stdout.buffer.write(b'got:'+d); sys.stdout.buffer.flush(); sys.stderr.buffer.write(b'err'); sys.stderr.buffer.flush()"
+    try:
+        managed = client.start([sys.executable, "-c", script], stdio=True)
+        assert managed.process_id > 0
+        assert client.write_stdin(b"hello-pipe")["accepted"] is True
+        client.close_stdin()
+
+        chunks = []
+        sequence = 0
+        while True:
+            stream, sequence, data, eof = client.read_output("stdout", after_seq=sequence, max_bytes=4)
+            if data:
+                chunks.append(data)
+            if eof:
+                break
+            time.sleep(0.01)
+        assert b"".join(chunks) == b"got:hello-pipe"
+
+        error_chunks = []
+        sequence = 0
+        while True:
+            _stream, sequence, data, eof = client.read_output("stderr", after_seq=sequence, max_bytes=65536)
+            if data:
+                error_chunks.append(data)
+            if eof:
+                break
+        assert b"".join(error_chunks) == b"err"
+
+        result = client.wait(managed, timeout_seconds=10)
+        assert result.state == "succeeded"
+        client.close()
+        client.acknowledge_finished()
+    finally:
+        pipe.stop()
+        server.join(timeout=2)
+        if client.execution_id:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Real Job count over IPC requires Windows")
+def test_named_pipe_reports_real_active_process_count(file_store):
+    _engine, factory = file_store
+    task_id, *_ = add_task(factory)
+    worker_id, worker_instance_id, execution_id, job_id = _seed_running_execution(factory, task_id)
+
+    from backend.process.supervisor_service import SupervisorService, SupervisorState
+
+    pipe_name = f"RemoteAgent.Test.{uuid4().hex}"
+    service = SupervisorService(factory, Settings(supervisor_pipe_name=pipe_name))
+    service._set_state(SupervisorState.READY)
+    pipe = NamedPipe(pipe_name)
+    server = threading.Thread(target=pipe.serve_forever, args=(service._dispatch,), daemon=True)
+    server.start()
+    assert pipe.ready.wait(3)
+    client = SupervisorClient(
+        pipe_name,
+        worker_id=worker_id,
+        instance_id=str(worker_instance_id),
+        process_id=os.getpid(),
+    )
+    client.bind_execution(str(task_id), str(execution_id), str(job_id))
+    script = "import subprocess,sys,time; subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)']); time.sleep(30)"
+    try:
+        managed = client.start([sys.executable, "-c", script], stdio=True)
+        assert client.active_processes() >= 2
+        assert client.terminate(managed) != 0
+        assert client.active_processes() == 0
+        client.close()
+        client.acknowledge_finished()
     finally:
         pipe.stop()
         server.join(timeout=2)

@@ -327,7 +327,14 @@ class Worker:
                 claim=claim,
             )
             return
-        leftover_processes = self.process_supervisor.active_process_count
+        try:
+            leftover_processes = self.process_supervisor.active_processes()
+        except ExecutionLost:
+            logger.error("Supervisor reports execution lost; retaining task ownership task_id=%s", task_id)
+            return
+        except (SupervisorUnavailable, SupervisorNotReady):
+            logger.exception("Supervisor became unavailable; retaining task ownership task_id=%s", task_id)
+            return
         if not self._confirm_execution_stopped(claim):
             return
         if leftover_processes:

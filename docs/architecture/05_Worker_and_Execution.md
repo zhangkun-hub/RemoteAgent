@@ -78,6 +78,47 @@ Mock Adapter 根据 `timeout_seconds` 检查截止时间，停止后进入 `time
 
 停止时先持久化 `process.stop_requested`，Supervisor 终止 Job 并等待进程句柄退出及 Job 活跃进程数归零，然后持久化匹配 `execution_id` 的 `process.stop_confirmed`。Worker 只有收到确认且能读到该事件后，才在一个数据库事务内结束 Task 并清除 `workers.current_task_id`。事件写入失败、IPC 不可达、访问被拒绝或停止状态未知时保留 `Task.running` 和 Worker 归属，阻止同项目后续任务。
 
+## 6.1 子进程标准输入输出（阶段 3A-1B）
+
+Supervisor 可按执行实例为子进程重定向 stdin/stdout/stderr。创建进程时使用
+`STARTUPINFOEX` 同时挂载两个属性：`PROC_THREAD_ATTRIBUTE_JOB_LIST`（把子进程放入 Job）
+和 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`（显式白名单仅允许继承三个子进程端标准句柄）。
+`bInheritHandles` 设为 `TRUE`，`STARTF_USESTDHANDLES` 置位，`hStdInput/hStdOutput/hStdError`
+分别指向 stdin 读端、stdout 写端、stderr 写端。
+
+句柄继承边界：
+
+- 三个子进程端句柄标记为可继承，且是 `HANDLE_LIST` 中的全部内容。
+- Supervisor 持有的相反方向句柄（stdin 写端、stdout/stderr 读端）在创建后清除继承位。
+- Job Object 句柄由 `CreateJobObjectW` 以默认不可继承方式创建，且绝不进入 `HANDLE_LIST`。
+- Named Pipe 控制句柄和其他文件、事件、进程、线程句柄均不进入白名单，避免交叉继承。
+
+`HANDLE_LIST` 是每个执行实例独立构造的白名单，不使用全局继承列表，多执行实例并发启动时
+不会互相继承对方管道。`UpdateProcThreadAttribute` 的 `lpValue` 必须存活到
+`DeleteProcThreadAttributeList` 为止，因此 JOB_LIST 与 HANDLE_LIST 的后备数组由调用方持有
+到属性列表释放之后，避免悬空指针导致的间歇性 `ERROR_INVALID_PARAMETER`。作为纵深防御，
+stdio 启动仍保留“全新句柄 + 全新属性列表重试一次”的容错，随后仍失败则拒绝启动，绝不回退到
+`CreateProcess(SUSPENDED) -> AssignProcessToJobObject -> ResumeThread`。
+
+stdout 与 stderr 由 Supervisor 两条独立线程并行排空，互不阻塞。输出写入每流有界的
+内存缓冲，超出后落盘到每个执行实例独立的 spool 文件；Worker 通过 `read_output` 按
+单调递增的字节偏移 `sequence` 续读，断线重连后可从 `after_seq` 继续。stdin 经有界队列
+由独立写线程分块写入，支持幂等 `close_stdin` 发送 EOF；队列满时返回明确背压，不阻塞
+控制通道、不丢弃输入。
+
+输出限制：每流内存缓冲、Supervisor 全局内存缓冲、每个执行实例 spool 上限、Supervisor 全局
+spool 上限均可配置。全局内存预算由所有并发执行共享；单条流会先把自身最旧字节落盘以腾出
+内存预算，预算仍不足时按 `output_overflow` 失败关闭，保证并发总内存不超过全局预算。
+超过任一上限时抛出 `output_overflow`，Supervisor 持久化 `process.output_overflow` 事件，
+终止 Job 并等待真实 Job 活动进程数归零，然后持久化 `process.stop_confirmed`；停止无法
+确认时保留 `Task.running`、Worker 归属和项目锁，绝不静默丢弃输出。
+
+spool 位于受控数据目录，目录名嵌入 `execution_id`（`exec-<execution_id>`），Supervisor
+重启后可据此把遗留目录映射回 `task_events` 执行账本。清理规则：`running` Task、停止无法
+确认的 execution、停止确认事务未完成的 execution 一律不清理；未知 UUID 目录保留并告警，
+不自动删除；只有 Task 终态、Job 停止确认完整且执行释放后才删除。本阶段不新增 Schema，
+重启后的遗留 spool 扫描回收留待后续批准。
+
 ## 7. Worker 崩溃恢复
 
 Supervisor 状态包括 `STARTING`、`RECOVERING`、`READY`、`DEGRADED`。Worker 启动和每次领取任务前都要检查 `READY`；Supervisor 未就绪或无法连接时不得领取。Supervisor 启动后检查所有 `running` Task，并根据事件日志中的 execution/job 身份重新打开 Global Job。
@@ -117,6 +158,13 @@ Worker 复用 `REMOTE_AGENT_` 环境变量前缀：
 | `REMOTE_AGENT_SUPERVISOR_RECOVERY_INTERVAL` | `3` | 恢复/监测间隔，秒 |
 | `REMOTE_AGENT_SUPERVISOR_OPERATION_TIMEOUT` | `15` | Job 终止确认超时，秒 |
 | `REMOTE_AGENT_SUPERVISOR_STARTUP_TIMEOUT` | `120` | Worker 等待 Supervisor READY 的最长时间，秒 |
+| `REMOTE_AGENT_SUPERVISOR_SPOOL_DIR` | `D:/RemoteAgent/data/spool` | 输出 spool 根目录 |
+| `REMOTE_AGENT_SUPERVISOR_OUTPUT_MEMORY_LIMIT` | `8388608` | 每流内存缓冲上限，字节 |
+| `REMOTE_AGENT_SUPERVISOR_OUTPUT_MEMORY_GLOBAL_LIMIT` | `268435456` | Supervisor 全局内存缓冲上限，字节 |
+| `REMOTE_AGENT_SUPERVISOR_OUTPUT_EXECUTION_LIMIT` | `268435456` | 每执行实例 spool 上限，字节 |
+| `REMOTE_AGENT_SUPERVISOR_SPOOL_GLOBAL_LIMIT` | `1073741824` | Supervisor 全局 spool 上限，字节 |
+| `REMOTE_AGENT_SUPERVISOR_STDIN_MAX_PENDING` | `32` | stdin 有界队列最大分块数 |
+| `REMOTE_AGENT_SUPERVISOR_OUTPUT_CHUNK_SIZE` | `65536` | 单次输出读取最大字节数 |
 | `REMOTE_AGENT_DATABASE_URL` | 本地 SQLite URL | FastAPI 与 Worker 必须使用同一个数据库 |
 
 启动前需确保目标数据库已应用已审核的 Alembic 迁移。本项目正式数据库在阶段 2C 中仍保持原状，未执行迁移。

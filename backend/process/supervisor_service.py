@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import ctypes
 import logging
 import os
@@ -10,6 +11,7 @@ import time
 from dataclasses import dataclass
 from datetime import timedelta
 from enum import StrEnum
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 from ctypes import wintypes
@@ -18,8 +20,17 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import sessionmaker
 
 from backend.process.identity import process_identity_matches
-from backend.process.ipc import ExecutionLost, NamedPipe, SupervisorNotReady
+from backend.process.ipc import ExecutionLost, NamedPipe, OutputOverflowError, StdinBackpressure, SupervisorNotReady
 from backend.process.supervisor import ManagedProcess, ProcessSupervisor
+from backend.process.stdio import (
+    ExecutionSpool,
+    MemoryBudget,
+    OutputOverflow,
+    SpoolStore,
+    StdinController,
+    StdioEndpoint,
+    StreamBuffer,
+)
 from backend.services.db import transaction
 from backend.services.task_state_machine import TaskStateMachine, append_event
 from backend.settings import Settings
@@ -47,6 +58,9 @@ class ExecutionRuntime:
     process: ManagedProcess | None = None
     stopped: bool = False
     exit_code: int | None = None
+    stdio: StdioEndpoint | None = None
+    spool_dir: Path | None = None
+    spool_quota: ExecutionSpool | None = None
 
 
 class SupervisorService:
@@ -60,6 +74,12 @@ class SupervisorService:
         self._state_lock = threading.RLock()
         self._runtime_lock = threading.RLock()
         self._runtimes: dict[UUID, ExecutionRuntime] = {}
+        self._spool_store = SpoolStore(
+            settings.supervisor_spool_dir,
+            settings.supervisor_spool_global_limit,
+        )
+        self._spool_store.scan_existing()
+        self._memory_budget = MemoryBudget(settings.supervisor_output_memory_global_limit)
         self._stop = threading.Event()
         self._pipe_thread: threading.Thread | None = None
         self._mutex = None
@@ -145,7 +165,23 @@ class SupervisorService:
                 return self._stop_execution(execution_id, job_id)
             if command == "execution_finished":
                 return self._acknowledge_finished(execution_id)
+            if command == "write_stdin":
+                return self._write_stdin(execution_id, request)
+            if command == "close_stdin":
+                return self._close_stdin(execution_id)
+            if command == "stdin_flush":
+                return self._flush_stdin(execution_id, request)
+            if command == "stdin_status":
+                return self._stdin_status(execution_id)
+            if command == "read_output":
+                return self._read_output(execution_id, request)
+            if command == "active_processes":
+                return self._active_processes(execution_id, job_id)
             raise ValueError("Unsupported Supervisor operation")
+        except StdinBackpressure:
+            raise
+        except OutputOverflowError:
+            raise
         except (OSError, RuntimeError):
             self._set_state(SupervisorState.DEGRADED)
             raise
@@ -226,7 +262,40 @@ class SupervisorService:
             try:
                 controller.create_job()
                 self._append_execution_event(task.id, execution_id, job_id, "process.job_created")
-                runtime.process = controller.start(command, cwd=cwd, env=env)
+                stdio_endpoint = None
+                if request.get("stdio") is True:
+                    runtime.spool_dir = self._spool_store.create_execution_dir(str(execution_id))
+                    runtime.spool_quota = ExecutionSpool(
+                        self.settings.supervisor_output_execution_limit,
+                        self._spool_store,
+                    )
+                    stdout = StreamBuffer(
+                        "stdout",
+                        runtime.spool_dir / "stdout.bin",
+                        self.settings.supervisor_output_memory_limit,
+                        runtime.spool_quota,
+                        memory_budget=self._memory_budget,
+                    )
+                    stderr = StreamBuffer(
+                        "stderr",
+                        runtime.spool_dir / "stderr.bin",
+                        self.settings.supervisor_output_memory_limit,
+                        runtime.spool_quota,
+                        memory_budget=self._memory_budget,
+                    )
+                    stdio_endpoint = StdioEndpoint(
+                        stdout,
+                        stderr,
+                        StdinController(self.settings.supervisor_stdin_max_pending),
+                        overflow_callback=lambda stream, eid=execution_id: self._handle_output_overflow(eid, stream),
+                    )
+                    runtime.stdio = stdio_endpoint
+                runtime.process = controller.start(
+                    command,
+                    cwd=cwd,
+                    env=env,
+                    stdio_endpoint=stdio_endpoint,
+                )
                 self._append_execution_event(
                     task.id,
                     execution_id,
@@ -247,6 +316,12 @@ class SupervisorService:
                     controller.close()
                 except Exception:
                     logger.exception("Could not confirm failed process launch cleanup execution_id=%s", execution_id)
+                if runtime.spool_quota is not None:
+                    runtime.spool_quota.remove_all()
+                    runtime.spool_quota = None
+                if runtime.spool_dir is not None:
+                    SpoolStore.remove_execution_dir(runtime.spool_dir)
+                    runtime.spool_dir = None
                 raise
 
     def _process_status(self, execution_id: UUID) -> dict[str, Any]:
@@ -254,15 +329,127 @@ class SupervisorService:
         if runtime is None or runtime.process is None:
             raise ExecutionLost("Execution has no active process")
         if runtime.stopped:
-            return {"stopped": True, "state": "succeeded" if runtime.exit_code == 0 else "failed", "exit_code": runtime.exit_code}
+            return {
+                "stopped": True,
+                "state": "succeeded" if runtime.exit_code == 0 else "failed",
+                "exit_code": runtime.exit_code,
+                "active_process_count": 0,
+            }
         if runtime.process.process.poll() is None:
-            return {"stopped": False}
+            return {"stopped": False, "active_process_count": runtime.controller.active_job_processes}
         runtime.exit_code = runtime.process.process.returncode
         if runtime.controller.active_job_processes:
             self._append_execution_event(runtime.task_id, runtime.execution_id, runtime.job_id, "process.stop_requested", content="Root process exited with descendants still active")
         runtime.controller.wait(runtime.process, timeout_seconds=self.settings.supervisor_operation_timeout)
         runtime.stopped = True
-        return {"stopped": True, "state": "succeeded" if runtime.exit_code == 0 else "failed", "exit_code": runtime.exit_code}
+        return {
+            "stopped": True,
+            "state": "succeeded" if runtime.exit_code == 0 else "failed",
+            "exit_code": runtime.exit_code,
+            "active_process_count": 0,
+        }
+
+    def _stdio_runtime(self, execution_id: UUID) -> ExecutionRuntime:
+        runtime = self._runtimes.get(execution_id)
+        if runtime is None or runtime.stdio is None:
+            raise ExecutionLost("Execution has no stdio channel")
+        return runtime
+
+    def _write_stdin(self, execution_id: UUID, request: dict[str, Any]) -> dict[str, Any]:
+        runtime = self._stdio_runtime(execution_id)
+        try:
+            data = base64.b64decode(request["data_b64"], validate=True)
+        except (KeyError, ValueError) as exc:
+            raise ValueError("Invalid stdin payload") from exc
+        try:
+            accepted = runtime.stdio.write_stdin(data)
+        except RuntimeError as exc:
+            raise ValueError(str(exc)) from exc
+        if not accepted:
+            raise StdinBackpressure("stdin queue is full")
+        return {"accepted": True, "pending": runtime.stdio.stdin.pending}
+
+    def _close_stdin(self, execution_id: UUID) -> dict[str, Any]:
+        runtime = self._stdio_runtime(execution_id)
+        runtime.stdio.close_stdin()
+        return {"closed": True}
+
+    def _flush_stdin(self, execution_id: UUID, request: dict[str, Any]) -> dict[str, Any]:
+        runtime = self._stdio_runtime(execution_id)
+        timeout = float(request.get("timeout", self.settings.supervisor_stdin_flush_timeout))
+        return runtime.stdio.flush_stdin(timeout)
+
+    def _stdin_status(self, execution_id: UUID) -> dict[str, Any]:
+        runtime = self._stdio_runtime(execution_id)
+        return runtime.stdio.stdin_status()
+
+    def _read_output(self, execution_id: UUID, request: dict[str, Any]) -> dict[str, Any]:
+        runtime = self._stdio_runtime(execution_id)
+        stream = request.get("stream")
+        if stream not in ("stdout", "stderr"):
+            raise ValueError("stream must be 'stdout' or 'stderr'")
+        after_seq = int(request.get("after_seq", 0))
+        max_bytes = int(request.get("max_bytes", self.settings.supervisor_output_chunk_size))
+        if after_seq < 0:
+            raise ValueError("after_seq must be non-negative")
+        if not 1 <= max_bytes <= self.settings.supervisor_output_chunk_size:
+            raise ValueError("max_bytes is outside the configured output chunk limit")
+        try:
+            sequence, data, eof = runtime.stdio.read_stream(stream, after_seq, max_bytes)
+        except OutputOverflow as exc:
+            raise OutputOverflowError(str(exc)) from exc
+        return {
+            "stream": stream,
+            "sequence": sequence,
+            "data_b64": base64.b64encode(data).decode("ascii"),
+            "eof": eof,
+        }
+
+    def _active_processes(self, execution_id: UUID, job_id: UUID) -> dict[str, Any]:
+        runtime = self._runtimes.get(execution_id)
+        if runtime is not None:
+            return {"count": runtime.controller.active_job_processes}
+        try:
+            count = ProcessSupervisor.recover_named_job(self._job_name(job_id), terminate=False)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 2:
+                # The Job was never created, so no supervised process exists.
+                return {"count": 0}
+            raise
+        return {"count": count}
+
+    def _handle_output_overflow(self, execution_id: UUID, stream: str) -> None:
+        def handler() -> None:
+            try:
+                runtime = self._runtimes.get(execution_id)
+                if runtime is None or runtime.stopped:
+                    return
+                self._append_execution_event(
+                    runtime.task_id,
+                    runtime.execution_id,
+                    runtime.job_id,
+                    "process.output_overflow",
+                    metadata={"stream": stream},
+                )
+                runtime.controller.close()
+                runtime.stopped = True
+                if runtime.process is not None:
+                    runtime.exit_code = runtime.process.process.returncode
+                self._record_stop_confirmed(
+                    runtime.task_id,
+                    runtime.execution_id,
+                    runtime.job_id,
+                    reason="output_overflow",
+                )
+            except Exception:
+                self._set_state(SupervisorState.DEGRADED)
+                logger.exception("Output overflow handling failed execution_id=%s", execution_id)
+
+        threading.Thread(
+            target=handler,
+            name="remote-agent-output-overflow",
+            daemon=True,
+        ).start()
 
     def _execution_status(self, execution_id: UUID, job_id: UUID) -> dict[str, Any]:
         runtime = self._runtimes.get(execution_id)
@@ -321,6 +508,10 @@ class SupervisorService:
                 raise RuntimeError("Cannot release a Job before stop confirmation")
             runtime.controller.close()
             self._runtimes.pop(execution_id, None)
+            if runtime.spool_quota is not None:
+                runtime.spool_quota.remove_all()
+            if runtime.spool_dir is not None:
+                SpoolStore.remove_execution_dir(runtime.spool_dir)
         return {"released": True}
 
     def _monitor_workers(self) -> None:
