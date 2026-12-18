@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     worker_progress_interval: float = Field(default=1.0, gt=0, le=60)
     worker_recovery_max_attempts: int = Field(default=5, ge=1, le=100)
     worker_recovery_backoff_seconds: float = Field(default=1.0, ge=0, le=60)
+    worker_adapter: str = "codex"
     supervisor_pipe_name: str = "RemoteAgent.ProcessSupervisor.v1"
     supervisor_recovery_interval: float = Field(default=3.0, gt=0, le=300)
     supervisor_operation_timeout: float = Field(default=15.0, gt=0, le=300)

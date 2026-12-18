@@ -1126,6 +1126,7 @@ def test_killed_worker_is_interrupted_without_automatic_retry(file_store):
             "REMOTE_AGENT_SUPERVISOR_RECOVERY_INTERVAL": "0.1",
             "REMOTE_AGENT_SUPERVISOR_OPERATION_TIMEOUT": "3",
             "REMOTE_AGENT_SUPERVISOR_STARTUP_TIMEOUT": "10",
+            "REMOTE_AGENT_WORKER_ADAPTER": "mock",
             "REMOTE_AGENT_WORKER_ID": f"crash-test-{uuid4().hex}",
             "REMOTE_AGENT_WORKER_POLL_INTERVAL": "0.05",
             "REMOTE_AGENT_WORKER_HEARTBEAT_INTERVAL": "0.05",
@@ -1335,24 +1336,66 @@ worker.run_forever()
 
         supervisor = start_supervisor()
         wait_ready(supervisor)
-        worker_process.wait(timeout=10)
-        deadline = time.monotonic() + 10
+
+        # The Worker is a long-running queue consumer.  After recovering the
+        # original task it keeps polling and is expected to claim the sibling;
+        # it never exits merely because one recovery finished.
+        deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             with factory() as db:
                 if db.get(Task, task_id).status == "interrupted":
                     break
             time.sleep(0.05)
+        else:
+            pytest.fail("Worker did not recover the original task as interrupted")
+
         with factory() as db:
             assert db.get(Task, task_id).status == "interrupted"
-            assert db.get(Task, sibling_id).status == "queued"
-            worker = db.scalar(select(WorkerRecord).where(WorkerRecord.worker_id == worker_id))
-            assert worker.current_task_id is None and worker.status == "error"
             assert db.scalar(
                 select(TaskEvent.id).where(
                     TaskEvent.task_id == task_id,
                     TaskEvent.event_type == "process.stop_confirmed",
                 )
             ) is not None
+            assert len(
+                list(
+                    db.scalars(
+                        select(TaskEvent).where(
+                            TaskEvent.task_id == task_id,
+                            TaskEvent.event_type == "task.interrupted",
+                        )
+                    )
+                )
+            ) == 1
+            assert len(
+                list(
+                    db.scalars(
+                        select(TaskEvent).where(
+                            TaskEvent.task_id == task_id,
+                            TaskEvent.event_type == "execution.created",
+                        )
+                    )
+                )
+            ) == 1
+
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            with factory() as db:
+                sibling_status = db.get(Task, sibling_id).status
+                record = db.scalar(
+                    select(WorkerRecord).where(WorkerRecord.worker_id == worker_id)
+                )
+                if sibling_status == "running" and record.current_task_id == sibling_id:
+                    break
+            time.sleep(0.05)
+        else:
+            pytest.fail("Worker did not claim the sibling task after recovery")
+
+        assert worker_process.poll() is None
+        with factory() as db:
+            record = db.scalar(select(WorkerRecord).where(WorkerRecord.worker_id == worker_id))
+            assert record.current_task_id == sibling_id
+            assert record.status == "running"
     finally:
         if worker_process is not None and worker_process.poll() is None:
             worker_process.terminate()
@@ -1432,6 +1475,7 @@ def test_fastapi_and_independent_worker_share_the_database(file_store):
                 "REMOTE_AGENT_SUPERVISOR_PIPE_NAME": pipe_name,
                 "REMOTE_AGENT_SUPERVISOR_RECOVERY_INTERVAL": "0.1",
                 "REMOTE_AGENT_SUPERVISOR_STARTUP_TIMEOUT": "10",
+                "REMOTE_AGENT_WORKER_ADAPTER": "mock",
                 "REMOTE_AGENT_WORKER_ID": f"integration-{uuid4().hex}",
                 "REMOTE_AGENT_WORKER_POLL_INTERVAL": "0.05",
                 "REMOTE_AGENT_WORKER_HEARTBEAT_INTERVAL": "0.1",

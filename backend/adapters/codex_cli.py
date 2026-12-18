@@ -131,16 +131,21 @@ def build_argv(
 ) -> list[str]:
     if sandbox not in SAFE_SANDBOX_MODES:
         raise CodexCliError(f"Unsafe Codex sandbox mode: {sandbox!r}")
+    if resume_id is not None and not resume_id:
+        raise CodexCliError("resume_id must not be empty")
     argv = [paths.node_exe, paths.js_entry, "exec"]
-    if resume_id is not None:
-        if not resume_id:
-            raise CodexCliError("resume_id must not be empty")
-        argv += ["resume", resume_id]
+    # In Codex CLI 0.164.0 the exec-level options below are parent-command
+    # options, not global options.  They must appear before the ``resume``
+    # subcommand for a resumed session to receive the same sandbox, working
+    # directory, model, and output configuration as a fresh execution.
     argv += ["--json", "--color", "never", "-s", sandbox, "-C", str(cwd)]
     if skip_git_repo_check:
         argv.append("--skip-git-repo-check")
     if model:
         argv += ["-m", str(model)]
+    if resume_id is not None:
+        # ``-`` tells resume to read the new Task's prompt from stdin.
+        argv += ["resume", resume_id, "-"]
     return argv
 
 

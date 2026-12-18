@@ -50,21 +50,62 @@ def test_version_mismatch_is_rejected(tmp_path):
 
 def test_build_argv_new_session(tmp_path):
     paths = make_paths(tmp_path)
-    argv = build_argv(paths, cwd="D:/work/proj", sandbox="read-only")
-    assert argv[0] == paths.node_exe
-    assert argv[1] == paths.js_entry
-    assert "exec" in argv
-    assert "--json" in argv
+    argv = build_argv(
+        paths,
+        cwd="D:/work/proj",
+        sandbox="read-only",
+        model="deepseek-flash",
+        skip_git_repo_check=True,
+    )
+    assert argv[:3] == [paths.node_exe, paths.js_entry, "exec"]
+    assert argv[argv.index("--json") + 1] == "--color"
+    assert argv[argv.index("--color") : argv.index("--color") + 2] == ["--color", "never"]
+    assert argv[argv.index("-s") : argv.index("-s") + 2] == ["-s", "read-only"]
+    assert argv[argv.index("-C") : argv.index("-C") + 2] == ["-C", "D:/work/proj"]
+    assert argv[argv.index("-m") : argv.index("-m") + 2] == ["-m", "deepseek-flash"]
+    assert "--skip-git-repo-check" in argv
     assert "resume" not in argv
-    assert ["-s", "read-only"] == argv[argv.index("-s") : argv.index("-s") + 2]
-    assert ["-C", "D:/work/proj"] == argv[argv.index("-C") : argv.index("-C") + 2]
+    assert argv[-1] != "-"
 
 
 def test_build_argv_resume_session(tmp_path):
     paths = make_paths(tmp_path)
-    argv = build_argv(paths, cwd="D:/work/proj", sandbox="workspace-write", resume_id="thread-123")
-    assert argv[argv.index("exec") + 1] == "resume"
-    assert "thread-123" in argv
+    argv = build_argv(
+        paths,
+        cwd="D:/work/proj",
+        sandbox="read-only",
+        resume_id="thread-123",
+        model="deepseek-flash",
+        skip_git_repo_check=True,
+    )
+    resume_index = argv.index("resume")
+    # exec-level options must precede the resume subcommand.
+    assert argv.index("--json") < resume_index
+    assert argv[argv.index("--color") : argv.index("--color") + 2] == ["--color", "never"]
+    assert argv.index("--color") < resume_index
+    assert argv[argv.index("-s") : argv.index("-s") + 2] == ["-s", "read-only"]
+    assert argv.index("-s") < resume_index
+    assert argv[argv.index("-C") : argv.index("-C") + 2] == ["-C", "D:/work/proj"]
+    assert argv.index("-C") < resume_index
+    assert argv[argv.index("-m") : argv.index("-m") + 2] == ["-m", "deepseek-flash"]
+    assert argv.index("-m") < resume_index
+    assert argv.index("--skip-git-repo-check") < resume_index
+    # subcommand arguments follow resume: <SESSION_ID> and stdin prompt marker.
+    assert argv[resume_index + 1] == "thread-123"
+    assert argv[resume_index + 2] == "-"
+    assert argv[resume_index + 3 :] == []
+    # no exec-level options leaked after resume
+    tail = argv[resume_index + 1 :]
+    for flag in ("--color", "-s", "-C", "--json", "-m", "--skip-git-repo-check"):
+        assert flag not in tail
+
+
+def test_build_argv_resume_requires_session_id(tmp_path):
+    paths = make_paths(tmp_path)
+    argv = build_argv(paths, cwd="D:/work/proj", sandbox="read-only")
+    assert "resume" not in argv
+    with pytest.raises(CodexCliError, match="resume_id"):
+        build_argv(paths, cwd="D:/work/proj", sandbox="read-only", resume_id="")
 
 
 def test_build_argv_rejects_unsafe_sandbox(tmp_path):

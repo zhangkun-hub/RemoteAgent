@@ -1190,8 +1190,13 @@ class Worker:
 
 
 def run_worker(settings: Settings | None = None) -> None:
+    from backend.adapters.factory import create_worker_adapter
     from backend.storage.database import SessionLocal
     from backend.settings import get_settings
 
-    worker = Worker(SessionLocal, settings or get_settings())
+    resolved_settings = settings or get_settings()
+    adapter = create_worker_adapter(
+        session_factory=SessionLocal, settings=resolved_settings
+    )
+    worker = Worker(SessionLocal, resolved_settings, adapter=adapter)
     worker.run_forever()
