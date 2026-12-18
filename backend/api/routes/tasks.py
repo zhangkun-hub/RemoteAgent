@@ -5,13 +5,14 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
 
+from backend.api.csrf import require_csrf
 from backend.api.dependencies import get_current_user
 from backend.schemas.task import TaskCreate, TaskEventRead, TaskRead
 from backend.services.task_service import TaskService
 from backend.storage.database import get_db
 from backend.storage.models import User
 
-router = APIRouter(prefix="/api/tasks", tags=["tasks"])
+router = APIRouter(prefix="/api/tasks", tags=["tasks"], dependencies=[Depends(require_csrf)])
 
 
 @router.post("", response_model=TaskRead, status_code=status.HTTP_201_CREATED)

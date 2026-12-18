@@ -1426,7 +1426,7 @@ worker.run_forever()
 @pytest.mark.skipif(os.name != "nt", reason="The independent Worker process identity is Windows-specific")
 def test_fastapi_and_independent_worker_share_the_database(file_store):
     _engine, factory = file_store
-    from backend.api.dependencies import get_current_user
+    from backend.api.dependencies import AuthContext, get_current_auth_context
     from backend.main import app
     from backend.storage.database import get_db
 
@@ -1456,7 +1456,13 @@ def test_fastapi_and_independent_worker_share_the_database(file_store):
             db.close()
 
     app.dependency_overrides[get_db] = override_db
-    app.dependency_overrides[get_current_user] = lambda: user
+    test_context = AuthContext(
+        user=user,
+        auth_session=None,
+        mode="development",
+        csrf_token="test-csrf-token",
+    )
+    app.dependency_overrides[get_current_auth_context] = lambda: test_context
     process = None
     supervisor = None
     try:
@@ -1471,6 +1477,7 @@ def test_fastapi_and_independent_worker_share_the_database(file_store):
                         "task_type": "mock",
                         "description": "API created task for Worker process",
                     },
+                    headers={"X-CSRF-Token": "test-csrf-token"},
                 )
                 assert created.status_code == 201
                 api_task_id = UUID(created.json()["id"])
@@ -1479,6 +1486,7 @@ def test_fastapi_and_independent_worker_share_the_database(file_store):
                 decided = await client.post(
                     f"/api/approvals/{approval.id}/approve",
                     json={"reason": "integration test"},
+                    headers={"X-CSRF-Token": "test-csrf-token"},
                 )
                 assert decided.status_code == 200 and decided.json()["status"] == "approved"
                 return api_task_id

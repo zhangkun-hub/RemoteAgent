@@ -7,7 +7,7 @@ RemoteAgent 拥有对本机科研项目、CLI Agent、SSH 和网盘的访问能�
 ## 2. 身份认证
 
 - QQ：维护允许的 QQ OpenID/发送者标识白名单；消息事件签名/平台鉴权由官方 SDK/协议验证，防重放和幂等去重。不能把昵称作为唯一身份凭据。
-- Web：会话认证、CSRF 防护、密码哈希或安全登录方式、登录限速；本机部署也应认证。
+- Web：已实现服务端 AuthSession + HttpOnly Cookie、Argon2id 密码、CSRF Synchronizer Token、登录限速（详见第 8 节）；本机部署也应认证。
 - 管理员配置 QQ 与 Web 用户的角色和审批权限；审计授权变更。
 
 ## 3. 路径与 Agent 权限
@@ -39,3 +39,25 @@ RemoteAgent 拥有对本机科研项目、CLI Agent、SSH 和网盘的访问能�
 ## 7. 运行与审计
 
 任务停止必须可用且只影响目标进程。高风险请求、审批、执行结果和身份变化写审计事件。设置任务超时、并发上限、上传大小限制、文件数量限制和服务健康检查。数据库和日志按保留期轮转，备份权限受控。
+
+## 8. 已实现的生产认证（3B-2-1）
+
+- **密码**：Argon2id（`memory_cost=19456 KiB`、`time_cost=2`、`parallelism=1`），PHC 编码存入 `users.password_hash`；密码 15–128 个 Unicode 字符（NFC 规范化，UTF-8 ≤ 1024 字节），不截断、不强制复杂度。未知用户/无密码账户使用 dummy Argon2id 验证以降低枚举时序差异。
+- **AuthSession**：浏览器登录会话独立于 `SessionRecord`（对话会话）与 `AgentSession`（原生会话映射）。Cookie 只携带 256-bit 随机 Token，数据库只存 `SHA-256(token)`；每个会话有独立 `csrf_token`（Synchronizer Token，不是登录凭证）。默认绝对 TTL 12 小时、空闲超时 60 分钟，`last_seen_at` 默认最多每 5 分钟更新一次。
+- **Cookie**：`HttpOnly`、`SameSite=Lax`、`Path=/`、不设 Domain；开发 HTTP 使用 `remoteagent_session` 且 `Secure=False`；生产 HTTPS 使用 `__Host-remoteagent_session` 且 `Secure=True`。
+- **CSRF**：所有 `POST/PUT/PATCH/DELETE`（Projects、Sessions、Tasks、Approvals、logout、password、session revoke）都要求 `X-CSRF-Token`，使用恒定时间比较并校验 Origin；GET/HEAD/OPTIONS 不要求。`/api/auth/me` 返回当前会话的 CSRF Token 供页面刷新后恢复。登录接口要求 `application/json` 并校验 Origin。
+- **开发固定身份**：仅 `app_env=development` 且显式 `REMOTE_AGENT_DEVELOPMENT_AUTH_ENABLED=true`、配置有效 `development_user_id`、且请求来自 loopback（`127.0.0.1`/`::1`/`localhost`）时可用；所有变更请求同样需要从 `/api/auth/me` 获取的进程内随机 CSRF Token。携带无效 Cookie 时不会回退到开发身份。`app_env=production` 时禁止开发身份，`validate_auth_settings` 在启动时要求 `development_auth_enabled=false`、`auth_cookie_secure=true`、Cookie 名以 `__Host-` 开头。
+- **登录限速**：单进程内存限速器（默认 15 分钟窗口内 5 次失败，按 `(username, 客户端IP)` 计数，成功登录清零，超出返回 429）；容量上限 10,000 条，过期状态自动清理，**进程重启后计数丢失**，且不适用于多 Worker 进程共享限速。
+- **审计**：`auth_events` 记录 `login_success`、`login_failed`、`logout`、`password_changed`、`session_revoked`、`sessions_revoked`；不保存密码、Session Token、CSRF Token 或 API Key。
+- **用户初始化**：不开放 HTTP 自助注册；本机 CLI `python -m backend.cli auth create-user --username <name>` 与 `python -m backend.cli auth set-password --username <name>` 通过 `getpass` 交互读取密码，不接受命令行/环境变量明文密码。
+- **生产部署示例**：
+
+```powershell
+$env:REMOTE_AGENT_APP_ENV = "production"
+$env:REMOTE_AGENT_WORKER_ADAPTER = "codex"
+$env:REMOTE_AGENT_CODEX_PROVIDER = "deepseek"
+$env:REMOTE_AGENT_DEVELOPMENT_AUTH_ENABLED = "false"
+$env:REMOTE_AGENT_AUTH_COOKIE_SECURE = "true"
+```
+
+生产环境必须经 HTTPS 暴露；不得以关闭 Secure Cookie 的方式适配 HTTP。RBAC、Policy Engine、QQ 绑定与 WebSocket 认证将在后续子阶段实现。

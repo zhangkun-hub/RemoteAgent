@@ -5,13 +5,14 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
 
+from backend.api.csrf import require_csrf
 from backend.api.dependencies import get_current_user
 from backend.schemas.session import AgentSessionCreate, AgentSessionPatch, AgentSessionRead, SessionCreate, SessionPatch, SessionRead
 from backend.services.session_service import SessionService
 from backend.storage.database import get_db
 from backend.storage.models import User
 
-router = APIRouter(prefix="/api/sessions", tags=["sessions"])
+router = APIRouter(prefix="/api/sessions", tags=["sessions"], dependencies=[Depends(require_csrf)])
 
 
 @router.post("", response_model=SessionRead, status_code=status.HTTP_201_CREATED)

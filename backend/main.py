@@ -4,15 +4,17 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
 from backend.logging_config import configure_logging
-from backend.settings import get_settings
-from backend.api.routes import approvals, projects, sessions, tasks
+from backend.settings import get_settings, validate_auth_settings
+from backend.api.routes import approvals, auth, projects, sessions, tasks
 from backend.services.errors import DomainError
 
 settings = get_settings()
+validate_auth_settings(settings)
 configure_logging(settings.log_level)
 
 app = FastAPI(title=settings.app_name, version="0.1.0")
 
+app.include_router(auth.router)
 app.include_router(projects.router)
 app.include_router(sessions.router)
 app.include_router(tasks.router)

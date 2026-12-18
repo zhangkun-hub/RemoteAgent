@@ -45,8 +45,10 @@ def test_api_uses_fixed_development_identity_and_validates_input(db, user, monke
     try:
         async def request():
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                me = await client.get("/api/auth/me")
+                headers = {"X-CSRF-Token": me.json()["csrf_token"]}
                 sessions = await client.get("/api/sessions")
-                invalid_task = await client.post("/api/tasks", json={"project_id": str(uuid4()), "session_id": str(uuid4()), "agent_type": "shell", "task_type": "x", "description": "bad"})
+                invalid_task = await client.post("/api/tasks", json={"project_id": str(uuid4()), "session_id": str(uuid4()), "agent_type": "shell", "task_type": "x", "description": "bad"}, headers=headers)
                 return sessions, invalid_task
         sessions, invalid_task = asyncio.run(request())
         assert sessions.status_code == 200 and sessions.json() == []
@@ -67,11 +69,13 @@ def test_task_and_approval_api_flow(db, user, project, remote_session, monkeypat
     try:
         async def request():
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-                created = await client.post("/api/tasks", json={"project_id": str(project.id), "session_id": str(remote_session.id), "agent_type": "claude_code", "task_type": "analysis", "description": "Review project"})
+                me = await client.get("/api/auth/me")
+                headers = {"X-CSRF-Token": me.json()["csrf_token"]}
+                created = await client.post("/api/tasks", json={"project_id": str(project.id), "session_id": str(remote_session.id), "agent_type": "claude_code", "task_type": "analysis", "description": "Review project"}, headers=headers)
                 task = created.json()
                 events = await client.get(f"/api/tasks/{task['id']}/events?after_sequence=0")
                 approvals = await client.get("/api/approvals?status=pending")
-                decided = await client.post(f"/api/approvals/{approvals.json()[0]['id']}/approve", json={"reason": "Reviewed"})
+                decided = await client.post(f"/api/approvals/{approvals.json()[0]['id']}/approve", json={"reason": "Reviewed"}, headers=headers)
                 final_task = await client.get(f"/api/tasks/{task['id']}")
                 return created, events, approvals, decided, final_task
         created, events, approvals, decided, final_task = asyncio.run(request())
@@ -109,6 +113,8 @@ def test_events_api_returns_validation_spec_metadata(db, user, project, remote_s
     try:
         async def request():
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                me = await client.get("/api/auth/me")
+                headers = {"X-CSRF-Token": me.json()["csrf_token"]}
                 created = await client.post(
                     "/api/tasks",
                     json={
@@ -125,6 +131,7 @@ def test_events_api_returns_validation_spec_metadata(db, user, project, remote_s
                             ],
                         },
                     },
+                    headers=headers,
                 )
                 events = await client.get(
                     f"/api/tasks/{created.json()['id']}/events?after_sequence=0&limit=200"
@@ -161,6 +168,8 @@ def test_events_api_omits_validation_spec_when_not_requested(
     try:
         async def request():
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                me = await client.get("/api/auth/me")
+                headers = {"X-CSRF-Token": me.json()["csrf_token"]}
                 created = await client.post(
                     "/api/tasks",
                     json={
@@ -170,6 +179,7 @@ def test_events_api_omits_validation_spec_when_not_requested(
                         "task_type": "agent_task",
                         "description": "Inspect",
                     },
+                    headers=headers,
                 )
                 events = await client.get(
                     f"/api/tasks/{created.json()['id']}/events?after_sequence=0&limit=200"
@@ -267,6 +277,8 @@ def test_events_api_enforces_owner_isolation(
     try:
         async def create():
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                me = await client.get("/api/auth/me")
+                headers = {"X-CSRF-Token": me.json()["csrf_token"]}
                 created = await client.post(
                     "/api/tasks",
                     json={
@@ -276,6 +288,7 @@ def test_events_api_enforces_owner_isolation(
                         "task_type": "agent_task",
                         "description": "Inspect",
                     },
+                    headers=headers,
                 )
                 return created.json()["id"]
 

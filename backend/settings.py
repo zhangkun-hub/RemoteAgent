@@ -13,6 +13,16 @@ class Settings(BaseSettings):
     app_env: str = "development"
     development_auth_enabled: bool = False
     development_user_id: str | None = None
+    auth_session_ttl_hours: float = Field(default=12.0, gt=0, le=24 * 30)
+    auth_session_idle_timeout_minutes: float = Field(default=60.0, gt=0, le=60 * 24 * 30)
+    auth_cookie_secure: bool = False
+    auth_cookie_samesite: str = "lax"
+    auth_cookie_name: str = "remoteagent_session"
+    auth_production_cookie_name: str = "__Host-remoteagent_session"
+    auth_allowed_origins: list[str] = Field(default_factory=list)
+    auth_login_max_failures: int = Field(default=5, ge=1, le=100)
+    auth_login_window_seconds: float = Field(default=900.0, gt=0, le=86400)
+    auth_last_seen_update_seconds: float = Field(default=300.0, ge=0, le=3600)
     allowed_project_roots: list[str] = Field(default_factory=list)
     managed_projects_root: str = "D:/RemoteAgent/projects"
     worker_id: str | None = None
@@ -65,6 +75,27 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+
+def validate_auth_settings(settings: Settings) -> None:
+    """Fail fast on unsafe authentication cookie/development settings."""
+    environment = (settings.app_env or "").strip().lower()
+    samesite = (settings.auth_cookie_samesite or "").strip().lower()
+    if samesite not in {"lax", "strict"}:
+        raise ValueError("auth_cookie_samesite must be 'lax' or 'strict'")
+    if environment == "production":
+        if settings.development_auth_enabled:
+            raise ValueError(
+                "REMOTE_AGENT_DEVELOPMENT_AUTH_ENABLED must be false when app_env=production"
+            )
+        if not settings.auth_cookie_secure:
+            raise ValueError(
+                "REMOTE_AGENT_AUTH_COOKIE_SECURE must be true when app_env=production"
+            )
+        if not settings.auth_production_cookie_name.startswith("__Host-"):
+            raise ValueError(
+                "auth_production_cookie_name must use the __Host- prefix in production"
+            )
 
 
 @lru_cache

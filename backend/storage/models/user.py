@@ -8,6 +8,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from backend.storage.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
 
 if TYPE_CHECKING:
+    from backend.storage.models.auth_session import AuthSession
     from backend.storage.models.approval import Approval
     from backend.storage.models.project import Project
     from backend.storage.models.session import SessionRecord
@@ -25,6 +26,7 @@ class User(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     status: Mapped[str] = mapped_column(String(20), default="active", nullable=False)
 
     identities: Mapped[list["UserIdentity"]] = relationship(back_populates="user")
+    auth_sessions: Mapped[list["AuthSession"]] = relationship(back_populates="user")
     projects: Mapped[list["Project"]] = relationship(back_populates="owner")
     sessions: Mapped[list["SessionRecord"]] = relationship(back_populates="user")
     tasks: Mapped[list["Task"]] = relationship(back_populates="user")

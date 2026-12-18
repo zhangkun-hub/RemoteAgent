@@ -63,7 +63,8 @@ def test_worker_schema_migration_and_constraints():
         inspector = inspect(engine)
         assert set(inspector.get_table_names()) == {
             "users", "user_identities", "projects", "sessions", "agent_sessions",
-            "tasks", "task_events", "approvals", "workers", "alembic_version",
+            "tasks", "task_events", "approvals", "workers",
+            "auth_sessions", "auth_events", "alembic_version",
         }
         columns = {column["name"]: column for column in inspector.get_columns("workers")}
         assert {"instance_id", "process_id", "process_started_at"} <= columns.keys()
@@ -84,7 +85,7 @@ def test_worker_schema_migration_and_constraints():
             ).scalar_one()
             assert len(legacy_instance) == 32
             assert connection.execute(text("PRAGMA foreign_keys")).scalar_one() == 1
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "b71f2c95a4d3"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "f3c9a1d2e4b6"
             assert not compare_metadata(MigrationContext.configure(connection), Base.metadata)
 
         # Exercise UUID/UTC ORM round-trip, nullable process data, relationships,

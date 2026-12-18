@@ -5,6 +5,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
 
+from backend.api.csrf import require_csrf
 from backend.api.dependencies import get_current_user
 from backend.schemas.project import ProjectCreate, ProjectPatch, ProjectRead
 from backend.services.project_service import ProjectService
@@ -12,7 +13,7 @@ from backend.settings import get_settings
 from backend.storage.database import get_db
 from backend.storage.models import User
 
-router = APIRouter(prefix="/api/projects", tags=["projects"])
+router = APIRouter(prefix="/api/projects", tags=["projects"], dependencies=[Depends(require_csrf)])
 
 
 @router.post("", response_model=ProjectRead, status_code=status.HTTP_201_CREATED)

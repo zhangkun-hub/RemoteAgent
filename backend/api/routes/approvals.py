@@ -5,13 +5,14 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
+from backend.api.csrf import require_csrf
 from backend.api.dependencies import get_current_user
 from backend.schemas.approval import ApprovalDecision, ApprovalRead
 from backend.services.approval_service import ApprovalService
 from backend.storage.database import get_db
 from backend.storage.models import User
 
-router = APIRouter(prefix="/api/approvals", tags=["approvals"])
+router = APIRouter(prefix="/api/approvals", tags=["approvals"], dependencies=[Depends(require_csrf)])
 
 
 @router.get("", response_model=list[ApprovalRead])
