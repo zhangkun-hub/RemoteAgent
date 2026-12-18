@@ -344,3 +344,100 @@ def test_eof_drain_timeout_terminates_after_turn_completed(db_factory, tmp_path)
             process_supervisor=supervisor,
         )
     assert supervisor.terminated is True
+
+
+def make_items_stdout(items):
+    events = [{"type": "thread.started", "thread_id": "t-final"}]
+    events.extend(items)
+    events.append({"type": "turn.completed", "usage": {}})
+    return ("\n".join(json.dumps(event) for event in events) + "\n").encode("utf-8")
+
+
+def agent_message(text):
+    return {"type": "item.completed", "item": {"type": "agent_message", "text": text}}
+
+
+def run_adapter_with_stdout(db_factory, tmp_path, stdout):
+    root = tmp_path / "proj"
+    root.mkdir()
+    task_id, _u, _s, project_id = seed_codex_task(db_factory, root)
+    adapter = CodexAdapter(
+        db_factory,
+        Settings(codex_output_poll_interval=0.01),
+        cli_paths=make_cli_paths(tmp_path / "cli"),
+        project_root=tmp_path,
+    )
+    supervisor = FakeSupervisor(stdout=stdout)
+    return adapter.execute(
+        TaskInput(task_id, project_id, "codex", "hello", 30),
+        emit=lambda t, c, m: None,
+        cancellation_requested=lambda: False,
+        process_supervisor=supervisor,
+    )
+
+
+def test_adapter_result_defaults_are_compatible():
+    result = AdapterResult(True, "summary")
+    assert result.final_answer is None
+    assert result.final_answer_truncated is False
+
+
+def test_codex_adapter_extracts_final_answer(db_factory, tmp_path):
+    result = run_adapter_with_stdout(
+        db_factory,
+        tmp_path,
+        make_items_stdout([agent_message("Probe ID: RA-2026-001")]),
+    )
+    assert result.final_answer == "Probe ID: RA-2026-001"
+    assert result.final_answer_truncated is False
+
+
+def test_final_answer_not_limited_by_summary_truncation(db_factory, tmp_path):
+    long_text = "A" * 5000
+    result = run_adapter_with_stdout(db_factory, tmp_path, make_items_stdout([agent_message(long_text)]))
+    assert result.final_answer == long_text
+    assert result.final_answer_truncated is False
+    assert len(result.summary) <= 2000
+
+
+def test_final_answer_truncation_flag(db_factory, tmp_path, monkeypatch):
+    from backend.adapters import codex_adapter as adapter_module
+
+    monkeypatch.setattr(adapter_module, "FINAL_ANSWER_CHAR_LIMIT", 10)
+    result = run_adapter_with_stdout(
+        db_factory, tmp_path, make_items_stdout([agent_message("X" * 50)])
+    )
+    assert result.final_answer == "X" * 10
+    assert result.final_answer_truncated is True
+
+
+def test_final_answer_none_without_agent_message(db_factory, tmp_path):
+    result = run_adapter_with_stdout(
+        db_factory,
+        tmp_path,
+        make_items_stdout([{"type": "turn.started"}]),
+    )
+    assert result.final_answer is None
+
+
+def test_last_agent_message_wins_without_concat(db_factory, tmp_path):
+    result = run_adapter_with_stdout(
+        db_factory,
+        tmp_path,
+        make_items_stdout([agent_message("first message"), agent_message("final message")]),
+    )
+    assert result.final_answer == "final message"
+
+
+def test_tool_output_is_not_final_answer(db_factory, tmp_path):
+    result = run_adapter_with_stdout(
+        db_factory,
+        tmp_path,
+        make_items_stdout(
+            [
+                {"type": "item.completed", "item": {"type": "command_execution", "text": "cmd output"}},
+                agent_message("real answer"),
+            ]
+        ),
+    )
+    assert result.final_answer == "real answer"

@@ -38,6 +38,10 @@ from backend.storage.models import AgentSession, Project, Task, User
 
 logger = logging.getLogger(__name__)
 
+# Upper bound (in Unicode characters) for the in-memory final answer handed to a
+# validator.  Longer answers are truncated and flagged, never silently dropped.
+FINAL_ANSWER_CHAR_LIMIT = 100_000
+
 
 class CodexAdapter:
     """Run a RemoteAgent task through the pinned, Supervisor-managed Codex CLI."""
@@ -210,11 +214,18 @@ class CodexAdapter:
         )
         summary = state["final_text"] or ("Codex completed" if succeeded else "Codex failed")
         error_message = None if succeeded else "Codex run did not reach a successful terminal state"
+        final_answer = state["final_text"] or None
+        final_answer_truncated = False
+        if final_answer is not None and len(final_answer) > FINAL_ANSWER_CHAR_LIMIT:
+            final_answer = final_answer[:FINAL_ANSWER_CHAR_LIMIT]
+            final_answer_truncated = True
         return AdapterResult(
             succeeded,
             summary[:2000],
             exit_code=exit_code,
             error_message=error_message,
+            final_answer=final_answer,
+            final_answer_truncated=final_answer_truncated,
         )
 
     def _deliver_prompt(self, supervisor, prompt: bytes) -> bool:

@@ -23,6 +23,8 @@ class AdapterResult:
     summary: str
     exit_code: int | None = 0
     error_message: str | None = None
+    final_answer: str | None = None
+    final_answer_truncated: bool = False
 
 
 class TaskCancelled(Exception):

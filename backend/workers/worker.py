@@ -58,6 +58,7 @@ class Worker:
         self.process_id = os.getpid()
         self.process_started_at: datetime | None = None
         self._started = False
+        self._recovery_attempts = 0
 
     def start(self) -> None:
         if self._started:
@@ -134,12 +135,8 @@ class Worker:
         if self._remote_supervisor:
             self.process_supervisor.assert_ready()
         if self._has_owned_task():
-            logger.warning(
-                "Worker still owns an in-flight task; waiting for recovery worker_id=%s instance_id=%s",
-                self.worker_id,
-                self.instance_id,
-            )
-            return False
+            return self._recover_owned_task()
+        self._recovery_attempts = 0
         with self.session_factory() as db:
             claim = Scheduler(db).claim_next(self.worker_id, self.instance_id)
         if claim is None:
@@ -188,6 +185,220 @@ class Worker:
                 )
             )
             return record is not None and record.current_task_id is not None
+
+    def _owned_task_id(self) -> UUID | None:
+        with self.session_factory() as db:
+            record = db.scalar(
+                select(WorkerRecord).where(
+                    WorkerRecord.worker_id == self.worker_id,
+                    WorkerRecord.instance_id == self.instance_id,
+                )
+            )
+            return record.current_task_id if record is not None else None
+
+    def _owned_claim_from_db(self) -> ExecutionClaim | None:
+        """Rebuild the ExecutionClaim for the task this Worker instance owns.
+
+        The durable execution identity lives in the ``execution.created`` event
+        metadata; a PID is never used to infer it.  If the identity cannot be
+        rebuilt unambiguously this returns ``None`` and the caller must fail
+        closed without releasing the task or project lock.
+        """
+        task_id = self._owned_task_id()
+        if task_id is None:
+            return None
+        with self.session_factory() as db:
+            events = list(
+                db.scalars(
+                    select(TaskEvent).where(
+                        TaskEvent.task_id == task_id,
+                        TaskEvent.event_type == "execution.created",
+                    ).order_by(TaskEvent.sequence.desc())
+                )
+            )
+        pairs: set[tuple[UUID, UUID]] = set()
+        for event in events:
+            metadata = event.metadata_json
+            if not isinstance(metadata, dict):
+                continue
+            if metadata.get("worker_instance_id") != str(self.instance_id):
+                continue
+            try:
+                execution_id = UUID(metadata["execution_id"])
+                job_id = UUID(metadata["job_id"])
+            except (KeyError, ValueError, TypeError):
+                continue
+            pairs.add((execution_id, job_id))
+        if len(pairs) != 1:
+            logger.error(
+                "Could not rebuild a unique execution identity worker_id=%s instance_id=%s task_id=%s matches=%d",
+                self.worker_id,
+                self.instance_id,
+                task_id,
+                len(pairs),
+            )
+            return None
+        execution_id, job_id = next(iter(pairs))
+        return ExecutionClaim(task_id, execution_id, job_id)
+
+    def _has_stop_confirmed(self, task_id: UUID, execution_id: UUID, job_id: UUID) -> bool:
+        with self.session_factory() as db:
+            events = db.scalars(
+                select(TaskEvent).where(
+                    TaskEvent.task_id == task_id,
+                    TaskEvent.event_type == "process.stop_confirmed",
+                )
+            )
+            return any(
+                isinstance(event.metadata_json, dict)
+                and event.metadata_json.get("execution_id") == str(execution_id)
+                and event.metadata_json.get("job_id") == str(job_id)
+                for event in events
+            )
+
+    def _has_manual_review(self, task_id: UUID) -> bool:
+        """True when an unresolved manual-review marker exists for the task.
+
+        No automatic resolution path exists yet, so any persisted
+        ``recovery.manual_review_required`` event is treated as unresolved.
+        """
+        with self.session_factory() as db:
+            return (
+                db.scalar(
+                    select(TaskEvent.id).where(
+                        TaskEvent.task_id == task_id,
+                        TaskEvent.event_type == "recovery.manual_review_required",
+                    ).limit(1)
+                )
+                is not None
+            )
+
+    def _recover_owned_task(self) -> bool:
+        """Fail-closed recovery for a task whose adapter context was lost.
+
+        Never replays the prompt or creates a new Execution; it only stops the
+        original Job and confirms the durable ``process.stop_confirmed`` before
+        finalizing the task and releasing ownership.
+        """
+        task_id = self._owned_task_id()
+        if task_id is None:
+            return False
+        if self._has_manual_review(task_id):
+            logger.warning(
+                "Task is under manual review; refusing automatic recovery worker_id=%s task_id=%s",
+                self.worker_id,
+                task_id,
+            )
+            return False
+        claim = self._owned_claim_from_db()
+        if claim is None:
+            self._record_manual_review(None, "execution identity could not be rebuilt")
+            return False
+        if self._remote_supervisor:
+            self.process_supervisor.bind_execution(
+                str(claim.task_id), str(claim.execution_id), str(claim.job_id)
+            )
+
+        if self._has_stop_confirmed(claim.task_id, claim.execution_id, claim.job_id):
+            self._finish_interrupted(claim)
+            self._recovery_attempts = 0
+            return True
+
+        if not self._confirm_execution_stopped(claim):
+            self._recovery_attempts += 1
+            if self._recovery_attempts >= self.settings.worker_recovery_max_attempts:
+                self._record_manual_review(
+                    claim, "Supervisor stop confirmation failed after retries"
+                )
+                logger.error(
+                    "Execution recovery exhausted retries; manual review required worker_id=%s task_id=%s execution_id=%s",
+                    self.worker_id,
+                    claim.task_id,
+                    claim.execution_id,
+                )
+                return False
+            self._stop.wait(self.settings.worker_recovery_backoff_seconds)
+            return False
+
+        if not self._has_stop_confirmed(claim.task_id, claim.execution_id, claim.job_id):
+            self._record_manual_review(
+                claim, "stop confirmation missing after Supervisor close"
+            )
+            return False
+
+        self._finish_interrupted(claim)
+        self._recovery_attempts = 0
+        return True
+
+    def _finish_interrupted(self, claim: ExecutionClaim) -> None:
+        task_id = claim.task_id
+        with self.session_factory() as db:
+            task = db.get(Task, task_id)
+            if task is None or task.status != "running":
+                return
+        try:
+            # The cancel_requested check happens inside _finish()'s transaction
+            # so a user cancellation is never lost between read and transition.
+            self._finish(
+                task_id,
+                "interrupted",
+                "task.interrupted",
+                content="Execution could not be resumed; task requires manual review",
+                error_message="Worker could not resume execution; process tree stopped",
+                claim=claim,
+            )
+        except DomainError:
+            # Another path already finalized the task; the lock is no longer ours.
+            logger.warning(
+                "Task already finalized during recovery worker_id=%s task_id=%s",
+                self.worker_id,
+                task_id,
+            )
+
+    def _record_manual_review(self, claim: ExecutionClaim | None, reason: str) -> None:
+        task_id = claim.task_id if claim is not None else self._owned_task_id()
+        if task_id is None:
+            return
+        with self.session_factory() as db:
+            task = db.get(Task, task_id)
+            if task is None or task.status != "running":
+                return
+            existing = db.scalars(
+                select(TaskEvent).where(
+                    TaskEvent.task_id == task_id,
+                    TaskEvent.event_type == "recovery.manual_review_required",
+                )
+            )
+            already = any(
+                isinstance(event.metadata_json, dict)
+                and event.metadata_json.get("execution_id")
+                == (str(claim.execution_id) if claim is not None else None)
+                for event in existing
+            )
+            if already:
+                return
+            with transaction(db):
+                db.execute(
+                    update(Task).where(Task.id == task_id, Task.status == "running").values(
+                        updated_at=Task.updated_at
+                    )
+                )
+                append_event(
+                    db,
+                    task,
+                    "recovery.manual_review_required",
+                    "Worker could not safely recover execution; manual review required",
+                    {
+                        "worker_id": self.worker_id,
+                        "worker_instance_id": str(self.instance_id),
+                        **(
+                            {"execution_id": str(claim.execution_id), "job_id": str(claim.job_id)}
+                            if claim is not None
+                            else {}
+                        ),
+                        "reason": reason,
+                    },
+                )
 
     def stop(self) -> None:
         self._stop.set()
@@ -452,7 +663,7 @@ class Worker:
                         for event in stop_events
                     ):
                         raise RuntimeError("Cannot finish task without durable process.stop_confirmed")
-                if status in {"succeeded", "failed"} and db.scalar(
+                if status in {"succeeded", "failed", "interrupted"} and db.scalar(
                     select(TaskEvent.id)
                     .where(
                         TaskEvent.task_id == task_id,
