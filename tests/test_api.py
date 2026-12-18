@@ -80,7 +80,7 @@ def test_task_and_approval_api_flow(db, user, project, remote_session, monkeypat
                 return created, events, approvals, decided, final_task
         created, events, approvals, decided, final_task = asyncio.run(request())
         assert created.status_code == 201 and created.json()["status"] == "pending_approval"
-        assert [event["sequence"] for event in events.json()] == [1, 2]
+        assert [event["sequence"] for event in events.json()] == [1, 2, 3]
         assert approvals.status_code == 200 and len(approvals.json()) == 1
         assert decided.status_code == 200 and decided.json()["status"] == "approved"
         assert final_task.json()["status"] == "queued"
@@ -143,10 +143,11 @@ def test_events_api_returns_validation_spec_metadata(db, user, project, remote_s
         payload = events.json()
         assert [event["event_type"] for event in payload] == [
             "task.created",
+            "task.policy_decision",
             "task.approval_requested",
             "task.validation_spec",
         ]
-        assert [event["sequence"] for event in payload] == [1, 2, 3]
+        assert [event["sequence"] for event in payload] == [1, 2, 3, 4]
         spec = payload[-1]["metadata_json"]
         assert spec["version"] == 1
         assert spec["validator_version"] == "r5-1"
@@ -212,6 +213,7 @@ def test_events_api_exposes_execution_and_validation_reports(
         queued_at=utc_now(),
         started_at=utc_now(),
         finished_at=utc_now(),
+        policy_decision_required=False,
     )
     db.add(task)
     db.flush()

@@ -19,6 +19,7 @@ from backend.adapters.base import AdapterResult, AgentAdapter, TaskCancelled, Ta
 from backend.process.identity import process_identity_matches, process_started_at
 from backend.process.ipc import ExecutionLost, SupervisorClient, SupervisorNotReady, SupervisorUnavailable
 from backend.process.supervisor import ProcessSupervisor
+from backend.security.policy_runtime import resolve_execution_profile
 from backend.security.redaction import redact_text
 from backend.services.db import transaction
 from backend.services.errors import DomainError
@@ -188,8 +189,13 @@ class Worker:
         if self._has_owned_task():
             return self._recover_owned_task()
         self._recovery_attempts = 0
+        runtime_profile = resolve_execution_profile(
+            self.settings, adapter=self.adapter
+        )
         with self.session_factory() as db:
-            claim = Scheduler(db).claim_next(self.worker_id, self.instance_id)
+            claim = Scheduler(
+                db, runtime_profile=runtime_profile
+            ).claim_next(self.worker_id, self.instance_id)
         if claim is None:
             return False
         if not isinstance(claim, ExecutionClaim):

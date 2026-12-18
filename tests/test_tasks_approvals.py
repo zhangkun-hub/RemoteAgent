@@ -9,11 +9,37 @@ from backend.services.approval_service import ApprovalService
 from backend.services.errors import DomainError
 from backend.services.task_service import TaskService
 from backend.services.task_state_machine import TaskStateMachine
+from backend.settings import Settings
 from backend.storage.models import Approval, Task, TaskEvent
 
 
-def make_task(db, user, project, remote_session, *, approval_required=True, description="Inspect repository"):
-    return TaskService(db).create(user, project_id=project.id, session_id=remote_session.id, agent_type="codex", task_type="agent_task", description=description, priority=5, timeout_seconds=60, approval_required=approval_required)
+def make_task(db, user, project, remote_session, *, requires_approval=True, description="Inspect repository"):
+    if requires_approval:
+        return TaskService(
+            db,
+            Settings(app_env="development", worker_adapter="codex"),
+        ).create(
+            user,
+            project_id=project.id,
+            session_id=remote_session.id,
+            agent_type="codex",
+            task_type="agent_task",
+            description=description,
+            priority=5,
+            timeout_seconds=60,
+        )
+    return TaskService(
+        db,
+        Settings(app_env="test", worker_adapter="mock"),
+    ).create_registered_mock_task(
+        user,
+        project_id=project.id,
+        session_id=remote_session.id,
+        task_type="mock",
+        description=description,
+        priority=5,
+        timeout_seconds=60,
+    )
 
 
 def test_task_creation_requires_approval_atomically(db, user, project, remote_session):
@@ -22,8 +48,12 @@ def test_task_creation_requires_approval_atomically(db, user, project, remote_se
     events = list(db.scalars(select(TaskEvent).where(TaskEvent.task_id == task.id).order_by(TaskEvent.sequence)))
     assert task.status == "pending_approval"
     assert approval.status == "pending"
-    assert [x.sequence for x in events] == [1, 2]
-    assert [x.event_type for x in events] == ["task.created", "task.approval_requested"]
+    assert [x.sequence for x in events] == [1, 2, 3]
+    assert [x.event_type for x in events] == [
+        "task.created",
+        "task.policy_decision",
+        "task.approval_requested",
+    ]
 
 
 def test_task_creation_validation_and_owner_scope(db, user, other_user, project, remote_session):
@@ -54,7 +84,13 @@ def test_approve_and_reject_update_approval_task_and_events(db, user, project, r
     approved = service.decide(user, approval1.id, approve=True, reason="Reviewed")
     assert approved.status == "approved" and approved.reviewed_by == user.id and approved.reviewed_at is not None
     assert db.get(Task, task1.id).status == "queued"
-    assert [e.event_type for e in TaskService(db).events(user, task1.id, after_sequence=0, limit=20)] == ["task.created", "task.approval_requested", "task.approval_approved", "task.queued"]
+    assert [e.event_type for e in TaskService(db).events(user, task1.id, after_sequence=0, limit=20)] == [
+        "task.created",
+        "task.policy_decision",
+        "task.approval_requested",
+        "task.approval_approved",
+        "task.queued",
+    ]
 
     task2 = make_task(db, user, project, remote_session, description="Second task")
     approval2 = db.scalar(select(Approval).where(Approval.task_id == task2.id))
@@ -74,7 +110,7 @@ def test_approval_cannot_be_decided_twice(db, user, project, remote_session):
 
 
 def test_state_machine_allows_running_lifecycle_and_rejects_terminal_reentry(db, user, project, remote_session):
-    task = make_task(db, user, project, remote_session, approval_required=False)
+    task = make_task(db, user, project, remote_session, requires_approval=False)
     machine = TaskStateMachine(db)
     machine.transition(task.id, "running", "task.started")
     machine.transition(task.id, "succeeded", "task.succeeded")
@@ -88,7 +124,7 @@ def test_invalid_approval_skip_and_running_cancel_is_only_a_request(db, user, pr
     pending = make_task(db, user, project, remote_session)
     with pytest.raises(DomainError):
         TaskStateMachine(db).transition(pending.id, "running", "task.started")
-    running = make_task(db, user, project, remote_session, approval_required=False, description="Running")
+    running = make_task(db, user, project, remote_session, requires_approval=False, description="Running")
     TaskStateMachine(db).transition(running.id, "running", "task.started")
     requested = TaskService(db).cancel(user, running.id)
     assert requested.status == "running"
@@ -145,11 +181,15 @@ def test_task_create_with_validation_persists_spec_event(db, user, project, remo
         description="Inspect",
         priority=5,
         timeout_seconds=60,
-        approval_required=True,
         validation=spec,
     )
     events = list(db.scalars(select(TaskEvent).where(TaskEvent.task_id == task.id).order_by(TaskEvent.sequence)))
-    assert [e.event_type for e in events] == ["task.created", "task.approval_requested", "task.validation_spec"]
+    assert [e.event_type for e in events] == [
+        "task.created",
+        "task.policy_decision",
+        "task.approval_requested",
+        "task.validation_spec",
+    ]
     stored = events[-1].metadata_json
     assert stored["version"] == 1
     assert stored["validator_version"] == "r5-1"
@@ -253,15 +293,15 @@ def test_cancel_pending_task_expires_approval_and_records_terminal_event(db, use
     cancelled = TaskService(db).cancel(user, task.id)
     approval = db.scalar(select(Approval).where(Approval.task_id == task.id))
     assert cancelled.status == "cancelled" and approval.status == "expired"
-    assert TaskService(db).events(user, task.id, after_sequence=2, limit=10)[0].event_type == "task.cancelled"
+    assert TaskService(db).events(user, task.id, after_sequence=3, limit=10)[0].event_type == "task.cancelled"
 
 
 def test_event_sequence_is_per_task_and_after_sequence_filters(db, user, project, remote_session):
-    first = make_task(db, user, project, remote_session, approval_required=False)
-    second = make_task(db, user, project, remote_session, approval_required=False, description="Another")
+    first = make_task(db, user, project, remote_session, requires_approval=False)
+    second = make_task(db, user, project, remote_session, requires_approval=False, description="Another")
     TaskStateMachine(db).transition(first.id, "running", "task.started")
     events = TaskService(db).events(user, first.id, after_sequence=1, limit=10)
-    assert [e.sequence for e in events] == [2, 3]
+    assert [e.sequence for e in events] == [2, 3, 4]
     assert TaskService(db).events(user, second.id, after_sequence=0, limit=10)[0].sequence == 1
 
 

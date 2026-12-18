@@ -3,14 +3,20 @@
 from dataclasses import dataclass
 from uuid import UUID, uuid4
 
-from sqlalchemy import Integer, cast, func, select, update
+from sqlalchemy import Integer, cast, exists, func, select, update
 from sqlalchemy.orm import Session
 
+from backend.security.policy_runtime import (
+    PolicyExecutionError,
+    RuntimeExecutionProfile,
+    resolve_execution_profile,
+    validate_task_for_execution,
+)
 from backend.services.db import transaction
 from backend.services.errors import DomainError
-from backend.services.task_state_machine import TaskStateMachine
-from backend.services.task_state_machine import append_event
-from backend.storage.models import Task, Worker
+from backend.services.task_state_machine import TaskStateMachine, append_event
+from backend.settings import get_settings
+from backend.storage.models import Task, TaskEvent, Worker
 from backend.storage.models.base import utc_now
 
 
@@ -22,8 +28,15 @@ class ExecutionClaim:
 
 
 class Scheduler:
-    def __init__(self, db: Session):
+    def __init__(
+        self,
+        db: Session,
+        runtime_profile: RuntimeExecutionProfile | None = None,
+    ):
         self.db = db
+        self.runtime_profile = runtime_profile or resolve_execution_profile(
+            get_settings()
+        )
 
     def claim_next(self, worker_id: str, instance_id: UUID) -> ExecutionClaim | None:
         """Claim one queued task while holding SQLite's single-writer reservation."""
@@ -42,20 +55,58 @@ class Scheduler:
                 raise DomainError(409, "Worker is not idle or its instance has changed")
 
             running_projects = select(Task.project_id).where(Task.status == "running")
-            task = self.db.scalar(
-                select(Task)
-                .where(Task.status == "queued", Task.project_id.not_in(running_projects))
-                .order_by(
-                    func.min(
-                        9,
-                        Task.priority
-                        + cast((func.julianday("now") - func.julianday(Task.created_at)) * 24, Integer),
-                    ).desc(),
-                    Task.created_at.asc(),
-                    Task.id.asc(),
+            blocked = exists(
+                select(TaskEvent.id).where(
+                    TaskEvent.task_id == Task.id,
+                    TaskEvent.event_type == "task.policy_execution_blocked",
                 )
-                .limit(1)
             )
+            candidates = list(
+                self.db.scalars(
+                    select(Task)
+                    .where(
+                        Task.status == "queued",
+                        Task.project_id.not_in(running_projects),
+                        ~blocked,
+                    )
+                    .order_by(
+                        func.min(
+                            9,
+                            Task.priority
+                            + cast(
+                                (
+                                    func.julianday("now")
+                                    - func.julianday(Task.created_at)
+                                )
+                                * 24,
+                                Integer,
+                            ),
+                        ).desc(),
+                        Task.created_at.asc(),
+                        Task.id.asc(),
+                    )
+                    .limit(100)
+                )
+            )
+            task = None
+            for candidate in candidates:
+                try:
+                    validate_task_for_execution(
+                        self.db,
+                        candidate,
+                        self.runtime_profile,
+                    )
+                except PolicyExecutionError as exc:
+                    append_event(
+                        self.db,
+                        candidate,
+                        "task.policy_execution_blocked",
+                        "Task blocked by policy execution check",
+                        {"reason_code": exc.code},
+                    )
+                    continue
+                task = candidate
+                break
             if task is None:
                 return None
 

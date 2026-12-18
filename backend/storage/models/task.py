@@ -1,10 +1,10 @@
 """Task lifecycle and compact result summary."""
 
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
-from sqlalchemy import CheckConstraint, ForeignKey, Index, Integer, String, Text, Uuid
+from sqlalchemy import CheckConstraint, ForeignKey, Index, Integer, JSON, String, Text, Uuid, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from backend.storage.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin, UTCDateTime
@@ -43,6 +43,14 @@ class Task(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     exit_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
     result_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    policy_decision_json: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON, nullable=True
+    )
+    policy_decision_required: Mapped[bool] = mapped_column(
+        default=True,
+        server_default=text("1"),
+        nullable=False,
+    )
 
     session: Mapped["SessionRecord"] = relationship(back_populates="tasks")
     project: Mapped["Project"] = relationship(back_populates="tasks")

@@ -12,6 +12,8 @@ from backend.adapters.mock_adapter import MockAdapter
 from backend.process.ipc import SupervisorUnavailable
 from backend.process.supervisor import ProcessSupervisor
 from backend.services.result_validator import ResultValidator, ValidationReport
+from backend.security.policy_runtime import resolve_execution_profile
+from backend.services.task_service import TaskService
 from backend.services.task_state_machine import append_event
 from backend.settings import Settings
 from backend.storage.models import (
@@ -31,6 +33,10 @@ from backend.workers.worker import (
     ValidationSpecStorageTransient,
     ValidationSpecStorageUnavailable,
     Worker,
+)
+
+MOCK_RUNTIME_PROFILE = resolve_execution_profile(
+    Settings(app_env="test", worker_adapter="mock")
 )
 
 
@@ -77,19 +83,22 @@ def add_task(factory, *, description="Task", spec=None, status="queued"):
             status="active",
         )
         remote_session = SessionRecord(user=user, project=project, status="active", title="t")
-        task = Task(
-            user=user,
-            project=project,
-            session=remote_session,
+        db.add_all([user, project, remote_session])
+        db.flush()
+        task = TaskService(
+            db,
+            Settings(app_env="test", worker_adapter="mock"),
+        ).create_registered_mock_task(
+            user,
+            project_id=project.id,
+            session_id=remote_session.id,
             task_type="mock",
             description=description,
             priority=5,
             timeout_seconds=None,
-            status=status,
-            queued_at=utc_now(),
         )
-        db.add_all([user, project, remote_session, task])
-        db.flush()
+        if status != "queued":
+            task.status = status
         if spec is not None:
             append_event(db, task, "task.validation_spec", metadata=spec)
         db.commit()
@@ -122,6 +131,7 @@ def seed_running(factory, worker_id, instance_id, *, stop_confirmed=False, extra
             status="running",
             queued_at=utc_now(),
             started_at=utc_now(),
+            policy_decision_required=False,
         )
         db.add_all([user, project, remote_session, task])
         db.flush()
@@ -184,7 +194,7 @@ def seed_running(factory, worker_id, instance_id, *, stop_confirmed=False, extra
         return task.id, execution_id, job_id
 
 
-class FixedAdapter:
+class FixedAdapter(MockAdapter):
     def __init__(self, result):
         self.result = result
         self.calls = 0
@@ -194,7 +204,7 @@ class FixedAdapter:
         return self.result
 
 
-class TimedOutAdapter:
+class TimedOutAdapter(MockAdapter):
     def execute(self, _task, *, emit, cancellation_requested, process_supervisor):
         raise TaskTimedOut("mock timeout")
 
@@ -700,7 +710,9 @@ def test_pending_survives_finish_exhaustion_and_resumes(file_store):
     worker.start()
     try:
         with factory() as db:
-            claim = Scheduler(db).claim_next(worker.worker_id, worker.instance_id)
+            claim = Scheduler(
+                db, runtime_profile=MOCK_RUNTIME_PROFILE
+            ).claim_next(worker.worker_id, worker.instance_id)
         assert claim is not None
 
         failures = {"count": 0}

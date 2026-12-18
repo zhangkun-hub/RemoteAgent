@@ -25,6 +25,7 @@ from backend.services.errors import DomainError
 from backend.services.task_service import TaskService
 from backend.services.task_state_machine import TaskStateMachine, append_event
 from backend.process.supervisor import ProcessSupervisor
+from backend.security.policy_runtime import resolve_execution_profile
 from backend.process.identity import process_identity_matches, process_started_at
 from backend.process.ipc import NamedPipe, SupervisorClient, SupervisorNotReady, SupervisorUnavailable
 from backend.settings import Settings
@@ -33,6 +34,10 @@ from backend.storage.models.base import utc_now
 from backend.workers.recovery import WorkerRecovery
 from backend.workers.scheduler import ExecutionClaim, Scheduler
 from backend.workers.worker import Worker
+
+MOCK_RUNTIME_PROFILE = resolve_execution_profile(
+    Settings(app_env="test", worker_adapter="mock")
+)
 
 
 def make_worker(factory, settings, worker_id, **kwargs):
@@ -54,7 +59,7 @@ def test_worker_retains_ownership_and_does_not_reclaim_after_supervisor_outage(f
     _engine, factory = file_store
     task_id, *_ = add_task(factory)
 
-    class UnavailableAdapter:
+    class UnavailableAdapter(MockAdapter):
         def execute(self, _task, *, emit, cancellation_requested, process_supervisor):
             raise SupervisorUnavailable("simulated supervisor outage during execution")
 
@@ -131,27 +136,35 @@ def add_task(
             user = db.get(User, user_id)
             project = db.get(Project, project_id)
             remote_session = db.get(SessionRecord, session_id)
-        task = Task(
-            user=user,
-            project=project,
-            session=remote_session,
-            task_type="mock",
-            description=description,
-            priority=priority,
-            timeout_seconds=timeout,
-            status="pending_approval" if approval else "queued",
-            queued_at=None if approval else utc_now(),
-        )
-        db.add(task)
         if approval:
-            db.add(
-                Approval(
-                    task=task,
-                    approval_type="task_execution",
-                    status="pending",
-                    requested_by=user.id,
-                    request_details={},
-                )
+            task = TaskService(
+                db,
+                Settings(
+                    app_env="development",
+                    worker_adapter="codex",
+                ),
+            ).create(
+                user,
+                project_id=project.id,
+                session_id=remote_session.id,
+                agent_type="codex",
+                task_type="mock",
+                description=description,
+                priority=priority,
+                timeout_seconds=timeout,
+            )
+        else:
+            task = TaskService(
+                db,
+                Settings(app_env="test", worker_adapter="mock"),
+            ).create_registered_mock_task(
+                user,
+                project_id=project.id,
+                session_id=remote_session.id,
+                task_type="mock",
+                description=description,
+                priority=priority,
+                timeout_seconds=timeout,
             )
         db.commit()
         return task.id, user.id, project.id, remote_session.id
@@ -293,11 +306,17 @@ def test_scheduler_respects_priority_and_project_serialization(file_store):
     instance_c = add_worker(factory, worker_c)
 
     with factory() as db:
-        first = Scheduler(db).claim_next(worker_a, instance_a)
+        first = Scheduler(
+            db, runtime_profile=MOCK_RUNTIME_PROFILE
+        ).claim_next(worker_a, instance_a)
     with factory() as db:
-        second = Scheduler(db).claim_next(worker_b, instance_b)
+        second = Scheduler(
+            db, runtime_profile=MOCK_RUNTIME_PROFILE
+        ).claim_next(worker_b, instance_b)
     with factory() as db:
-        third = Scheduler(db).claim_next(worker_c, instance_c)
+        third = Scheduler(
+            db, runtime_profile=MOCK_RUNTIME_PROFILE
+        ).claim_next(worker_c, instance_c)
     assert first.task_id == high_id
     assert second.task_id == other_id
     assert third is None  # The remaining queued task shares an active project.
@@ -321,7 +340,12 @@ def test_scheduler_aging_prevents_old_low_priority_starvation(file_store):
     worker_id = f"aging-{uuid4().hex}"
     instance_id = add_worker(factory, worker_id)
     with factory() as db:
-        assert Scheduler(db).claim_next(worker_id, instance_id).task_id == old_id
+        assert (
+            Scheduler(
+                db, runtime_profile=MOCK_RUNTIME_PROFILE
+            ).claim_next(worker_id, instance_id).task_id
+            == old_id
+        )
     with factory() as db:
         assert db.get(Task, high_id).status == "queued"
 
@@ -334,7 +358,7 @@ def test_different_projects_execute_concurrently(file_store):
     ]
     rendezvous = threading.Barrier(2)
 
-    class RendezvousAdapter:
+    class RendezvousAdapter(MockAdapter):
         def execute(self, _task, *, emit, cancellation_requested, process_supervisor):
             rendezvous.wait(timeout=5)
             return AdapterResult(True, "finished", exit_code=0)
@@ -373,7 +397,11 @@ def test_two_workers_cannot_claim_the_same_task(file_store):
         barrier.wait()
         try:
             with factory() as db:
-                return Scheduler(db).claim_next(worker_ids[index], instances[index])
+                        return Scheduler(
+                            db, runtime_profile=MOCK_RUNTIME_PROFILE
+                        ).claim_next(
+                            worker_ids[index], instances[index]
+                        )
         except DomainError as exc:
             if exc.status_code == 409:
                 return None
@@ -403,7 +431,18 @@ def test_sqlite_busy_returns_conflict_without_partial_state(file_store):
         db.rollback()
         with factory() as check:
             assert check.get(Task, task_id).status == "queued"
-            assert list(check.scalars(select(TaskEvent).where(TaskEvent.task_id == task_id))) == []
+            event_types = list(
+                check.scalars(
+                    select(TaskEvent.event_type).where(
+                        TaskEvent.task_id == task_id
+                    )
+                )
+            )
+            assert event_types == [
+                "task.created",
+                "task.policy_decision",
+                "task.queued",
+            ]
     finally:
         db.close()
         blocker.rollback()
@@ -433,7 +472,7 @@ def test_event_sequence_is_safe_across_independent_connections(file_store):
                 .order_by(TaskEvent.sequence)
             )
         )
-    assert sequences == list(range(1, 9))
+    assert sequences == list(range(1, 12))
 
 
 def test_concurrent_approval_decisions_are_single_winner(file_store):
@@ -832,7 +871,12 @@ def test_final_task_transaction_failure_keeps_execution_and_project_locked(file_
     scheduler_worker = f"scheduler-after-failure-{uuid4().hex}"
     scheduler_instance = add_worker(factory, scheduler_worker)
     with factory() as db:
-        assert Scheduler(db).claim_next(scheduler_worker, scheduler_instance) is None
+        assert (
+            Scheduler(
+                db, runtime_profile=MOCK_RUNTIME_PROFILE
+            ).claim_next(scheduler_worker, scheduler_instance)
+            is None
+        )
     with factory() as db:
         assert db.get(Task, sibling_id).status == "queued"
         assert db.get(Task, task_id).status == "running"
@@ -1300,11 +1344,12 @@ def test_supervisor_crash_kills_child_and_restart_recovers_task(file_store, tmp_
     worker_script = '''
 import os, sys
 from pathlib import Path
+from backend.adapters.mock_adapter import MockAdapter
 from backend.adapters.base import AdapterResult
 from backend.settings import get_settings
 from backend.storage.database import SessionLocal
 from backend.workers.worker import Worker
-class ProcessAdapter:
+class ProcessAdapter(MockAdapter):
     def execute(self, task, *, emit, cancellation_requested, process_supervisor):
         managed = process_supervisor.start([sys.executable, "-c", "import time; time.sleep(60)"])
         marker = Path(os.environ["REMOTE_AGENT_TEST_EXECUTION_MARKER"])
@@ -1466,32 +1511,35 @@ def test_fastapi_and_independent_worker_share_the_database(file_store):
     process = None
     supervisor = None
     try:
-        async def create_and_approve():
-            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-                created = await client.post(
-                    "/api/tasks",
-                    json={
-                        "project_id": str(project_id),
-                        "session_id": str(session_id),
-                        "agent_type": "codex",
-                        "task_type": "mock",
-                        "description": "API created task for Worker process",
-                    },
-                    headers={"X-CSRF-Token": "test-csrf-token"},
-                )
-                assert created.status_code == 201
-                api_task_id = UUID(created.json()["id"])
-                with factory() as db:
-                    approval = db.scalar(select(Approval).where(Approval.task_id == api_task_id))
-                decided = await client.post(
-                    f"/api/approvals/{approval.id}/approve",
-                    json={"reason": "integration test"},
-                    headers={"X-CSRF-Token": "test-csrf-token"},
-                )
-                assert decided.status_code == 200 and decided.json()["status"] == "approved"
-                return api_task_id
+        with factory() as db:
+            task_owner = db.get(User, user_id)
+            registered = TaskService(
+                db,
+                Settings(app_env="test", worker_adapter="mock"),
+            ).create_registered_mock_task(
+                task_owner,
+                project_id=project_id,
+                session_id=session_id,
+                task_type="mock",
+                description="registered task for Worker process",
+                priority=5,
+                timeout_seconds=30,
+            )
+            api_task_id = registered.id
 
-        api_task_id = asyncio.run(create_and_approve())
+        async def verify_api_visibility():
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                response = await client.get(
+                    f"/api/tasks/{api_task_id}"
+                )
+                assert response.status_code == 200
+                assert response.json()["status"] == "queued"
+                assert (
+                    response.json()["policy_decision_json"]["risk"]
+                    == "low"
+                )
+
+        asyncio.run(verify_api_visibility())
         database_url = "sqlite:///" + (factory.kw["bind"].url.database or "").replace("\\", "/")
         environment = os.environ.copy()
         pipe_name = f"RemoteAgent.Test.{uuid4().hex}"
@@ -1501,6 +1549,7 @@ def test_fastapi_and_independent_worker_share_the_database(file_store):
                 "REMOTE_AGENT_SUPERVISOR_PIPE_NAME": pipe_name,
                 "REMOTE_AGENT_SUPERVISOR_RECOVERY_INTERVAL": "0.1",
                 "REMOTE_AGENT_SUPERVISOR_STARTUP_TIMEOUT": "10",
+                "REMOTE_AGENT_APP_ENV": "test",
                 "REMOTE_AGENT_WORKER_ADAPTER": "mock",
                 "REMOTE_AGENT_WORKER_ID": f"integration-{uuid4().hex}",
                 "REMOTE_AGENT_WORKER_POLL_INTERVAL": "0.05",

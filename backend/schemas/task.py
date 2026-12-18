@@ -4,12 +4,14 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from pydantic import Field
+from pydantic import ConfigDict, Field
 
 from backend.schemas.common import ORMModel
 
 
 class TaskCreate(ORMModel):
+    model_config = ConfigDict(from_attributes=True, extra="forbid")
+
     project_id: UUID
     session_id: UUID
     agent_type: str | None = None
@@ -37,6 +39,7 @@ class TaskRead(ORMModel):
     exit_code: int | None
     result_summary: str | None
     error_message: str | None
+    policy_decision_json: dict[str, Any] | None = None
     created_at: datetime
     updated_at: datetime
 

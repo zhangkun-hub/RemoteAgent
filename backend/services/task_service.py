@@ -8,21 +8,107 @@ from uuid import UUID
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
+from backend.security.policy_engine import (
+    GENERIC_AGENT_OPERATION,
+    MOCK_OPERATION,
+    ApprovalScope,
+    PolicyEngine,
+    PolicyEvaluationError,
+    RiskLevel,
+)
+from backend.security.policy_runtime import (
+    build_policy_context,
+    policy_decision_snapshot,
+)
 from backend.services.db import transaction
 from backend.services.errors import DomainError
 from backend.security.redaction import redact_metadata, redact_text
 from backend.services.result_validator import ResultValidator, ValidationError
 from backend.services.task_state_machine import TaskStateMachine, append_event
+from backend.settings import Settings, get_settings
 from backend.storage.models import Approval, Project, SessionRecord, Task, TaskEvent, User
 from backend.storage.models.base import utc_now
 
 
 class TaskService:
-    def __init__(self, db: Session):
+    def __init__(
+        self,
+        db: Session,
+        settings: Settings | None = None,
+        policy_engine: PolicyEngine | None = None,
+    ):
         self.db = db
+        self.settings = settings or get_settings()
+        self.policy_engine = policy_engine or PolicyEngine()
         self.state_machine = TaskStateMachine(db)
 
-    def create(self, user: User, *, project_id: UUID, session_id: UUID, agent_type: str | None, task_type: str, description: str, priority: int, timeout_seconds: int | None, approval_required: bool = True, validation: dict[str, Any] | None = None) -> Task:
+    def create(
+        self,
+        user: User,
+        *,
+        project_id: UUID,
+        session_id: UUID,
+        agent_type: str | None,
+        task_type: str,
+        description: str,
+        priority: int,
+        timeout_seconds: int | None,
+        validation: dict[str, Any] | None = None,
+    ) -> Task:
+        """Create a Generic Agent Prompt task through the authoritative policy."""
+        return self._create(
+            user,
+            project_id=project_id,
+            session_id=session_id,
+            agent_type=agent_type,
+            task_type=task_type,
+            description=description,
+            priority=priority,
+            timeout_seconds=timeout_seconds,
+            validation=validation,
+            operation_type=GENERIC_AGENT_OPERATION,
+        )
+
+    def create_registered_mock_task(
+        self,
+        user: User,
+        *,
+        project_id: UUID,
+        session_id: UUID,
+        task_type: str = "mock",
+        description: str,
+        priority: int,
+        timeout_seconds: int | None,
+        validation: dict[str, Any] | None = None,
+    ) -> Task:
+        """Trusted internal entry for the registered mock.execute operation."""
+        return self._create(
+            user,
+            project_id=project_id,
+            session_id=session_id,
+            agent_type=None,
+            task_type=task_type,
+            description=description,
+            priority=priority,
+            timeout_seconds=timeout_seconds,
+            validation=validation,
+            operation_type=MOCK_OPERATION,
+        )
+
+    def _create(
+        self,
+        user: User,
+        *,
+        project_id: UUID,
+        session_id: UUID,
+        agent_type: str | None,
+        task_type: str,
+        description: str,
+        priority: int,
+        timeout_seconds: int | None,
+        validation: dict[str, Any] | None,
+        operation_type: str,
+    ) -> Task:
         if user.status != "active":
             raise DomainError(403, "User is inactive")
         description = description.strip()
@@ -41,6 +127,36 @@ class TaskService:
                     422,
                     "validation spec contains content that would be altered by secret redaction",
                 )
+
+        try:
+            policy_context = build_policy_context(
+                self.settings,
+                task_type=task_type,
+                operation_type=operation_type,
+            )
+            decision = self.policy_engine.evaluate(policy_context)
+        except PolicyEvaluationError:
+            decision = self.policy_engine.fail_closed_decision(None)
+
+        if (
+            decision.risk is RiskLevel.CRITICAL
+            or decision.approval_scope is ApprovalScope.OWNER_AND_ADMIN
+        ):
+            raise DomainError(
+                409,
+                "Policy decision requires an approval flow that is not implemented",
+            )
+        if decision.approval_required:
+            if decision.approval_scope is not ApprovalScope.OWNER:
+                raise DomainError(409, "Unsupported policy approval scope")
+        elif (
+            decision.risk is not RiskLevel.LOW
+            or decision.approval_scope is not ApprovalScope.NONE
+        ):
+            raise DomainError(409, "Contradictory policy decision")
+
+        decision_snapshot = policy_decision_snapshot(decision)
+        approval_required = decision.approval_required
         with transaction(self.db):
             self.db.execute(
                 update(Project)
@@ -74,18 +190,42 @@ class TaskService:
                 priority=priority,
                 timeout_seconds=timeout_seconds,
                 queued_at=None if approval_required else utc_now(),
+                policy_decision_json=decision_snapshot,
+                policy_decision_required=True,
             )
             self.db.add(task)
             self.db.flush()
             session.last_activity_at = utc_now()
             append_event(self.db, task, "task.created", "Task created")
+            append_event(
+                self.db,
+                task,
+                "task.policy_decision",
+                "Task policy decision recorded",
+                decision_snapshot,
+            )
             if approval_required:
                 approval = Approval(
                     task_id=task.id,
                     approval_type="task_execution",
                     status="pending",
                     requested_by=user.id,
-                    request_details={"task_type": task_type, "project_id": str(project.id), "description": redact_text(description)},
+                    request_details={
+                        "task_type": task_type,
+                        "project_id": str(project.id),
+                        "description": redact_text(description),
+                        "policy": {
+                            "risk": decision.risk.value,
+                            "approval_scope": decision.approval_scope.value,
+                            "rule_id": decision.rule_id,
+                            "rule_version": decision.rule_version,
+                            "operation_type": decision.operation_type,
+                            "adapter_type": decision.adapter_type,
+                            "execution_profile_id": (
+                                decision.execution_profile_id
+                            ),
+                        },
+                    },
                 )
                 self.db.add(approval)
                 self.db.flush()

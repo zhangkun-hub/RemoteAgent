@@ -46,6 +46,9 @@ def test_worker_schema_migration_and_constraints():
         old_time = datetime.now(UTC).replace(tzinfo=None).isoformat(sep=" ")
         with engine.begin() as connection:
             legacy_user_id = uuid4().hex
+            legacy_project_id = uuid4().hex
+            legacy_session_id = uuid4().hex
+            legacy_task_id = uuid4().hex
             connection.execute(
                 text(
                     "INSERT INTO users "
@@ -58,6 +61,57 @@ def test_worker_schema_migration_and_constraints():
                     "id": legacy_user_id,
                     "username": "legacy-user",
                     "display_name": "Legacy User",
+                    "created_at": old_time,
+                    "updated_at": old_time,
+                },
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO projects "
+                    "(id, owner_id, name, root_path, project_type, status, "
+                    "created_at, updated_at) "
+                    "VALUES (:id, :owner_id, :name, :root_path, 'mapped', "
+                    "'active', :created_at, :updated_at)"
+                ),
+                {
+                    "id": legacy_project_id,
+                    "owner_id": legacy_user_id,
+                    "name": "legacy-project",
+                    "root_path": "D:/RemoteAgent/tests/legacy-project",
+                    "created_at": old_time,
+                    "updated_at": old_time,
+                },
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO sessions "
+                    "(id, user_id, project_id, title, status, created_at, "
+                    "updated_at) "
+                    "VALUES (:id, :user_id, :project_id, 'legacy', 'active', "
+                    ":created_at, :updated_at)"
+                ),
+                {
+                    "id": legacy_session_id,
+                    "user_id": legacy_user_id,
+                    "project_id": legacy_project_id,
+                    "created_at": old_time,
+                    "updated_at": old_time,
+                },
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO tasks "
+                    "(id, session_id, project_id, user_id, agent_type, task_type, "
+                    "description, status, priority, created_at, updated_at) "
+                    "VALUES (:id, :session_id, :project_id, :user_id, 'codex', "
+                    "'agent_task', 'legacy task', 'queued', 5, :created_at, "
+                    ":updated_at)"
+                ),
+                {
+                    "id": legacy_task_id,
+                    "session_id": legacy_session_id,
+                    "project_id": legacy_project_id,
+                    "user_id": legacy_user_id,
                     "created_at": old_time,
                     "updated_at": old_time,
                 },
@@ -121,6 +175,15 @@ def test_worker_schema_migration_and_constraints():
             and fk["options"].get("ondelete") == "RESTRICT"
             for fk in inspector.get_foreign_keys("auth_events")
         )
+        task_columns = {
+            column["name"]: column
+            for column in inspector.get_columns("tasks")
+        }
+        assert task_columns["policy_decision_json"]["nullable"] is True
+        assert task_columns["policy_decision_required"]["nullable"] is False
+        assert str(
+            task_columns["policy_decision_required"]["default"]
+        ).strip("'") == "1"
         with engine.connect() as connection:
             legacy_instance = connection.execute(
                 text("SELECT instance_id FROM workers WHERE worker_id='legacy-worker'")
@@ -138,11 +201,78 @@ def test_worker_schema_migration_and_constraints():
                 ).scalar_one()
                 == 0
             )
+            assert (
+                connection.execute(
+                    text(
+                        "SELECT policy_decision_json FROM tasks "
+                        "WHERE id=:task_id"
+                    ),
+                    {"task_id": legacy_task_id},
+                ).scalar_one()
+                is None
+            )
+            assert (
+                connection.execute(
+                    text(
+                        "SELECT policy_decision_required FROM tasks "
+                        "WHERE id=:task_id"
+                    ),
+                    {"task_id": legacy_task_id},
+                ).scalar_one()
+                == 0
+            )
             assert connection.execute(text("PRAGMA foreign_keys")).scalar_one() == 1
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "7d2e4b9a1c3f"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "a8f3c2d9e4b1"
             assert not compare_metadata(MigrationContext.configure(connection), Base.metadata)
 
-        # Exercise only the RBAC migration downgrade, then upgrade again.
+        # Exercise only the policy-decision migration downgrade, then upgrade again.
+        _migrate(engine, "7d2e4b9a1c3f", downgrade=True)
+        downgraded_policy = inspect(engine)
+        assert "policy_decision_json" not in {
+            column["name"]
+            for column in downgraded_policy.get_columns("tasks")
+        }
+        assert "policy_decision_required" not in {
+            column["name"]
+            for column in downgraded_policy.get_columns("tasks")
+        }
+        with engine.connect() as connection:
+            assert (
+                connection.execute(
+                    text("SELECT COUNT(*) FROM tasks WHERE id=:task_id"),
+                    {"task_id": legacy_task_id},
+                ).scalar_one()
+                == 1
+            )
+        _migrate(engine, "head")
+        upgraded_policy = inspect(engine)
+        assert "policy_decision_json" in {
+            column["name"]
+            for column in upgraded_policy.get_columns("tasks")
+        }
+        assert "policy_decision_required" in {
+            column["name"]
+            for column in upgraded_policy.get_columns("tasks")
+        }
+        with engine.connect() as connection:
+            assert (
+                connection.execute(
+                    text(
+                        "SELECT policy_decision_json FROM tasks "
+                        "WHERE id=:task_id"
+                    ),
+                    {"task_id": legacy_task_id},
+                ).scalar_one()
+                is None
+            )
+            assert (
+                connection.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == "a8f3c2d9e4b1"
+            )
+
+        # Exercise the RBAC migration downgrade and full re-upgrade.
         _migrate(engine, "f3c9a1d2e4b6", downgrade=True)
         downgraded_rbac = inspect(engine)
         assert "role" not in {
@@ -174,7 +304,7 @@ def test_worker_schema_migration_and_constraints():
                 connection.execute(
                     text("SELECT version_num FROM alembic_version")
                 ).scalar_one()
-                == "7d2e4b9a1c3f"
+                == "a8f3c2d9e4b1"
             )
             assert not compare_metadata(
                 MigrationContext.configure(connection), Base.metadata

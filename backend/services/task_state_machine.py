@@ -9,6 +9,10 @@ from sqlalchemy.orm import Session
 
 from backend.services.db import transaction
 from backend.services.errors import DomainError
+from backend.security.policy_runtime import (
+    PolicyExecutionError,
+    require_queue_transition_evidence,
+)
 from backend.security.redaction import redact_metadata, redact_text
 from backend.storage.models import Task, TaskEvent
 from backend.storage.models.base import utc_now
@@ -71,6 +75,14 @@ class TaskStateMachine:
                 raise DomainError(404, "Task not found")
             if new_status not in ALLOWED_TRANSITIONS.get(task.status, set()):
                 raise DomainError(409, f"Task cannot transition from {task.status} to {new_status}")
+            if task.status == "pending_approval" and new_status == "queued":
+                try:
+                    require_queue_transition_evidence(self.db, task)
+                except PolicyExecutionError as exc:
+                    raise DomainError(
+                        409,
+                        exc.code,
+                    ) from exc
             try:
                 result = self.db.execute(
                     update(Task)

@@ -639,6 +639,7 @@ def _make_owned_resources(db, owner, label):
         description=f"{label} task",
         status="pending_approval",
         priority=5,
+        policy_decision_required=False,
     )
     approval = Approval(
         task=task,
@@ -800,20 +801,19 @@ def test_admin_role_never_bypasses_business_resource_owner_isolation(
                         headers=admin_mutation,
                     )
                 ).status_code == 404
-                assert (
-                    await client.post(
-                        "/api/tasks",
-                        json={
-                            "project_id": str(regular.project.id),
-                            "session_id": str(regular.session.id),
-                            "agent_type": "codex",
-                            "task_type": "agent_task",
-                            "description": "cross-owner",
-                            "user_id": str(user.id),
-                        },
-                        headers=admin_mutation,
-                    )
-                ).status_code == 404
+                owner_override = await client.post(
+                    "/api/tasks",
+                    json={
+                        "project_id": str(regular.project.id),
+                        "session_id": str(regular.session.id),
+                        "agent_type": "codex",
+                        "task_type": "agent_task",
+                        "description": "cross-owner",
+                        "user_id": str(user.id),
+                    },
+                    headers=admin_mutation,
+                )
+                assert owner_override.status_code == 422
 
                 projects = await client.get(
                     f"/api/projects?user_id={user.id}",

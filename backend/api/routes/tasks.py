@@ -9,6 +9,7 @@ from backend.api.csrf import require_csrf
 from backend.api.dependencies import get_current_user
 from backend.schemas.task import TaskCreate, TaskEventRead, TaskRead
 from backend.services.task_service import TaskService
+from backend.settings import get_settings
 from backend.storage.database import get_db
 from backend.storage.models import User
 
@@ -17,8 +18,9 @@ router = APIRouter(prefix="/api/tasks", tags=["tasks"], dependencies=[Depends(re
 
 @router.post("", response_model=TaskRead, status_code=status.HTTP_201_CREATED)
 def create_task(payload: TaskCreate, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    # Until the Policy Engine exists, the API conservatively gates every task on approval.
-    return TaskService(db).create(user, **payload.model_dump(), approval_required=True)
+    return TaskService(db, get_settings()).create(
+        user, **payload.model_dump()
+    )
 
 
 @router.get("", response_model=list[TaskRead])

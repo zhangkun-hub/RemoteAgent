@@ -5,6 +5,10 @@ from uuid import UUID
 from sqlalchemy import exists, select, update
 from sqlalchemy.orm import Session
 
+from backend.security.policy_runtime import (
+    PolicyExecutionError,
+    validate_decision_for_owner_approval,
+)
 from backend.services.db import transaction
 from backend.services.errors import DomainError
 from backend.services.task_state_machine import append_event
@@ -51,6 +55,22 @@ class ApprovalService:
             task = self.db.scalar(select(Task).where(Task.id == approval.task_id).execution_options(populate_existing=True))
             if approval.status != "pending" or task is None or task.status != "pending_approval":
                 raise DomainError(409, "Approval has already been processed or task state no longer permits a decision")
+            if approve:
+                if (
+                    approval.approval_type != "task_execution"
+                    or approval.requested_by != task.user_id
+                ):
+                    raise DomainError(
+                        409,
+                        "Approval does not match the task execution requirement",
+                    )
+                try:
+                    validate_decision_for_owner_approval(task)
+                except PolicyExecutionError as exc:
+                    raise DomainError(
+                        409,
+                        exc.code,
+                    ) from exc
             # Acquire SQLite's single-writer reservation and conditionally claim the approval.
             claimed = self.db.execute(
                 update(Approval).where(Approval.id == approval.id, Approval.status == "pending")

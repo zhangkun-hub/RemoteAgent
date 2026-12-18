@@ -78,6 +78,7 @@ def seed_running(factory, worker_id, instance_id):
             priority=5,
             queued_at=utc_now(),
             started_at=utc_now(),
+            policy_decision_required=False,
         )
         db.add_all([user, project, remote_session, task])
         db.flush()

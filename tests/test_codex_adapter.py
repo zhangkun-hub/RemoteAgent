@@ -55,6 +55,7 @@ def seed_codex_task(factory, root, *, agent_type="codex", timeout=None, descript
             timeout_seconds=timeout,
             status="running",
             queued_at=utc_now(),
+            policy_decision_required=False,
         )
         db.add_all([user, project, remote_session, task])
         db.commit()
