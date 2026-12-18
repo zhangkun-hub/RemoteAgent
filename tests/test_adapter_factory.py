@@ -5,6 +5,7 @@ from backend.adapters.codex_adapter import CodexAdapter
 from backend.adapters.factory import AdapterConfigurationError, create_worker_adapter
 from backend.adapters.mock_adapter import MockAdapter
 from backend.settings import Settings
+from backend.workers import worker as worker_module
 from backend.workers import main as worker_main
 
 
@@ -116,3 +117,50 @@ def test_worker_main_does_not_run_when_factory_fails(monkeypatch):
     with pytest.raises(AdapterConfigurationError):
         worker_main.main()
     assert instances == []
+
+
+def test_worker_requires_explicit_adapter():
+    with pytest.raises(TypeError):
+        worker_module.Worker(None, Settings())
+    with pytest.raises(TypeError):
+        worker_module.Worker(None, Settings(), adapter=None)
+    mock_worker = worker_module.Worker(None, Settings(), adapter=MockAdapter())
+    assert isinstance(mock_worker.adapter, MockAdapter)
+    sentinel = object()
+    sentinel_worker = worker_module.Worker(None, Settings(), adapter=sentinel)
+    assert sentinel_worker.adapter is sentinel
+
+
+def test_run_worker_uses_factory(monkeypatch):
+    settings = Settings(worker_adapter="codex", codex_provider="deepseek")
+    sentinel_adapter = object()
+    instances = []
+    factory_calls = []
+
+    def fake_factory(*, session_factory, settings):
+        factory_calls.append(settings)
+        return sentinel_adapter
+
+    class FakeWorker:
+        def __init__(self, session_factory, settings, *, adapter=None):
+            self.adapter = adapter
+            self.ran = False
+            instances.append(self)
+
+        def run_forever(self):
+            self.ran = True
+
+    from backend import settings as settings_module
+    from backend.storage import database
+
+    monkeypatch.setattr(factory_module, "create_worker_adapter", fake_factory)
+    monkeypatch.setattr(worker_module, "Worker", FakeWorker)
+    monkeypatch.setattr(database, "SessionLocal", object())
+    monkeypatch.setattr(settings_module, "get_settings", lambda: settings)
+
+    worker_module.run_worker()
+
+    assert factory_calls == [settings]
+    assert len(instances) == 1
+    assert instances[0].adapter is sentinel_adapter
+    assert instances[0].ran is True

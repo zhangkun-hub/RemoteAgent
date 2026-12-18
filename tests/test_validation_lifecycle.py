@@ -8,6 +8,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 
 from backend.adapters.base import AdapterResult, TaskTimedOut
+from backend.adapters.mock_adapter import MockAdapter
 from backend.process.ipc import SupervisorUnavailable
 from backend.process.supervisor import ProcessSupervisor
 from backend.services.result_validator import ResultValidator, ValidationReport
@@ -52,9 +53,13 @@ def file_store(tmp_path):
 
 
 def make_worker(factory, worker_id, **kwargs):
+    settings = Settings(worker_heartbeat_interval=0.1, worker_stale_after=1)
+    kwargs.setdefault(
+        "adapter", MockAdapter(progress_interval=settings.worker_progress_interval)
+    )
     return Worker(
         factory,
-        Settings(worker_heartbeat_interval=0.1, worker_stale_after=1),
+        settings,
         process_supervisor=ProcessSupervisor(),
         worker_id=worker_id,
         **kwargs,

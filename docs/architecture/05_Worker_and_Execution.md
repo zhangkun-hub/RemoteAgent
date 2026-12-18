@@ -2,7 +2,7 @@
 
 ## 1. 范围
 
-阶段 2C 增加独立 Worker、SQLite 调度、Mock Adapter、Windows Process Supervisor 和保守恢复流程。API 仍只负责提交、审批、查询和请求取消；FastAPI 进程不执行 Task。当前 Worker 仅执行 Mock Adapter，不调用 Codex 或 Claude Code。
+阶段 2C 增加独立 Worker、SQLite 调度、Adapter 抽象、Windows Process Supervisor 和保守恢复流程。API 仍只负责提交、审批、查询和请求取消；FastAPI 进程不执行 Task。Worker 启动时通过 Adapter Factory 显式注入 Adapter：默认 `codex`（`CodexAdapter` → Codex CLI）；`mock` 仅在显式配置的开发/测试环境可用。Claude Code Adapter 尚未实现。
 
 ```text
 FastAPI / API client
@@ -17,7 +17,7 @@ SQLite <------ Independent Worker process
                    Scheduler
                        |
                        v
-                   MockAdapter
+          Adapter Factory -> CodexAdapter / MockAdapter
                        |
                        v
               Process Supervisor
@@ -52,7 +52,27 @@ SQLite 采用既有 `foreign_keys=ON`、`busy_timeout=5000`、`journal_mode=dele
 
 `AgentAdapter` 接收不可变 `TaskInput`，并通过回调发送事件、检查取消请求；同时获得 Worker 侧 `SupervisorClient`。生产 Adapter 只能通过该客户端请求 Supervisor 启动或停止进程，不能直接操作 Job Object 或 Task 状态。Worker 调用 State Machine 写入最终任务事件。
 
-Mock Adapter 从描述字段中读取可选 JSON 配置；普通文本默认为立即成功。
+`Worker` 构造要求显式传入 `adapter`，不再默认创建 MockAdapter。正式入口 `python -m backend.workers.main` 与 `run_worker()` 均通过 `backend.adapters.factory.create_worker_adapter()` 创建并注入 Adapter。
+
+Adapter 选择与 Codex Provider 分离：
+
+```powershell
+$env:REMOTE_AGENT_WORKER_ADAPTER = "codex"   # codex（默认）| mock
+$env:REMOTE_AGENT_CODEX_PROVIDER = "deepseek"
+```
+
+- `codex`：校验 Provider 名称后构造 `CodexAdapter`；配置或构造失败时 fail-fast，不回退。
+- `mock`：仅当显式配置且 `REMOTE_AGENT_APP_ENV` 为 `development` 或 `test` 时允许；`production` 拒绝。
+
+生产部署约定：
+
+```powershell
+$env:REMOTE_AGENT_APP_ENV = "production"
+$env:REMOTE_AGENT_WORKER_ADAPTER = "codex"
+$env:REMOTE_AGENT_CODEX_PROVIDER = "deepseek"
+```
+
+Mock Adapter 从描述字段中读取可选 JSON 配置；普通文本默认为立即成功，仅用于显式开发/测试。
 
 ```json
 {"mode":"success","duration_seconds":2,"message":"Mock task completed"}

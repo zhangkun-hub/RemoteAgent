@@ -18,6 +18,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 
 from backend.adapters.base import AdapterResult
+from backend.adapters.mock_adapter import MockAdapter
 from backend.services.approval_service import ApprovalService
 from backend.services.db import transaction
 from backend.services.errors import DomainError
@@ -37,6 +38,9 @@ from backend.workers.worker import Worker
 def make_worker(factory, settings, worker_id, **kwargs):
     # Unit tests use an in-process controller; Named Pipe behavior is tested
     # with an independent Supervisor process in Windows integration tests.
+    kwargs.setdefault(
+        "adapter", MockAdapter(progress_interval=settings.worker_progress_interval)
+    )
     return Worker(
         factory,
         settings,
@@ -583,6 +587,7 @@ def test_worker_does_not_claim_when_supervisor_is_not_ready(file_store, monkeypa
     worker = Worker(
         factory,
         Settings(worker_heartbeat_interval=0.1, worker_stale_after=1),
+        adapter=MockAdapter(),
         worker_id=worker_id,
     )
     worker.process_supervisor.health = lambda: state
@@ -624,6 +629,7 @@ def test_stop_confirmation_failure_keeps_task_and_project_owned(file_store):
         factory,
         Settings(worker_heartbeat_interval=0.1, worker_stale_after=1),
         process_supervisor=UnavailableSupervisor(),
+        adapter=MockAdapter(),
         worker_id=f"event-failure-{uuid4().hex}",
     )
     worker.start()
@@ -711,7 +717,13 @@ def test_worker_finish_rejects_stop_confirmation_with_wrong_identity(file_store,
         instance_id=str(worker_instance_id),
         process_id=os.getpid(),
     )
-    worker = Worker(factory, Settings(), process_supervisor=supervisor, worker_id=worker_id)
+    worker = Worker(
+        factory,
+        Settings(),
+        adapter=MockAdapter(),
+        process_supervisor=supervisor,
+        worker_id=worker_id,
+    )
     with pytest.raises(RuntimeError, match="durable process.stop_confirmed"):
         worker._finish(
             task_id,
@@ -759,7 +771,13 @@ def test_final_task_transaction_failure_keeps_execution_and_project_locked(file_
         instance_id=str(worker_instance_id),
         process_id=os.getpid(),
     )
-    worker = Worker(factory, Settings(), process_supervisor=supervisor, worker_id=worker_id)
+    worker = Worker(
+        factory,
+        Settings(),
+        adapter=MockAdapter(),
+        process_supervisor=supervisor,
+        worker_id=worker_id,
+    )
 
     def fail_terminal_event_insert(_connection, _cursor, statement, _parameters, _context, _many):
         if statement.lstrip().upper().startswith("INSERT INTO TASK_EVENTS"):

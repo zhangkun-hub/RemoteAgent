@@ -5,6 +5,7 @@ import pytest
 from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import sessionmaker
 
+from backend.adapters.mock_adapter import MockAdapter
 from backend.process.ipc import SupervisorUnavailable
 from backend.settings import Settings
 from backend.storage.models import Project, SessionRecord, Task, TaskEvent, User, Worker as WorkerRecord
@@ -115,6 +116,7 @@ def make_worker(factory, worker_id, *, supervisor=None):
     return Worker(
         factory,
         Settings(worker_recovery_max_attempts=2, worker_recovery_backoff_seconds=0),
+        adapter=MockAdapter(),
         process_supervisor=supervisor or FailingSupervisor(),
         worker_id=worker_id,
     )

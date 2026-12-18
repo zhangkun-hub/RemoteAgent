@@ -16,7 +16,6 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 
 from backend.adapters.base import AdapterResult, AgentAdapter, TaskCancelled, TaskInput, TaskTimedOut
-from backend.adapters.mock_adapter import MockAdapter
 from backend.process.identity import process_identity_matches, process_started_at
 from backend.process.ipc import ExecutionLost, SupervisorClient, SupervisorNotReady, SupervisorUnavailable
 from backend.process.supervisor import ProcessSupervisor
@@ -79,16 +78,18 @@ class Worker:
         session_factory: sessionmaker,
         settings: Settings,
         *,
-        adapter: AgentAdapter | None = None,
+        adapter: AgentAdapter,
         process_supervisor=None,
         worker_id: str | None = None,
         validator: ResultValidator | None = None,
     ):
+        if adapter is None:
+            raise TypeError("Worker requires an explicit adapter")
         self.session_factory = session_factory
         self.settings = settings
         self.instance_id = uuid4()
         self.worker_id = worker_id or settings.worker_id or f"{socket.gethostname()}:{os.getpid()}"
-        self.adapter = adapter or MockAdapter(progress_interval=settings.worker_progress_interval)
+        self.adapter = adapter
         self.result_validator = validator or ResultValidator()
         self.process_supervisor = process_supervisor or SupervisorClient(
             settings.supervisor_pipe_name,

@@ -19,7 +19,8 @@ def main() -> None:
     provider = (settings.codex_provider or "openai").strip().lower()
     model = settings.codex_deepseek_model if provider == "deepseek" else settings.codex_model
     logger.info(
-        "Worker adapter configured adapter_type=%s codex_provider=%s codex_model=%s",
+        "Worker adapter configured app_env=%s adapter_type=%s codex_provider=%s codex_model=%s",
+        settings.app_env,
         type(adapter).__name__,
         provider,
         model,
