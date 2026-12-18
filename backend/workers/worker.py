@@ -1,17 +1,21 @@
 """Independent polling Worker process and task execution loop."""
 
+import hashlib
 import logging
 import os
 import socket
+import sqlite3
 import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID, uuid4
 
 from sqlalchemy import case, select, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 
-from backend.adapters.base import AgentAdapter, TaskCancelled, TaskInput, TaskTimedOut
+from backend.adapters.base import AdapterResult, AgentAdapter, TaskCancelled, TaskInput, TaskTimedOut
 from backend.adapters.mock_adapter import MockAdapter
 from backend.process.identity import process_identity_matches, process_started_at
 from backend.process.ipc import ExecutionLost, SupervisorClient, SupervisorNotReady, SupervisorUnavailable
@@ -19,6 +23,12 @@ from backend.process.supervisor import ProcessSupervisor
 from backend.security.redaction import redact_text
 from backend.services.db import transaction
 from backend.services.errors import DomainError
+from backend.services.result_validator import (
+    VALIDATOR_VERSION,
+    ResultValidator,
+    ValidationError,
+    ValidationReport,
+)
 from backend.services.task_state_machine import TaskStateMachine, append_event
 from backend.settings import Settings
 from backend.storage.models import Task, TaskEvent, Worker as WorkerRecord
@@ -26,6 +36,40 @@ from backend.storage.models.base import utc_now
 from backend.workers.scheduler import ExecutionClaim, Scheduler
 
 logger = logging.getLogger(__name__)
+
+_FINISH_RETRY_MAX_ATTEMPTS = 3
+_FINISH_RETRY_BACKOFF_SECONDS = 0.25
+
+
+class ValidationSpecInvalid(Exception):
+    """The persisted ValidationSpec is malformed or has inconsistent data."""
+
+
+class ValidationSpecStorageError(Exception):
+    """Base class for database failures while reading a ValidationSpec."""
+
+
+class ValidationSpecStorageTransient(ValidationSpecStorageError):
+    """Transient database contention (SQLite busy/locked) while reading."""
+
+
+class ValidationSpecStorageUnavailable(ValidationSpecStorageError):
+    """Database session, connection, or infrastructure failure while reading."""
+
+
+@dataclass
+class PendingFinalization:
+    """In-memory finalization state preserved across database retries.
+
+    Only the current Worker process can hold this; it is never persisted.  The
+    complete ``AdapterResult`` (including ``final_answer``) is kept here so a
+    transient database failure does not discard an already-completed execution.
+    """
+
+    claim: ExecutionClaim
+    result: AdapterResult
+    report: ValidationReport | None = None
+    validation_resolved: bool = False
 
 
 class Worker:
@@ -37,12 +81,14 @@ class Worker:
         adapter: AgentAdapter | None = None,
         process_supervisor=None,
         worker_id: str | None = None,
+        validator: ResultValidator | None = None,
     ):
         self.session_factory = session_factory
         self.settings = settings
         self.instance_id = uuid4()
         self.worker_id = worker_id or settings.worker_id or f"{socket.gethostname()}:{os.getpid()}"
         self.adapter = adapter or MockAdapter(progress_interval=settings.worker_progress_interval)
+        self.result_validator = validator or ResultValidator()
         self.process_supervisor = process_supervisor or SupervisorClient(
             settings.supervisor_pipe_name,
             worker_id=self.worker_id,
@@ -59,6 +105,7 @@ class Worker:
         self.process_started_at: datetime | None = None
         self._started = False
         self._recovery_attempts = 0
+        self._pending_finalization: PendingFinalization | None = None
 
     def start(self) -> None:
         if self._started:
@@ -134,6 +181,8 @@ class Worker:
             raise RuntimeError("Worker.start() must be called first")
         if self._remote_supervisor:
             self.process_supervisor.assert_ready()
+        if self._pending_finalization is not None:
+            return self._resume_pending_finalization()
         if self._has_owned_task():
             return self._recover_owned_task()
         self._recovery_attempts = 0
@@ -160,13 +209,40 @@ class Worker:
                     self._stop.wait(self.settings.worker_poll_interval)
                     continue
                 except DomainError as exc:
-                    if exc.status_code == 409 and self._has_owned_task():
+                    if exc.status_code == 409:
+                        try:
+                            owned = self._has_owned_task()
+                        except OperationalError:
+                            owned = self._pending_finalization is not None
+                        if owned:
+                            logger.warning(
+                                "Worker retains task ownership; waiting for Supervisor recovery before claiming "
+                                "worker_id=%s instance_id=%s detail=%s",
+                                self.worker_id,
+                                self.instance_id,
+                                exc.detail,
+                            )
+                            self._stop.wait(self.settings.worker_poll_interval)
+                            continue
+                    raise
+                except ValidationSpecStorageError:
+                    if self._pending_finalization is not None:
                         logger.warning(
-                            "Worker retains task ownership; waiting for Supervisor recovery before claiming "
-                            "worker_id=%s instance_id=%s detail=%s",
+                            "Validation spec storage is unavailable; retaining pending finalization "
+                            "worker_id=%s instance_id=%s",
                             self.worker_id,
                             self.instance_id,
-                            exc.detail,
+                        )
+                        self._stop.wait(self.settings.worker_poll_interval)
+                        continue
+                    raise
+                except OperationalError:
+                    if self._pending_finalization is not None:
+                        logger.warning(
+                            "Finalization database error; retaining pending finalization "
+                            "worker_id=%s instance_id=%s",
+                            self.worker_id,
+                            self.instance_id,
                         )
                         self._stop.wait(self.settings.worker_poll_interval)
                         continue
@@ -272,6 +348,56 @@ class Worker:
                 )
                 is not None
             )
+
+    @staticmethod
+    def _is_transient_db_error(exc: OperationalError) -> bool:
+        code = getattr(getattr(exc, "orig", None), "sqlite_errorcode", None)
+        return code in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+
+    def _load_validation_spec(self, task_id: UUID) -> dict | None:
+        """Return the normalized ValidationSpec, or ``None`` when unrequested.
+
+        Raises:
+          ValidationSpecInvalid: the persisted spec is malformed or inconsistent.
+          ValidationSpecStorageTransient: SQLite busy/locked while reading.
+          ValidationSpecStorageUnavailable: session/connection infrastructure failure.
+        """
+        try:
+            with self.session_factory() as db:
+                events = list(
+                    db.scalars(
+                        select(TaskEvent)
+                        .where(
+                            TaskEvent.task_id == task_id,
+                            TaskEvent.event_type == "task.validation_spec",
+                        )
+                        .order_by(TaskEvent.sequence)
+                    )
+                )
+        except OperationalError as exc:
+            if self._is_transient_db_error(exc):
+                raise ValidationSpecStorageTransient(
+                    "database busy while reading validation spec"
+                ) from exc
+            raise ValidationSpecStorageUnavailable(
+                "database error while reading validation spec"
+            ) from exc
+        except Exception as exc:
+            logger.exception("Session failure while reading validation spec task_id=%s", task_id)
+            raise ValidationSpecStorageUnavailable(
+                "could not read the task validation spec"
+            ) from exc
+        if not events:
+            return None
+        if len(events) > 1:
+            raise ValidationSpecInvalid("multiple task.validation_spec events found")
+        metadata = events[0].metadata_json
+        if not isinstance(metadata, dict):
+            raise ValidationSpecInvalid("task.validation_spec metadata is not an object")
+        try:
+            return self.result_validator.validate_spec(metadata)
+        except ValidationError as exc:
+            raise ValidationSpecInvalid(f"invalid persisted validation spec: {exc}") from exc
 
     def _recover_owned_task(self) -> bool:
         """Fail-closed recovery for a task whose adapter context was lost.
@@ -530,15 +656,21 @@ class Worker:
         except TaskCancelled as exc:
             if not self._confirm_execution_stopped(claim):
                 return
-            self._finish(task_id, "cancelled", "task.cancelled", content=str(exc), claim=claim)
+            self._finish_with_retry(
+                task_id=task_id,
+                status="cancelled",
+                event_type="task.cancelled",
+                content=str(exc),
+                claim=claim,
+            )
             return
         except TaskTimedOut as exc:
             if not self._confirm_execution_stopped(claim):
                 return
-            self._finish(
-                task_id,
-                "timed_out",
-                "task.timed_out",
+            self._finish_with_retry(
+                task_id=task_id,
+                status="timed_out",
+                event_type="task.timed_out",
                 content=str(exc),
                 error_message=str(exc),
                 claim=claim,
@@ -560,10 +692,10 @@ class Worker:
                 task_id,
                 safe_message,
             )
-            self._finish(
-                task_id,
-                "failed",
-                "task.failed",
+            self._finish_with_retry(
+                task_id=task_id,
+                status="failed",
+                event_type="task.failed",
                 content="Adapter execution failed",
                 error_message=safe_message,
                 exit_code=1,
@@ -581,27 +713,29 @@ class Worker:
         if not self._confirm_execution_stopped(claim):
             return
         if leftover_processes:
-            self._finish(
-                task_id,
-                "failed",
-                "task.failed",
+            self._finish_with_retry(
+                task_id=task_id,
+                status="failed",
+                event_type="task.failed",
                 content="Adapter returned before its supervised process tree stopped",
                 error_message="Adapter left a supervised process running",
                 exit_code=1,
                 claim=claim,
             )
             return
-        status = "succeeded" if result.succeeded else "failed"
-        event_type = "task.succeeded" if result.succeeded else "task.failed"
-        self._finish(
-            task_id,
-            status,
-            event_type,
+        if result.succeeded:
+            self._finish_succeeded_execution(task_id, result, claim)
+            return
+        self._finish_with_retry(
+            task_id=task_id,
+            status="failed",
+            event_type="task.failed",
             content=result.summary,
             exit_code=result.exit_code,
             result_summary=result.summary,
             error_message=result.error_message,
             claim=claim,
+            execution_result=result,
         )
 
     def _confirm_execution_stopped(self, claim: ExecutionClaim) -> bool:
@@ -618,6 +752,237 @@ class Worker:
             )
             return False
 
+    @staticmethod
+    def _finalization_plan(
+        result: AdapterResult, report: ValidationReport | None
+    ) -> tuple[str, str, str | None]:
+        """Derive the task terminal state from an execution result and report."""
+        if report is None or report.status == "not_requested":
+            return "succeeded", "task.succeeded", result.error_message
+        if report.status == "passed":
+            return "succeeded", "task.succeeded", None
+        failed_rules = [rule for rule in report.rule_results if rule.status == "failed"]
+        error_message = report.reason
+        if not error_message and failed_rules:
+            error_message = failed_rules[0].reason or (
+                f"validation rule {failed_rules[0].id} failed"
+            )
+        if not error_message:
+            error_message = "Business validation failed"
+        return "failed", "task.failed", error_message
+
+    def _finish_succeeded_execution(
+        self, task_id: UUID, result: AdapterResult, claim: ExecutionClaim
+    ) -> None:
+        """Build a pending finalization and attempt it once.
+
+        The Supervisor stop confirmation has already been obtained by the
+        caller.  The pending object keeps the original ``AdapterResult`` so a
+        transient database failure never discards a completed execution.
+        """
+        pending = PendingFinalization(claim=claim, result=result)
+        self._pending_finalization = pending
+        self._attempt_pending_finalization(pending)
+        self._pending_finalization = None
+
+    def _resume_pending_finalization(self) -> bool:
+        pending = self._pending_finalization
+        if pending is None:
+            return False
+        task_id = pending.claim.task_id
+
+        try:
+            if self._has_manual_review(task_id):
+                logger.warning(
+                    "Task is under manual review; refusing pending finalization "
+                    "worker_id=%s task_id=%s",
+                    self.worker_id,
+                    task_id,
+                )
+                return False
+        except Exception:
+            logger.exception(
+                "Could not check manual review before pending finalization task_id=%s",
+                task_id,
+            )
+            return False
+
+        try:
+            committed = self._finalization_already_committed(pending)
+        except Exception:
+            logger.exception(
+                "Could not verify pending finalization state task_id=%s", task_id
+            )
+            return False
+        if committed:
+            logger.info(
+                "Pending finalization already committed idempotently "
+                "task_id=%s execution_id=%s",
+                task_id,
+                pending.claim.execution_id,
+            )
+            self._pending_finalization = None
+            return True
+
+        try:
+            db_claim = self._owned_claim_from_db()
+        except Exception:
+            logger.exception(
+                "Could not rebuild execution identity for pending finalization task_id=%s",
+                task_id,
+            )
+            return False
+        if db_claim is None or db_claim != pending.claim:
+            logger.error(
+                "Pending finalization identity mismatch worker_id=%s task_id=%s",
+                self.worker_id,
+                task_id,
+            )
+            return False
+
+        self._attempt_pending_finalization(pending)
+        self._pending_finalization = None
+        return True
+
+    def _attempt_pending_finalization(self, pending: PendingFinalization) -> None:
+        """Resolve validation (if needed) and finalize one bounded batch."""
+        if not pending.validation_resolved:
+            try:
+                spec = self._load_validation_spec(pending.claim.task_id)
+            except ValidationSpecInvalid as exc:
+                pending.report = ValidationReport(
+                    status="error",
+                    validator_version=VALIDATOR_VERSION,
+                    rule_results=[],
+                    reason=str(exc),
+                    error_code="spec_invalid",
+                )
+            except ValidationSpecStorageError:
+                raise
+            except Exception:
+                logger.exception(
+                    "ResultValidator raised unexpectedly while resolving spec task_id=%s",
+                    pending.claim.task_id,
+                )
+                pending.report = ValidationReport(
+                    status="error",
+                    validator_version=VALIDATOR_VERSION,
+                    rule_results=[],
+                    reason="business validation failed due to an internal error",
+                    error_code="validator_error",
+                )
+            else:
+                if spec is None:
+                    pending.report = None
+                else:
+                    try:
+                        pending.report = self.result_validator.validate(
+                            spec,
+                            final_answer=pending.result.final_answer,
+                            final_answer_truncated=pending.result.final_answer_truncated,
+                        )
+                    except Exception:
+                        logger.exception(
+                            "ResultValidator raised unexpectedly task_id=%s",
+                            pending.claim.task_id,
+                        )
+                        pending.report = ValidationReport(
+                            status="error",
+                            validator_version=VALIDATOR_VERSION,
+                            rule_results=[],
+                            reason="business validation failed due to an internal error",
+                            error_code="validator_error",
+                        )
+            pending.validation_resolved = True
+
+        status, event_type, error_message = self._finalization_plan(
+            pending.result, pending.report
+        )
+        self._finish_with_retry(
+            task_id=pending.claim.task_id,
+            status=status,
+            event_type=event_type,
+            content=pending.result.summary,
+            exit_code=pending.result.exit_code,
+            result_summary=pending.result.summary,
+            error_message=error_message,
+            claim=pending.claim,
+            execution_result=pending.result,
+            validation_report=pending.report,
+        )
+
+    def _finalization_already_committed(self, pending: PendingFinalization) -> bool:
+        """True when the same Execution has already been finalized idempotently."""
+        task_id = pending.claim.task_id
+        with self.session_factory() as db:
+            task = db.get(Task, task_id)
+            if task is None or task.status == "running":
+                return False
+            result_event = db.scalar(
+                select(TaskEvent)
+                .where(
+                    TaskEvent.task_id == task_id,
+                    TaskEvent.event_type == "task.execution_result",
+                )
+                .order_by(TaskEvent.sequence.desc())
+                .limit(1)
+            )
+            if result_event is None:
+                return False
+            metadata = result_event.metadata_json
+            return isinstance(metadata, dict) and metadata.get("execution_id") == str(
+                pending.claim.execution_id
+            )
+
+    def _finish_with_retry(
+        self,
+        *,
+        task_id: UUID,
+        status: str,
+        event_type: str,
+        content: str,
+        exit_code: int | None = None,
+        result_summary: str | None = None,
+        error_message: str | None = None,
+        claim: ExecutionClaim | None = None,
+        execution_result: AdapterResult | None = None,
+        validation_report: ValidationReport | None = None,
+    ) -> None:
+        """Finalize a task with bounded retries for transient database errors.
+
+        Only SQLite busy/locked failures are retried; the already-obtained
+        ``AdapterResult`` and ``ValidationReport`` are reused verbatim and the
+        adapter is never re-invoked.  Safety errors such as a missing durable
+        ``process.stop_confirmed`` propagate immediately.
+        """
+        for attempt in range(1, _FINISH_RETRY_MAX_ATTEMPTS + 1):
+            try:
+                self._finish(
+                    task_id,
+                    status,
+                    event_type,
+                    content=content,
+                    exit_code=exit_code,
+                    result_summary=result_summary,
+                    error_message=error_message,
+                    claim=claim,
+                    execution_result=execution_result,
+                    validation_report=validation_report,
+                )
+                return
+            except DomainError as exc:
+                if exc.status_code == 409 and exc.detail == "Database is busy; refresh and retry":
+                    if attempt >= _FINISH_RETRY_MAX_ATTEMPTS:
+                        raise
+                    self._stop.wait(_FINISH_RETRY_BACKOFF_SECONDS)
+                    continue
+                raise
+            except OperationalError:
+                if attempt >= _FINISH_RETRY_MAX_ATTEMPTS:
+                    raise
+                self._stop.wait(_FINISH_RETRY_BACKOFF_SECONDS)
+                continue
+
     def _finish(
         self,
         task_id: UUID,
@@ -629,6 +994,8 @@ class Worker:
         result_summary: str | None = None,
         error_message: str | None = None,
         claim: ExecutionClaim | None = None,
+        execution_result: AdapterResult | None = None,
+        validation_report: ValidationReport | None = None,
     ) -> None:
         now = utc_now()
         with self.session_factory() as db:
@@ -663,6 +1030,61 @@ class Worker:
                         for event in stop_events
                     ):
                         raise RuntimeError("Cannot finish task without durable process.stop_confirmed")
+                if execution_result is not None:
+                    final_answer_digest = None
+                    if execution_result.final_answer is not None:
+                        final_answer_digest = "sha256:" + hashlib.sha256(
+                            execution_result.final_answer.encode("utf-8")
+                        ).hexdigest()
+                    append_event(
+                        db,
+                        task,
+                        "task.execution_result",
+                        execution_result.summary[:2000],
+                        {
+                            **(
+                                {
+                                    "execution_id": str(claim.execution_id),
+                                    "job_id": str(claim.job_id),
+                                }
+                                if claim is not None
+                                else {}
+                            ),
+                            "exit_code": execution_result.exit_code,
+                            "succeeded": execution_result.succeeded,
+                            "final_answer_truncated": execution_result.final_answer_truncated,
+                            "final_answer_digest": final_answer_digest,
+                        },
+                    )
+                if validation_report is not None:
+                    report_content = {
+                        "passed": "Business validation passed",
+                        "failed": "Business validation failed",
+                        "error": "Business validation error",
+                    }.get(validation_report.status, "Business validation completed")
+                    append_event(
+                        db,
+                        task,
+                        "task.validation_report",
+                        report_content,
+                        {
+                            **(
+                                {
+                                    "execution_id": str(claim.execution_id),
+                                    "job_id": str(claim.job_id),
+                                }
+                                if claim is not None
+                                else {}
+                            ),
+                            "validator_version": validation_report.validator_version,
+                            "validation_status": validation_report.status,
+                            "answer_digest": validation_report.answer_digest,
+                            "rule_results": [
+                                rule.to_dict() for rule in validation_report.rule_results
+                            ],
+                            "error_code": validation_report.error_code,
+                        },
+                    )
                 if status in {"succeeded", "failed", "interrupted"} and db.scalar(
                     select(TaskEvent.id)
                     .where(

@@ -18,6 +18,9 @@ VALIDATOR_VERSION = "r5-1"
 MAX_RULES = 20
 MAX_RULE_ID_LEN = 128
 MAX_VALUE_LEN = 10_000
+MAX_SPEC_BYTES = 64 * 1024
+MAX_JSON_INPUT_CHARS = 200_000
+MAX_JSON_DEPTH = 64
 
 _SPEC_KEYS = {"version", "mode", "rules"}
 _TEXT_RULE_TYPES = {"contains", "not_contains", "equals"}
@@ -46,6 +49,7 @@ class ValidationReport:
     rule_results: list[RuleResult]
     answer_digest: str | None = None
     reason: str | None = None
+    error_code: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -54,6 +58,7 @@ class ValidationReport:
             "rule_results": [rule.to_dict() for rule in self.rule_results],
             "answer_digest": self.answer_digest,
             "reason": self.reason,
+            "error_code": self.error_code,
         }
 
     @classmethod
@@ -86,8 +91,51 @@ def _normalize(text: str, *, case_sensitive: bool, normalize_whitespace: bool) -
     return text
 
 
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON object key: {key!r}")
+        result[key] = value
+    return result
+
+
+def _reject_constant(value: str) -> Any:
+    raise ValueError(f"non-standard JSON constant: {value}")
+
+
+def _max_depth(value: Any) -> int:
+    depth = 0
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        node, current = stack.pop()
+        if isinstance(node, dict):
+            depth = max(depth, current + 1)
+            stack.extend((child, current + 1) for child in node.values())
+        elif isinstance(node, list):
+            depth = max(depth, current + 1)
+            stack.extend((child, current + 1) for child in node)
+    return depth
+
+
 class ResultValidator:
     """Validates a final answer against a version-1 :class:`ValidationSpec`."""
+
+    def validate_spec(self, spec: Any) -> dict[str, Any]:
+        """Validate and normalize a ValidationSpec; raises :class:`ValidationError`."""
+        rules = self._parse_spec(spec)
+        normalized: dict[str, Any] = {
+            "version": 1,
+            "mode": "all",
+            "rules": rules,
+            "validator_version": VALIDATOR_VERSION,
+        }
+        serialized = json.dumps(normalized, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        if len(serialized) > MAX_SPEC_BYTES:
+            raise ValidationError(
+                f"validation spec exceeds the maximum serialized size ({MAX_SPEC_BYTES} bytes)"
+            )
+        return normalized
 
     def validate(
         self,
@@ -104,6 +152,7 @@ class ResultValidator:
                 validator_version=VALIDATOR_VERSION,
                 rule_results=[],
                 reason=str(exc),
+                error_code="spec_invalid",
             )
 
         if final_answer is None:
@@ -142,7 +191,10 @@ class ResultValidator:
     def _parse_spec(spec: Any) -> list[dict[str, Any]]:
         if not isinstance(spec, dict):
             raise ValidationError("validation spec must be a JSON object")
-        unknown = set(spec) - _SPEC_KEYS
+        # ``validator_version`` is internal metadata added by validate_spec()
+        # and persisted in task.validation_spec.  It is tolerated so a persisted
+        # spec can be re-validated without becoming "unknown".
+        unknown = set(spec) - _SPEC_KEYS - {"validator_version"}
         if unknown:
             raise ValidationError(f"unknown spec keys: {sorted(unknown)}")
         if spec.get("version") != 1:
@@ -272,12 +324,30 @@ class ResultValidator:
         required_fields = rule["required_fields"]
         expected_values = rule["expected_values"]
         allow_extra_fields = rule["allow_extra_fields"]
+        if len(answer) > MAX_JSON_INPUT_CHARS:
+            return RuleResult(
+                id=rule_id,
+                status="failed",
+                reason=f"JSON input exceeds the maximum length ({MAX_JSON_INPUT_CHARS} characters)",
+            )
         try:
-            parsed = json.loads(answer)
+            parsed = json.loads(
+                answer,
+                object_pairs_hook=_reject_duplicate_keys,
+                parse_constant=_reject_constant,
+            )
         except json.JSONDecodeError as exc:
             return RuleResult(id=rule_id, status="failed", reason=f"JSON parse failed: {exc.msg}")
+        except (ValueError, RecursionError) as exc:
+            return RuleResult(id=rule_id, status="failed", reason=f"JSON parse failed: {exc}")
         if not isinstance(parsed, dict):
             return RuleResult(id=rule_id, status="failed", reason="top-level JSON value is not an object")
+        if _max_depth(parsed) > MAX_JSON_DEPTH:
+            return RuleResult(
+                id=rule_id,
+                status="failed",
+                reason=f"JSON nesting exceeds the maximum depth ({MAX_JSON_DEPTH})",
+            )
 
         missing = [field for field in required_fields if field not in parsed]
         if missing:

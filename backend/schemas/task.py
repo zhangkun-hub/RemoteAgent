@@ -17,6 +17,7 @@ class TaskCreate(ORMModel):
     description: str = Field(min_length=1)
     priority: int = Field(default=5, ge=0, le=9)
     timeout_seconds: int | None = Field(default=None, gt=0, le=86400)
+    validation: dict[str, Any] | None = None
 
 
 class TaskRead(ORMModel):

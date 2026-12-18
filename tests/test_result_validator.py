@@ -2,7 +2,7 @@ import hashlib
 
 import pytest
 
-from backend.services.result_validator import ResultValidator, ValidationReport
+from backend.services.result_validator import ResultValidator, ValidationError, ValidationReport
 
 
 validator = ResultValidator()
@@ -180,6 +180,44 @@ def test_json_top_level_not_object():
     assert report.status == "failed"
 
 
+def test_json_duplicate_top_level_key_rejected():
+    report = validator.validate(spec([json_rule("j")]), final_answer='{"a": 1, "a": 2}')
+    assert report.status == "failed"
+    assert "duplicate" in report.rule_results[0].reason
+
+
+def test_json_duplicate_nested_key_rejected():
+    report = validator.validate(spec([json_rule("j")]), final_answer='{"a": {"b": 1, "b": 2}}')
+    assert report.status == "failed"
+    assert "duplicate" in report.rule_results[0].reason
+
+
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+def test_json_nonstandard_constant_rejected(constant):
+    report = validator.validate(
+        spec([json_rule("j", expected_values={"v": 0})]),
+        final_answer='{"v": ' + constant + "}",
+    )
+    assert report.status == "failed"
+    assert "non-standard" in report.rule_results[0].reason
+
+
+def test_json_too_deep_rejected():
+    deep = '{"a":' * 100 + "0" + "}" * 100
+    report = validator.validate(spec([json_rule("j")]), final_answer=deep)
+    assert report.status == "failed"
+    assert "nesting" in report.rule_results[0].reason
+
+
+def test_json_too_long_rejected(monkeypatch):
+    import backend.services.result_validator as module
+
+    monkeypatch.setattr(module, "MAX_JSON_INPUT_CHARS", 5)
+    report = validator.validate(spec([json_rule("j")]), final_answer='{"a": 1}')
+    assert report.status == "failed"
+    assert "maximum length" in report.rule_results[0].reason
+
+
 # --- ValidationSpec validation ---
 
 
@@ -280,3 +318,27 @@ def test_not_requested_report():
     report = ValidationReport.not_requested()
     assert report.status == "not_requested"
     assert report.rule_results == []
+
+
+def test_validate_spec_normalizes_and_adds_version():
+    normalized = validator.validate_spec(
+        {"version": 1, "mode": "all", "rules": [{"id": "a", "type": "contains", "value": "x"}]}
+    )
+    assert normalized["validator_version"] == "r5-1"
+    assert normalized["rules"][0]["case_sensitive"] is True
+    assert normalized["rules"][0]["normalize_whitespace"] is False
+
+
+def test_validate_spec_raises_on_invalid():
+    with pytest.raises(ValidationError):
+        validator.validate_spec({"version": 2, "mode": "all", "rules": [{"id": "a", "type": "contains", "value": "x"}]})
+
+
+def test_validate_spec_size_limit(monkeypatch):
+    import backend.services.result_validator as module
+
+    monkeypatch.setattr(module, "MAX_SPEC_BYTES", 32)
+    with pytest.raises(ValidationError):
+        validator.validate_spec(
+            {"version": 1, "mode": "all", "rules": [{"id": "a", "type": "contains", "value": "x"}]}
+        )

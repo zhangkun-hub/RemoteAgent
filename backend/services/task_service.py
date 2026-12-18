@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import select, update
@@ -9,7 +10,8 @@ from sqlalchemy.orm import Session
 
 from backend.services.db import transaction
 from backend.services.errors import DomainError
-from backend.security.redaction import redact_text
+from backend.security.redaction import redact_metadata, redact_text
+from backend.services.result_validator import ResultValidator, ValidationError
 from backend.services.task_state_machine import TaskStateMachine, append_event
 from backend.storage.models import Approval, Project, SessionRecord, Task, TaskEvent, User
 from backend.storage.models.base import utc_now
@@ -20,7 +22,7 @@ class TaskService:
         self.db = db
         self.state_machine = TaskStateMachine(db)
 
-    def create(self, user: User, *, project_id: UUID, session_id: UUID, agent_type: str | None, task_type: str, description: str, priority: int, timeout_seconds: int | None, approval_required: bool = True) -> Task:
+    def create(self, user: User, *, project_id: UUID, session_id: UUID, agent_type: str | None, task_type: str, description: str, priority: int, timeout_seconds: int | None, approval_required: bool = True, validation: dict[str, Any] | None = None) -> Task:
         if user.status != "active":
             raise DomainError(403, "User is inactive")
         description = description.strip()
@@ -28,6 +30,17 @@ class TaskService:
             raise DomainError(422, "Task description cannot be empty")
         if agent_type not in {None, "codex", "claude_code"}:
             raise DomainError(422, "Unsupported agent_type")
+        normalized_spec: dict[str, Any] | None = None
+        if validation is not None:
+            try:
+                normalized_spec = ResultValidator().validate_spec(validation)
+            except ValidationError as exc:
+                raise DomainError(422, f"Invalid validation spec: {exc}") from exc
+            if redact_metadata(normalized_spec) != normalized_spec:
+                raise DomainError(
+                    422,
+                    "validation spec contains content that would be altered by secret redaction",
+                )
         with transaction(self.db):
             self.db.execute(
                 update(Project)
@@ -79,6 +92,8 @@ class TaskService:
                 append_event(self.db, task, "task.approval_requested", "Task requires approval")
             else:
                 append_event(self.db, task, "task.queued", "Task queued")
+            if normalized_spec is not None:
+                append_event(self.db, task, "task.validation_spec", metadata=normalized_spec)
         return task
 
     def get(self, user: User, task_id: UUID) -> Task:

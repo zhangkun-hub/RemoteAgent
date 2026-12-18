@@ -1,7 +1,10 @@
 import pytest
+from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import select
+from uuid import uuid4
 
 from backend.security.redaction import redact_text
+from backend.schemas.task import TaskCreate
 from backend.services.approval_service import ApprovalService
 from backend.services.errors import DomainError
 from backend.services.task_service import TaskService
@@ -110,6 +113,119 @@ def test_invalid_approval_skip_and_running_cancel_is_only_a_request(db, user, pr
             )
         )
     ) == 1
+
+
+def test_task_create_validation_field_defaults_none_and_accepts_object():
+    base = {"project_id": uuid4(), "session_id": uuid4(), "task_type": "agent_task", "description": "x"}
+    assert TaskCreate(**base).validation is None
+    assert TaskCreate(**base, validation=None).validation is None
+    spec = {"version": 1, "mode": "all", "rules": [{"id": "a", "type": "contains", "value": "x"}]}
+    assert TaskCreate(**base, validation=spec).validation == spec
+
+
+@pytest.mark.parametrize("bad", [[], ["a"], "x", 1, 1.5, True])
+def test_task_create_validation_rejects_non_object(bad):
+    base = {"project_id": uuid4(), "session_id": uuid4(), "task_type": "agent_task", "description": "x"}
+    with pytest.raises(PydanticValidationError):
+        TaskCreate(**base, validation=bad)
+
+
+def test_task_create_with_validation_persists_spec_event(db, user, project, remote_session):
+    spec = {
+        "version": 1,
+        "mode": "all",
+        "rules": [{"id": "probe_id", "type": "contains", "value": "RA-2026-001"}],
+    }
+    task = TaskService(db).create(
+        user,
+        project_id=project.id,
+        session_id=remote_session.id,
+        agent_type="codex",
+        task_type="agent_task",
+        description="Inspect",
+        priority=5,
+        timeout_seconds=60,
+        approval_required=True,
+        validation=spec,
+    )
+    events = list(db.scalars(select(TaskEvent).where(TaskEvent.task_id == task.id).order_by(TaskEvent.sequence)))
+    assert [e.event_type for e in events] == ["task.created", "task.approval_requested", "task.validation_spec"]
+    stored = events[-1].metadata_json
+    assert stored["version"] == 1
+    assert stored["validator_version"] == "r5-1"
+    assert stored["rules"][0] == {
+        "id": "probe_id",
+        "type": "contains",
+        "value": "RA-2026-001",
+        "case_sensitive": True,
+        "normalize_whitespace": False,
+    }
+
+
+def test_task_create_without_validation_has_no_spec_event(db, user, project, remote_session):
+    task = make_task(db, user, project, remote_session)
+    events = list(db.scalars(select(TaskEvent).where(TaskEvent.task_id == task.id)))
+    assert all(event.event_type != "task.validation_spec" for event in events)
+
+
+def test_task_create_rejects_invalid_validation_before_write(db, user, project, remote_session):
+    before = len(list(db.scalars(select(Task).where(Task.project_id == project.id))))
+    with pytest.raises(DomainError) as error:
+        TaskService(db).create(
+            user,
+            project_id=project.id,
+            session_id=remote_session.id,
+            agent_type="codex",
+            task_type="agent_task",
+            description="Inspect",
+            priority=5,
+            timeout_seconds=60,
+            validation={"version": 2, "mode": "all", "rules": [{"id": "a", "type": "contains", "value": "x"}]},
+        )
+    assert error.value.status_code == 422
+    after = len(list(db.scalars(select(Task).where(Task.project_id == project.id))))
+    assert after == before
+
+
+def test_task_create_rejects_spec_altered_by_redaction(db, user, project, remote_session):
+    spec = {
+        "version": 1,
+        "mode": "all",
+        "rules": [{"id": "a", "type": "contains", "value": "token=secret123"}],
+    }
+    with pytest.raises(DomainError) as error:
+        TaskService(db).create(
+            user,
+            project_id=project.id,
+            session_id=remote_session.id,
+            agent_type="codex",
+            task_type="agent_task",
+            description="Inspect",
+            priority=5,
+            timeout_seconds=60,
+            validation=spec,
+        )
+    assert error.value.status_code == 422
+
+
+def test_task_create_rejects_oversized_spec(db, user, project, remote_session, monkeypatch):
+    import backend.services.result_validator as module
+
+    monkeypatch.setattr(module, "MAX_SPEC_BYTES", 64)
+    spec = {"version": 1, "mode": "all", "rules": [{"id": "a", "type": "contains", "value": "x" * 100}]}
+    with pytest.raises(DomainError) as error:
+        TaskService(db).create(
+            user,
+            project_id=project.id,
+            session_id=remote_session.id,
+            agent_type="codex",
+            task_type="agent_task",
+            description="Inspect",
+            priority=5,
+            timeout_seconds=60,
+            validation=spec,
+        )
+    assert error.value.status_code == 422
 
 
 def test_cancel_pending_task_expires_approval_and_records_terminal_event(db, user, project, remote_session):
