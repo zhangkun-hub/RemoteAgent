@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 from dataclasses import dataclass
 from pathlib import Path
@@ -37,6 +38,8 @@ _ENV_WHITELIST = {
     "COMSPEC",
     "SystemRoot",
     "WINDIR",
+    "SystemDrive",
+    "LOCALAPPDATA",
     "TEMP",
     "TMP",
     "USERPROFILE",
@@ -146,6 +149,13 @@ def build_env(paths: CodexCliPaths, *, extra: dict[str, str] | None = None) -> d
     for key in _ENV_WHITELIST:
         if key in os.environ:
             env[key] = os.environ[key]
+    if os.name == "nt":
+        system_drive = env.get("SystemDrive", "")
+        if not re.fullmatch(r"[A-Za-z]:", system_drive):
+            raise CodexCliError("SystemDrive is missing or not a valid drive identifier")
+        local_app_data = env.get("LOCALAPPDATA", "")
+        if not local_app_data or not Path(local_app_data).is_absolute():
+            raise CodexCliError("LOCALAPPDATA is missing or not an absolute path")
     env["CODEX_HOME"] = paths.codex_home
     if extra:
         for key, value in extra.items():

@@ -69,10 +69,10 @@ class CodexAdapter:
             raise CodexCliError(f"Refusing unsafe Codex sandbox mode: {self.sandbox!r}")
         spec = resolve_provider(self.settings)
         paths = self.cli_paths or CodexCliPaths(
-            node_exe=self.settings.codex_node_exe,
-            js_entry=self.settings.codex_js_entry,
+            node_exe=spec.node_exe,
+            js_entry=spec.js_entry,
             codex_home=spec.home,
-            expected_version=self.settings.codex_expected_version,
+            expected_version=spec.expected_version,
             config_template=spec.config_template,
         )
         paths.validate(self.project_root)

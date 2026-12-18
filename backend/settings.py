@@ -48,7 +48,11 @@ class Settings(BaseSettings):
     codex_provider: str = "openai"
     codex_deepseek_home: str = "D:/RemoteAgent/data/codex_home_deepseek"
     codex_deepseek_config_template: str = "D:/RemoteAgent/config/codex/deepseek_config.toml"
-    codex_deepseek_model: str = "deepseek-v4-pro"
+    codex_deepseek_model: str = "deepseek-flash"
+    codex_deepseek_node_exe: str = "D:/nodejs/node.exe"
+    codex_deepseek_js_entry: str = "D:/RemoteAgent/tools/codex-0.164.0/node_modules/@openai/codex/bin/codex.js"
+    codex_deepseek_expected_version: str = "0.164.0"
+    codex_deepseek_model_catalog: str = "D:/RemoteAgent/config/codex/deepseek_models.json"
     codex_proxy_url: str | None = None
     codex_no_proxy: str = "127.0.0.1,localhost,::1"
 

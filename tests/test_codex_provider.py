@@ -25,7 +25,11 @@ def test_deepseek_provider_spec():
     assert spec.name == "deepseek"
     assert spec.home == "D:/RemoteAgent/data/codex_home_deepseek"
     assert spec.config_template == "D:/RemoteAgent/config/codex/deepseek_config.toml"
-    assert spec.model == "deepseek-v4-pro"
+    assert spec.model == "deepseek-flash"
+    assert spec.node_exe == "D:/nodejs/node.exe"
+    assert spec.js_entry == "D:/RemoteAgent/tools/codex-0.164.0/node_modules/@openai/codex/bin/codex.js"
+    assert spec.expected_version == "0.164.0"
+    assert spec.model_catalog == "D:/RemoteAgent/config/codex/deepseek_models.json"
     assert spec.env_key_name == "DEEPSEEK_API_KEY"
     assert spec.credential_target == "RemoteAgent/Codex/deepseek"
     assert spec.stateless_responses is True
@@ -36,6 +40,8 @@ def test_provider_homes_are_isolated():
     deepseek = resolve_provider(Settings(codex_provider="deepseek"))
     assert openai.home != deepseek.home
     assert openai.config_template != deepseek.config_template
+    assert openai.js_entry != deepseek.js_entry
+    assert openai.expected_version != deepseek.expected_version
 
 
 def test_unsupported_provider_is_rejected():
@@ -45,13 +51,26 @@ def test_unsupported_provider_is_rejected():
 
 def test_deepseek_template_uses_env_key_and_never_embeds_a_key():
     text = Path("D:/RemoteAgent/config/codex/deepseek_config.toml").read_text(encoding="utf-8")
+    assert 'model = "deepseek-flash"' in text
     assert 'env_key = "DEEPSEEK_API_KEY"' in text
     assert 'base_url = "https://api.deepseek.com/"' in text
     assert 'wire_api = "responses"' in text
     assert "requires_openai_auth = false" in text
+    assert "deepseek_models.json" in text
     assert "experimental_bearer_token" not in text
     # No plausible secret value is baked into the template.
     assert "sk-" not in text
+
+
+def test_deepseek_model_catalog_declares_flash_image_modality():
+    import json
+
+    catalog = json.loads(
+        Path("D:/RemoteAgent/config/codex/deepseek_models.json").read_text(encoding="utf-8")
+    )
+    models = {m.get("slug") or m.get("id"): m for m in catalog.get("models", [])}
+    assert "deepseek-flash" in models
+    assert models["deepseek-flash"]["input_modalities"] == ["text", "image"]
 
 
 def test_build_provider_env_injects_key_only_for_deepseek():

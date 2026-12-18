@@ -1,4 +1,5 @@
 import json
+import os
 
 import pytest
 
@@ -91,6 +92,50 @@ def test_build_env_isolates_codex_home_and_drops_credentials(tmp_path, monkeypat
     assert env["CODEX_HOME"] == paths.codex_home
     assert "CODEX_API_KEY" not in env
     assert "PATH" in env
+
+
+@pytest.mark.skipif(os.name != "nt", reason="SystemDrive/LOCALAPPDATA are Windows-only")
+def test_build_env_forwards_systemdrive_and_localappdata(tmp_path, monkeypatch):
+    monkeypatch.setenv("SystemDrive", "C:")
+    monkeypatch.setenv("LOCALAPPDATA", "C:\\Users\\Test\\AppData\\Local")
+    paths = make_paths(tmp_path)
+    env = build_env(paths)
+    assert env["SystemDrive"] == "C:"
+    assert env["LOCALAPPDATA"] == "C:\\Users\\Test\\AppData\\Local"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="SystemDrive is Windows-only")
+def test_build_env_rejects_missing_systemdrive(tmp_path, monkeypatch):
+    monkeypatch.delenv("SystemDrive", raising=False)
+    with pytest.raises(CodexCliError, match="SystemDrive"):
+        build_env(make_paths(tmp_path))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="LOCALAPPDATA is Windows-only")
+def test_build_env_rejects_missing_localappdata(tmp_path, monkeypatch):
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    with pytest.raises(CodexCliError, match="LOCALAPPDATA"):
+        build_env(make_paths(tmp_path))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="SystemDrive is Windows-only")
+def test_build_env_rejects_invalid_systemdrive(tmp_path, monkeypatch):
+    monkeypatch.setenv("SystemDrive", "XYZ")
+    with pytest.raises(CodexCliError, match="SystemDrive"):
+        build_env(make_paths(tmp_path))
+
+
+def test_build_env_preserves_credential_isolation(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_API_KEY", "secret-codex")
+    monkeypatch.setenv("OPENAI_API_KEY", "secret-openai")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "secret-deepseek")
+    paths = make_paths(tmp_path)
+    env = build_env(paths)
+    assert env["CODEX_HOME"] == paths.codex_home
+    assert "CODEX_API_KEY" not in env
+    assert "OPENAI_API_KEY" not in env
+    # DeepSeek API Key is injected later by the Provider credential store, not whitelisted.
+    assert "DEEPSEEK_API_KEY" not in env
 
 
 def test_validate_deploys_static_template_once(tmp_path):

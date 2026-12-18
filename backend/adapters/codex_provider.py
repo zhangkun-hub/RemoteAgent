@@ -24,6 +24,10 @@ class ProviderSpec:
     home: str
     config_template: str
     model: str | None
+    node_exe: str
+    js_entry: str
+    expected_version: str
+    model_catalog: str | None
     env_key_name: str | None
     credential_target: str | None
     # True when the upstream Responses API is stateless (no previous_response_id),
@@ -43,6 +47,10 @@ def resolve_provider(settings: Settings) -> ProviderSpec:
             home=settings.codex_home,
             config_template=settings.codex_config_template,
             model=settings.codex_model,
+            node_exe=settings.codex_node_exe,
+            js_entry=settings.codex_js_entry,
+            expected_version=settings.codex_expected_version,
+            model_catalog=None,
             env_key_name=None,
             credential_target=None,
             stateless_responses=False,
@@ -52,6 +60,10 @@ def resolve_provider(settings: Settings) -> ProviderSpec:
         home=settings.codex_deepseek_home,
         config_template=settings.codex_deepseek_config_template,
         model=settings.codex_deepseek_model,
+        node_exe=settings.codex_deepseek_node_exe,
+        js_entry=settings.codex_deepseek_js_entry,
+        expected_version=settings.codex_deepseek_expected_version,
+        model_catalog=settings.codex_deepseek_model_catalog,
         env_key_name="DEEPSEEK_API_KEY",
         credential_target="RemoteAgent/Codex/deepseek",
         stateless_responses=True,
