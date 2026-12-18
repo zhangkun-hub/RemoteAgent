@@ -2,7 +2,7 @@
 
 ## 1. Codex 已有 Skills
 
-当前 Codex 环境已提供 `skill-creator` 与 `skill-installer`，并提供其他系统能力。阶段 0 不安装重复 Skill。将来需要新增 Skill 时先检查已有 Skill 与项目文档，优先复用。`skill-creator` 用于按需创建 Skill，`skill-installer` 用于发现/安装已有 Skill；两者都不能替代后端实际工具能力或权限校验。
+当前 Codex 环境已提供 `skill-creator` 与 `skill-installer`，并提供其他系统能力。阶段 0（历史）当时不安装重复 Skill。将来需要新增 Skill 时先检查已有 Skill 与项目文档，优先复用。`skill-creator` 用于按需创建 Skill，`skill-installer` 用于发现/安装已有 Skill；两者都不能替代后端实际工具能力或权限校验。
 
 ## 2. 项目级 Skills 规划
 
@@ -34,8 +34,8 @@ Codex Agent Skills 通常以 `SKILL.md` 及其资源目录描述。Claude Code �
 ## 5. Conda 环境规范
 
 - Anaconda 根目录为 `D:\Anaconda`，Conda 版本 22.9.0，当前 base Python 3.9.13。RemoteAgent 不使用 base 或系统 Python。
-- 环境 prefix：`D:\RemoteAgent\.conda\`；推荐 Python 3.12。当前目录不存在，阶段 0 不创建。
-- 经用户授权进入开发阶段后运行：
+- 环境 prefix：`D:\RemoteAgent\.conda\`；推荐 Python 3.12。阶段 0 记录当时尚未创建；后续阶段已经建立该环境，当前解释器为 Python 3.12.16。
+- 以下命令保留为阶段 0 的历史初始化记录；当前环境已建立，不需要重复执行：
 
 ```powershell
 conda create --prefix D:\RemoteAgent\.conda python=3.12
@@ -44,7 +44,7 @@ python --version
 where.exe python
 ```
 
-- 仅在激活该环境后用 pip 安装项目依赖；也可显式调用 `D:\RemoteAgent\.conda\python.exe -m pip`（需环境创建后验证实际解释器位置）。禁止在 base 中安装 RemoteAgent 依赖。
+- 仅在激活该环境后用 pip 安装项目依赖；也可显式调用 `D:\RemoteAgent\.conda\python.exe -m pip`。禁止在 base 中安装 RemoteAgent 依赖。
 - 项目根维护 `requirements.txt`（Python 包依赖）和 `environment.yml`（Conda 环境规格及 pip 包列表）；开发时更新并锁定可复现版本。
 - 当前 Conda 为 22.9.0，版本较旧。创建环境前先评估对 Python 3.12 的求解能力；不得为升级 Conda 而擅自修改 base，若无法求解则先另行审核环境管理方案。
 - VS Code Python Interpreter 指向该 prefix 内 Python。Worker、Uvicorn 和 Windows Task Scheduler 使用绝对解释器路径、明确 cwd 和最小环境变量；不依赖终端激活。
@@ -95,7 +95,7 @@ policy:
 - Codex 只有在实际工作目录位于 RemoteAgent 源码项目内时才应发现 `D:\RemoteAgent\.agents\skills\`。
 - RemoteAgent 运行时 `CodexAdapter` 把用户 Task 所属 `Project.root_path` 作为 Codex CLI 的 `-C` 工作目录。因此，除非用户明确登记并运行 RemoteAgent 源码项目，否则这些开发 Skills 不会出现在其他用户项目的运行时会话中。
 - 不要把项目开发 Skills 复制到 `C:\Users\ZhangKun\.agents\skills\`，也不要将其当成 SSH、arXiv、网盘等 RemoteAgent 运行时业务 Operation。
-- 当前没有创建或修改项目根 `AGENTS.md`。
+- 根目录 `AGENTS.md` 已建立，只承载长期开发规则；它不复制三个 Skills 的工作流程，Skills 也不替代 `AGENTS.md` 或安全边界。
 
 ## 9. 权威来源与冲突处理
 
@@ -140,4 +140,4 @@ policy:
 - `remoteagent-architecture`、`remoteagent-codex-integration`、`remoteagent-windows-process` 和 `remoteagent-database-migrations` 仍属后续候选，尚未创建。
 - 修改 Skill 时先核对当前源码和权威文档，不写入容易过期的完整状态表或代码行号。
 - 新增内容应直接改善某项开发决策；不要将通用 FastAPI、SQLite、Pytest 教程复制到项目 Skills。
-- 若未来创建项目根 `AGENTS.md`，只保留长期有效的仓库行为和权限约束；具体工作流继续留在按需加载的 Skills。
+- 根目录 `AGENTS.md` 只保留长期有效的仓库行为和权限约束；具体安全审计、Task 生命周期和测试流程继续留在按需加载的 Skills。

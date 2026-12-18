@@ -1,49 +1,91 @@
 # 开发路线图
 
-## 阶段 0：调研与设计（当前）
+## 状态约定
 
-完成环境只读检查、官方能力核对、系统架构、数据库、路由、安全、Agent Adapter、Skills/Conda 规范和待验证风险。当前不创建 Conda 环境、不安装依赖、不创建 Skills、不实现功能。
+| 状态 | 含义 |
+|---|---|
+| `implemented` | 相关功能或文档已经在仓库中实现 |
+| `tested` | 有实际测试证据支持；不代表所有外部集成都已验证 |
+| `partially_implemented` | 已有部分实现，但尚未完整交付 |
+| `in_progress` | 正在实施或仍有当前工作 |
+| `planned` | 未来规划，尚未实现 |
+| `blocked` | 因明确的前置条件暂时不能推进 |
+| `deprecated` | 已不再推荐或已被替代 |
 
-## 阶段 1：项目骨架与环境
+状态可以组合使用。例如 CodexAdapter 为 `implemented + tested`，但真实 DeepSeek/OpenAI Provider E2E 仍是 `planned`。
+
+## 当前进度总览
+
+截至 3B-2-3-2-S2-R1 文档核对：
+
+| 阶段 | 当前状态 | 说明 |
+|---|---|---|
+| 阶段 0：调研与设计 | `implemented`（历史） | 调研和设计文档已形成，不再代表当前开发限制 |
+| 阶段 1：项目骨架与环境 | `implemented + tested` | 独立 Conda 环境、FastAPI、SQLite/SQLAlchemy、Alembic 和基础测试已使用 |
+| 阶段 2：项目、Session、Task 基础管理 | `implemented + tested` | CRUD、状态机、事务、事件、Scheduler、Worker、Supervisor 和恢复流程已实现 |
+| 阶段 3：Agent 集成 | `in_progress` | CodexAdapter、Auth、RBAC、Policy 和历史 Task 阻断已实现；Claude Adapter、部分边界和外部 E2E 未完成 |
+| 阶段 4：Web 管理界面 | `in_progress` | 当前只有 `frontend/index.html` 静态占位页；没有完整管理 UI 或 WebSocket |
+| 阶段 5：专用工具 | `planned` | SSH、arXiv、云盘等尚未注册为 Operation |
+| 阶段 6：QQ 与通知 | `planned` | QQ Adapter 与通知链尚未实现 |
+| 阶段 7：运维与发布准备 | `partially_implemented` | 健康检查、日志脱敏、Supervisor 恢复已存在；部署自动化、备份轮转和外网启用仍未完成 |
+
+当前最优先工作是对未提交的 3B-2-3 业务改动做最终审查、验证和独立提交准备；路线图更新本身不授权提交。之后仍需处理历史 Task 重新授权、Blocked Task 人工处置、critical 双重审批，以及真实 Provider 和 Skills 模型侧验证。
+
+## 阶段 0：调研与设计（历史，implemented）
+
+原阶段目标：完成环境只读检查、官方能力核对、系统架构、数据库、路由、安全、Agent Adapter、Skills/Conda 规范和待验证风险。
+
+阶段 0 当时限制为不创建 Conda 环境、不安装依赖、不创建 Skills、不实现功能。这些限制只适用于该历史阶段，不再代表当前仓库状态。后续阶段已经建立 `.conda`（当前 Python 3.12.16）、三个 Project Skills、根目录 `AGENTS.md` 和完整后端实现；本阶段保留原始设计记录，不删除历史背景。
+
+## 阶段 1：项目骨架与环境（implemented + tested）
 
 - 用户审核文档后建立后端/前端/数据目录、`.gitignore`、`requirements.txt` 与 `environment.yml`。
 - 使用 `conda create --prefix D:\RemoteAgent\.conda python=3.12` 建独立环境，确认解释器和 pip 指向 prefix 环境。
 - 设置 VS Code interpreter 和后台服务的显式 Python 路径。
 - 建立 FastAPI、SQLite/SQLAlchemy、日志、配置、迁移和本地认证骨架。
 
-## 阶段 2：项目、Session、Task 基础管理
+## 阶段 2：项目、Session、Task 基础管理（implemented + tested）
 
 - 实现 Project Manager、数据库迁移、Session/Task CRUD、状态机和 Web API。
 - 先用模拟 Adapter 验证状态与重启恢复流程。
 
-## 阶段 3：Agent 集成
+## 阶段 3：Agent 集成（in_progress）
 
-- 先完成 Codex Adapter 和 Claude Code Adapter 的本机隔离验证：创建、按 ID 恢复、事件解析、取消、工作目录约束。
-- 针对当前 Codex custom Responses Provider 做专门兼容验证。
-- Agent 任务接入统一审批、日志脱敏和进程监督。
+- 3B-1 已完成 Adapter Factory、CodexAdapter、ProviderSpec、JSONL 解析、Session Resume 和 Supervisor 接入；本机单元测试和真实进程监督路径已验证。Claude Code Adapter 仍为 `planned`。
+- Codex custom Responses Provider 配置和 OpenAI/DeepSeek 隔离已实现；真实 DeepSeek/OpenAI Provider E2E 仍未验证，不能把 FakeSupervisor 或 MockAdapter 跨进程测试当成 Provider E2E。
+- Codex Agent 任务已接入统一 Policy、Approval、日志脱敏和进程监督；真实外部 Provider 的完整取消、超时、恢复和 Skill 调用仍需单独验证。
 - 后端 3B-2-1/3B-2-2 已完成 Argon2id 登录、服务端 AuthSession、CSRF、`user`/`admin` 角色、Admin API、首任管理员 CLI、账户审计和最后 active admin 保护；业务资源仍严格按 owner 隔离。
+- 3B-2-3-1/3B-2-3-2 已实现独立纯规则 Policy Engine 与 Task 生命周期集成：新 Task 持久化不可由客户端控制的 Decision，TaskService、ApprovalService、TaskStateMachine、Scheduler 和 Worker 在创建、审批和领取前校验规则、审批证据及实际 Adapter/sandbox Profile。缺少可信历史执行上下文的 NULL Policy 历史 Task 不再由旧 Approval 放行：queued 记录被 Scheduler 阻断为 `legacy_policy_context_unverified`，pending 记录禁止 approve 但仍可 reject/cancel，重新执行必须取消旧任务并创建新 Task。Generic Codex 始终 high + owner approval，Mock low 仅限 development/test 的可信内部精确 Operation；critical 双重审批、显式历史任务重新授权和未来专用工具仍未实现。
+- 3B-2-3-1 Policy Engine 已实现并通过纯规则测试；3B-2-3-2 的持久化、事务、Approval、StateMachine、Scheduler、Worker、API 安全字段和审计测试位于当前未提交工作区，状态为 `implemented`，验证记录来自已提供的阶段报告。
+- 3B-2-3-2-R1 已完成只读审计，识别出历史 NULL Policy Task 仅凭旧 Approval 在权限配置变化后执行的风险；该阶段不修改代码。
+- 3B-2-3-2-R2 已实现历史 `false + NULL` 阻断、`true + NULL` 和不一致标记 fail-closed、历史 pending approve 拒绝、Scheduler 阻断、reject/cancel 保留、read-only/workspace-write 覆盖和 fallback 生命周期测试。此前实施报告记录全量回归为 `447 passed, 3 skipped`；本路线图更新没有重新运行 pytest，且当前 R2 改动尚未提交。
+- 3B-2-3-2-S1 已创建 `remoteagent-security-audit`、`remoteagent-task-lifecycle`、`remoteagent-testing` 三个 P0 Project Skills，0.148.0 和 0.164.0 Discovery 均发现三个目标 Skills 且 errors=0，并已提交到 `ba47116`。真实模型侧 `$skill-name` 使用效果仍未验证。
+- 3B-2-3-2-S2 已完成四份架构文档一致性修正并建立根目录 `AGENTS.md`，同时更新 Skills 管理说明；该阶段当前仍未提交。
 
-## 阶段 4：Web 管理界面
+阶段 3 继续保持 `in_progress`，直到当前 3B 工作区完成最终核对，以及明确决定是否实施仍需单独设计的能力。critical、owner + admin 双重审批和历史 Task 重新授权没有被本轮路线图更新开放。
 
-- 实现项目/会话/任务历史、状态实时更新、文件浏览和权限审批。
-- 绑定本机地址，前端接入已有登录、CSRF 和审计机制；RBAC 尚未包含 Policy Engine 或管理员跨用户业务数据访问。
+## 阶段 4：Web 管理界面（in_progress）
 
-## 阶段 5：专用工具
+- 当前仅存在 `frontend/index.html` 静态占位页，尚未接入 API，也没有 WebSocket 状态推送。
+- 计划实现项目/会话/任务历史、状态实时更新、文件浏览和权限审批。
+- 绑定本机地址，前端接入已有登录、CSRF、审计和任务 Policy/Approval 边界；RBAC 不提供管理员跨用户业务数据访问，前端不得绕过服务端检查。
+
+## 阶段 5：专用工具（planned）
 
 - 先上 SSH 只读查询白名单；之后增加需审批的集群写操作。
 - 实现 arXiv 搜索、元数据落盘、PDF 下载、项目 README；再增加 Agent 摘要/PPT 流程。
 - 只有在确认官方 API/MCP 个人账户接入条件后，开发百度网盘审批式上传和冲突检查。
 
-## 阶段 6：QQ 与通知
+## 阶段 6：QQ 与通知（planned）
 
 - 先确认个人开发者消息列表单聊权限、审核、白名单及主动消息限制。
 - 实现 QQ Adapter 与共享 Task Service 对接，验证身份白名单、重复事件和延迟任务回执。
 - 若官方能力与个人资格不符，评估其他受支持入口或调整交互需求，不用非官方协议规避平台限制。
 
-## 阶段 7：运维与发布准备
+## 阶段 7：运维与发布准备（partially_implemented）
 
-- 配置 Windows Task Scheduler 运行账户、工作目录、环境变量和 `.conda` 解释器路径。
-- 建立日志轮转、SQLite 备份、恢复手册、健康检查和故障重启策略。
+- 已存在健康检查、脱敏日志、Supervisor 恢复、Stop Confirmation 和部分 Windows 多进程故障测试。
+- 仍计划配置正式 Windows Task Scheduler 运行账户、日志轮转、SQLite 备份和恢复手册，并验证 Windows 登录/注销及真实 Provider 故障组合。
 - 用户审阅风险、部署方式和安全边界后再启用外网入口或云服务。
 
 ## 阶段门槛

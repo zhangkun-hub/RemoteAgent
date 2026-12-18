@@ -1,8 +1,8 @@
-# Worker 与任务执行（阶段 2C）
+# Worker 与任务执行
 
 ## 1. 范围
 
-阶段 2C 增加独立 Worker、SQLite 调度、Adapter 抽象、Windows Process Supervisor 和保守恢复流程。API 仍只负责提交、审批、查询和请求取消；FastAPI 进程不执行 Task。Worker 启动时通过 Adapter Factory 显式注入 Adapter：默认 `codex`（`CodexAdapter` → Codex CLI）；`mock` 仅在显式配置的开发/测试环境可用。Claude Code Adapter 尚未实现。
+当前实现包含独立 Worker、SQLite 调度、Adapter 抽象、CodexAdapter、MockAdapter、Windows Process Supervisor、执行事件账本和保守恢复流程。API 只负责提交、审批、查询和请求取消；FastAPI 进程不执行 Task。Worker 启动时通过 Adapter Factory 显式注入 Adapter：默认 `codex`（`CodexAdapter` → Codex CLI）；`mock` 仅在显式配置的开发/测试环境可用。Claude Code Adapter 尚未实现。
 
 ```text
 FastAPI / API client
@@ -42,6 +42,8 @@ Worker 在启动时生成 `instance_id`，以 Windows PID 和 Windows API 返回
 
 Scheduler 仅选择 `queued` Task。它在同一 SQLite 事务中先获取写锁，再检查项目运行状态、按优先级和等待时间排序、使用 Task State Machine 完成 `queued → running`，绑定 `workers.current_task_id` 并写入 `task.started` 事件。任务状态、Worker 归属和事件任一步失败都会整体回滚。
 
+领取候选时，Scheduler 还必须使用持久化 PolicyDecision、Approval 和 Worker 实际运行 Profile 调用共享 `validate_task_for_execution()`。它拒绝缺失、损坏、版本不支持、规则矛盾、fallback、历史 NULL、审批缺失、Adapter/Profile/capability 不匹配或 Mock 环境不匹配的 Task；失败时写入一次 `task.policy_execution_blocked`，跳过该候选并继续检查其他有效 Task。PolicyDecision 不会在此重新计算，`status=queued` 本身不构成执行许可。
+
 SQLite 的单写者事务和条件状态更新用于防止两个 Worker 重复领取。`workers.current_task_id` 的唯一约束是额外防线。同一项目初期采用保守串行策略：任何 Task 仍处于 `running` 时，该项目的其他 Task 不会被领取。不同项目可以由不同 Worker 并行执行。
 
 调度分数为 `priority + 已等待整小时数`，上限为 9；分数相同时按创建时间优先，避免长期低优先级任务一直饥饿。
@@ -64,6 +66,8 @@ $env:REMOTE_AGENT_CODEX_PROVIDER = "deepseek"
 - `codex`：校验 Provider 名称后构造 `CodexAdapter`；配置或构造失败时 fail-fast，不回退。
 - `mock`：仅当显式配置且 `REMOTE_AGENT_APP_ENV` 为 `development` 或 `test` 时允许；`production` 拒绝。
 
+`CodexAdapter` 当前通过 ProviderSpec 解析 OpenAI 或 DeepSeek CLI 配置，校验固定版本/路径并在 RemoteAgent 根目录内维护隔离 `CODEX_HOME`。它通过 Supervisor 启动 `codex exec --json`，将 Task 所属 `Project.root_path` 同时作为 cwd 和 `-C`，只允许 `read-only`/`workspace-write` sandbox；解析 JSONL 事件和最终回答，并在 AgentSession 中保存或恢复 native session ID。子进程环境由白名单构造，Provider 凭据只注入对应子进程，不进入 Task、日志或配置文件。
+
 生产部署约定：
 
 ```powershell
@@ -72,7 +76,7 @@ $env:REMOTE_AGENT_WORKER_ADAPTER = "codex"
 $env:REMOTE_AGENT_CODEX_PROVIDER = "deepseek"
 ```
 
-Mock Adapter 从描述字段中读取可选 JSON 配置；普通文本默认为立即成功，仅用于显式开发/测试。
+Mock Adapter 从描述字段中读取可选 JSON 配置；普通文本默认为立即成功，仅用于显式开发/测试。公开 `/api/tasks` 不能仅凭 `task_type` 或 Prompt 选择 Mock；只有 TaskService 的可信内部注册入口在精确 Policy 规则匹配时才得到 low-risk Mock Task。
 
 ```json
 {"mode":"success","duration_seconds":2,"message":"Mock task completed"}
@@ -88,13 +92,13 @@ Mock Adapter 从描述字段中读取可选 JSON 配置；普通文本默认为�
 
 取消 `queued` 或待审批 Task 会立即进入 `cancelled`。取消运行中的 Task 只追加一次 `task.cancel_requested` 事件，API 响应仍显示 `running`；Worker/Adapter 确认停止后才进入 `cancelled`。Mock Adapter 通过轮询实现协作式取消。
 
-Mock Adapter 根据 `timeout_seconds` 检查截止时间，停止后进入 `timed_out`。Process Supervisor 的 `wait()` 在取消或超时时终止 Job Object，并等待其中进程句柄结束及 Job Object 变为空；未确认停止时返回错误，不报告成功取消。真实 Agent Adapter 尚未接入，因此真实 CLI 任务的端到端取消与超时留待后续集成验证。
+Mock Adapter 根据 `timeout_seconds` 检查截止时间，停止后进入 `timed_out`。Process Supervisor 的 `wait()` 在取消或超时时终止 Job Object，并等待其中进程句柄结束及 Job Object 变为空；未确认停止时返回错误，不报告成功取消。CodexAdapter 已使用该 Supervisor 协议，JSONL 取消/超时映射由 `FakeSupervisor` 单元测试验证；真实 Windows 多进程测试使用 Mock 或测试 Adapter 验证 Worker/Supervisor，不等同于真实 Codex/DeepSeek Provider E2E。真实外部 Provider CLI 的完整取消、超时和恢复验证仍待执行。
 
 ## 6. Windows Process Supervisor
 
 生产 Worker 不持有 Job Object，也不在本进程直接创建外部进程。独立 Supervisor 通过本机 Named Pipe 接收请求并独占 RemoteAgent 应用层的 Job Object 句柄。Supervisor 使用 `Global\RemoteAgent.<job_id>` 名称和创建用户的默认 DACL；Windows 返回的 Job 句柄不可继承。Named Pipe 拒绝远程客户端，并在读取请求前核对客户端进程的用户 SID 和 Windows Session；执行请求再核对 Worker PID、进程启动时间、实例 ID 和数据库归属。该边界不抵御同一 Windows 用户下的恶意进程。
 
-执行协议在 SQLite `task_events` 中依次记录 `execution.created`、`process.start_requested`、`process.job_created`、`process.started`。进程用 `PROC_THREAD_ATTRIBUTE_JOB_LIST` 在创建时加入 Job，创建失败时不回退到事后 Assign。JOB_LIST 不可用、Job 名冲突或 Windows API 状态不明时拒绝执行。Job 未设置 breakaway 许可；普通后代继承 Job 管理关系。通过外部 Broker 创建、脱离 Job 或由其他服务启动的进程不受支持，未来真实 Adapter 必须先验证其启动行为。
+执行协议在 SQLite `task_events` 中依次记录 `execution.created`、`process.start_requested`、`process.job_created`、`process.started`。进程用 `PROC_THREAD_ATTRIBUTE_JOB_LIST` 在创建时加入 Job，创建失败时不回退到事后 Assign。JOB_LIST 不可用、Job 名冲突或 Windows API 状态不明时拒绝执行。Job 未设置 breakaway 许可；普通后代继承 Job 管理关系。通过外部 Broker 创建、脱离 Job 或由其他服务启动的进程不受支持；CodexAdapter 和未来 Adapter 都必须通过同一 SupervisorClient 启动并验证其进程树行为。
 
 停止时先持久化 `process.stop_requested`，Supervisor 终止 Job 并等待进程句柄退出及 Job 活跃进程数归零，然后持久化匹配 `execution_id` 的 `process.stop_confirmed`。Worker 只有收到确认且能读到该事件后，才在一个数据库事务内结束 Task 并清除 `workers.current_task_id`。事件写入失败、IPC 不可达、访问被拒绝或停止状态未知时保留 `Task.running` 和 Worker 归属，阻止同项目后续任务。
 
@@ -151,6 +155,10 @@ Supervisor 状态包括 `STARTING`、`RECOVERING`、`READY`、`DEGRADED`。Worke
 
 Worker 进程本身不再执行恢复或释放任务的逻辑。旧 `WorkerRecovery` 仅能将失联 Worker 标为 `error`，必须保留其 `current_task_id`；只有 Supervisor 能在匹配 execution 的停止确认后释放它。
 
+### 7.1 PendingFinalization 与人工复核
+
+Adapter 已停止后，Worker 可能需要重试数据库终止事务。`PendingFinalization` 保存当前 claim 与 AdapterResult；后续 `run_once()` 只重试结果验证和数据库 finalization，不再次调用 Adapter、不创建新的 execution。若进程停止确认、绑定 execution 的执行身份或人工复核事件仍不明确，Worker 保留 `current_task_id` 或转交现有 `recovery.manual_review_required` 路径；自动恢复不得重放 Prompt。
+
 ## 8. 运行与 Task Scheduler
 
 第一版要求 Supervisor 与 Worker 在同一指定 Windows 用户登录 Session 运行，不使用 Session 0 Windows Service。Supervisor 先启动并完成恢复检查；Worker 的启动等待健康状态变为 `READY`，等待超时则拒绝注册和领取任务。
@@ -187,16 +195,18 @@ Worker 复用 `REMOTE_AGENT_` 环境变量前缀：
 | `REMOTE_AGENT_SUPERVISOR_OUTPUT_CHUNK_SIZE` | `65536` | 单次输出读取最大字节数 |
 | `REMOTE_AGENT_DATABASE_URL` | 本地 SQLite URL | FastAPI 与 Worker 必须使用同一个数据库 |
 
-启动前需确保目标数据库已应用已审核的 Alembic 迁移。本项目正式数据库在阶段 2C 中仍保持原状，未执行迁移。
+启动前需确保目标数据库已应用经过审核的 Alembic 迁移。测试和部署文档不会授权对正式数据库执行迁移；正式数据库变更必须另行获得明确授权。
 
 ## 10. 当前限制与后续接入
 
 - 没有自动重试；`interrupted` Task 需要人工检查。
 - 每个 Worker 同时执行一个 Task；通过启动多个独立 Worker 增加并发。
 - 同项目不区分读写型 Task，当前全部串行。
-- 未实现 WebSocket、Worker 管理 API 或跨主机 Worker。
+- CodexAdapter、ProviderSpec、JSONL 解析和 Session Resume 已接入；Claude Code Adapter 尚未实现。
+- 真实外部 DeepSeek/OpenAI Provider E2E 尚未验证。CodexAdapter 测试使用 `FakeSupervisor`；真实 Windows Worker/Supervisor 跨进程测试使用 Mock 或 Process Adapter，只证明进程监督与恢复路径。
+- 未实现 WebSocket、任务路由 Agent、Worker 管理 API 或跨主机 Worker。
 - Job Object 只能覆盖由 Supervisor 使用 JOB_LIST 创建并留在 Job 内的执行树；外部 Broker、breakaway 和同用户恶意进程不在保证范围。
 - Supervisor 是 RemoteAgent 应用设计上的唯一 Job 句柄持有者；Windows 同一用户的进程仍可能通过系统权限获取额外句柄，因此不提供同用户对抗保证。
-- Worker 崩溃、Supervisor 崩溃和 Windows 登录/注销边界需通过真实多进程故障测试验证；尚未验证的测试不得标为通过。
-- 阶段 2C P0 改动不调整数据库 Schema、不生成迁移，也不对正式数据库执行迁移。
-- 接入 Codex/Claude Adapter 时必须使用此 Supervisor 管理 CLI 进程；Adapter 仅在进程树停止得到确认后，才能报告取消或超时。
+- Worker 崩溃、Supervisor 崩溃和部分 Windows 多进程恢复路径已有真实进程测试；Windows 登录/注销边界和真实 Provider CLI 故障组合仍需单独验证，未执行的测试不得标为通过。
+- 接入或修改 Adapter 时必须使用 Supervisor 管理 CLI 进程；Adapter 仅在进程树停止得到确认后，才能报告取消或超时。
+- Policy 执行前校验只接受已注册且一致的 Decision；critical、owner + admin 双重审批、显式历史 Task 重新授权以及 SSH/arXiv/云盘等未来 Operation 尚未开放。
