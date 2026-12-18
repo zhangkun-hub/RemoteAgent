@@ -14,6 +14,7 @@ class AuthEvent(UUIDPrimaryKeyMixin, Base):
     __tablename__ = "auth_events"
     __table_args__ = (
         Index("ix_auth_events_user_id", "user_id"),
+        Index("ix_auth_events_actor_user_id", "actor_user_id"),
         Index("ix_auth_events_event_type", "event_type"),
         Index("ix_auth_events_created_at", "created_at"),
     )
@@ -21,6 +22,11 @@ class AuthEvent(UUIDPrimaryKeyMixin, Base):
     user_id: Mapped[UUID | None] = mapped_column(
         Uuid(as_uuid=True, native_uuid=False),
         ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    actor_user_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True, native_uuid=False),
+        ForeignKey("users.id", ondelete="RESTRICT", name="fk_auth_events_actor_user_id"),
         nullable=True,
     )
     event_type: Mapped[str] = mapped_column(String(40), nullable=False)

@@ -21,11 +21,12 @@
 - 先完成 Codex Adapter 和 Claude Code Adapter 的本机隔离验证：创建、按 ID 恢复、事件解析、取消、工作目录约束。
 - 针对当前 Codex custom Responses Provider 做专门兼容验证。
 - Agent 任务接入统一审批、日志脱敏和进程监督。
+- 后端 3B-2-1/3B-2-2 已完成 Argon2id 登录、服务端 AuthSession、CSRF、`user`/`admin` 角色、Admin API、首任管理员 CLI、账户审计和最后 active admin 保护；业务资源仍严格按 owner 隔离。
 
 ## 阶段 4：Web 管理界面
 
 - 实现项目/会话/任务历史、状态实时更新、文件浏览和权限审批。
-- 绑定本机地址，加入登录、审计和跨站请求防护。
+- 绑定本机地址，前端接入已有登录、CSRF 和审计机制；RBAC 尚未包含 Policy Engine 或管理员跨用户业务数据访问。
 
 ## 阶段 5：专用工具
 

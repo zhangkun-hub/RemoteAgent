@@ -673,6 +673,7 @@ def test_cli_create_user_and_set_password(engine, monkeypatch):
     with factory() as db:
         user = db.scalar(select(User).where(User.username == "cli-user"))
         assert user is not None and user.status == "active"
+        assert user.role == "user"
         assert user.password_hash and user.password_hash != PASSWORD
         assert verify_password(PASSWORD, user.password_hash)
         db.add(

@@ -5,7 +5,10 @@ from backend.services.session_service import SessionService
 def test_create_update_close_session_and_keep_history(db, user, project, other_user):
     service = SessionService(db)
     item = service.create(user, project_id=project.id, title="Initial")
-    assert service.patch(user, item.id, title="Updated").title == "Updated"
+    assert (
+        service.patch(user, item.id, changes={"title": "Updated"}).title
+        == "Updated"
+    )
     assert service.close(user, item.id).status == "closed"
     assert service.get(user, item.id).status == "closed"
     try:

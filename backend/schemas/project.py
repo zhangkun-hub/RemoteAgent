@@ -3,7 +3,7 @@
 from datetime import datetime
 from uuid import UUID
 
-from pydantic import Field, field_validator
+from pydantic import ConfigDict, Field, field_validator, model_validator
 
 from backend.schemas.common import ORMModel
 
@@ -23,8 +23,18 @@ class ProjectCreate(ORMModel):
 
 
 class ProjectPatch(ORMModel):
+    model_config = ConfigDict(from_attributes=True, extra="forbid")
+
     name: str | None = Field(default=None, min_length=1, max_length=160)
     description: str | None = Field(default=None, max_length=2000)
+
+    @model_validator(mode="after")
+    def validate_patch(self) -> "ProjectPatch":
+        if not self.model_fields_set:
+            raise ValueError("At least one updatable field must be provided")
+        if "name" in self.model_fields_set and self.name is None:
+            raise ValueError("Project name cannot be null")
+        return self
 
 
 class ProjectRead(ORMModel):

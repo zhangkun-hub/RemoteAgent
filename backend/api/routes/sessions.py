@@ -32,7 +32,8 @@ def get_session(session_id: UUID, db: Session = Depends(get_db), user: User = De
 
 @router.patch("/{session_id}", response_model=SessionRead)
 def patch_session(session_id: UUID, payload: SessionPatch, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    return SessionService(db).patch(user, session_id, **payload.model_dump(exclude_unset=True))
+    changes = payload.model_dump(exclude_unset=True)
+    return SessionService(db).patch(user, session_id, changes=changes)
 
 
 @router.post("/{session_id}/close", response_model=SessionRead)
@@ -52,4 +53,7 @@ def create_agent_session(session_id: UUID, payload: AgentSessionCreate, db: Sess
 
 @router.patch("/{session_id}/agent-sessions/{agent_session_id}", response_model=AgentSessionRead)
 def patch_agent_session(session_id: UUID, agent_session_id: UUID, payload: AgentSessionPatch, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    return SessionService(db).patch_agent_session(user, session_id, agent_session_id, **payload.model_dump(exclude_unset=True))
+    changes = payload.model_dump(exclude_unset=True)
+    return SessionService(db).patch_agent_session(
+        user, session_id, agent_session_id, **changes
+    )

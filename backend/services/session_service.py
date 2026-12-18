@@ -15,6 +15,7 @@ from backend.services.errors import DomainError
 from backend.storage.models import AgentSession, Project, SessionRecord, User
 
 AGENT_TYPES = {"codex", "claude_code"}
+_PATCH_UNSET = object()
 
 
 class SessionService:
@@ -48,9 +49,23 @@ class SessionService:
             query = query.where(SessionRecord.status == status)
         return list(self.db.scalars(query.order_by(SessionRecord.updated_at.desc()).offset(offset).limit(limit)))
 
-    def patch(self, user: User, session_id: UUID, *, title: str | None) -> SessionRecord:
+    def patch(
+        self,
+        user: User,
+        session_id: UUID,
+        *,
+        changes: dict[str, object],
+    ) -> SessionRecord:
+        if not changes:
+            raise DomainError(422, "At least one updatable field must be provided")
+        unknown = set(changes) - {"title"}
+        if unknown:
+            raise DomainError(422, f"Unsupported session fields: {sorted(unknown)}")
         item = self.get(user, session_id)
-        if title is not None:
+        if "title" in changes:
+            title = changes["title"]
+            if title is not None and not isinstance(title, str):
+                raise DomainError(422, "Session title must be a string or null")
             item.title = title
         self.db.flush()
         return item
@@ -94,16 +109,37 @@ class SessionService:
         self.get(user, session_id)
         return list(self.db.scalars(select(AgentSession).where(AgentSession.session_id == session_id).order_by(AgentSession.created_at)))
 
-    def patch_agent_session(self, user: User, session_id: UUID, agent_session_id: UUID, *, native_session_id: str | None, status: str | None) -> AgentSession:
+    def patch_agent_session(
+        self,
+        user: User,
+        session_id: UUID,
+        agent_session_id: UUID,
+        *,
+        native_session_id: str | None | object = _PATCH_UNSET,
+        status: str | None | object = _PATCH_UNSET,
+    ) -> AgentSession:
+        has_native_update = (
+            native_session_id is not _PATCH_UNSET
+            and native_session_id is not None
+        )
+        has_status_update = status is not _PATCH_UNSET and status is not None
+        if not has_native_update and not has_status_update:
+            raise DomainError(422, "At least one updatable field must be provided")
         self.get(user, session_id)
         item = self.db.scalar(select(AgentSession).where(AgentSession.id == agent_session_id, AgentSession.session_id == session_id))
         if item is None:
             raise DomainError(404, "Agent session not found")
-        if status is not None and status not in {"active", "ended", "invalid"}:
-            raise DomainError(422, "Unsupported agent session status")
-        if native_session_id is not None:
+        if native_session_id is not _PATCH_UNSET and native_session_id is not None:
+            if not isinstance(native_session_id, str):
+                raise DomainError(422, "Agent native session ID must be a string")
             item.native_session_id = native_session_id
-        if status is not None:
+        if status is not _PATCH_UNSET and status is not None:
+            if not isinstance(status, str) or status not in {
+                "active",
+                "ended",
+                "invalid",
+            }:
+                raise DomainError(422, "Unsupported agent session status")
             item.status = status
         try:
             self.db.flush()

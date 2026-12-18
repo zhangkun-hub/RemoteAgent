@@ -1,22 +1,27 @@
-"""Local administrative CLI for RemoteAgent authentication setup.
+"""Local administrative CLI for RemoteAgent authentication and RBAC setup.
 
 This CLI is deliberately local-only: no HTTP self-registration exists, and
 passwords are entered interactively (never via CLI arguments or environment
-variables).  RBAC administration is out of scope for this stage.
+variables).  The first administrator is bootstrapped from an existing active
+user through an explicitly confirmed one-time command.
 """
 
 from __future__ import annotations
 
 import argparse
 import getpass
+from urllib.parse import urlsplit
 
 from sqlalchemy import select
 
 from backend.security.password import PasswordPolicyError, validate_password
 from backend.services.auth_service import AuthService
 from backend.services.db import transaction
+from backend.services.errors import DomainError
+from backend.settings import get_settings
 from backend.storage.database import SessionLocal
 from backend.storage.models import User
+from backend.storage.models.user import Role
 
 
 def _read_new_password() -> str:
@@ -63,6 +68,45 @@ def set_password(username: str) -> None:
         print(f"Updated password for {username!r}; existing sessions revoked")
 
 
+def _database_summary(url: str) -> str:
+    if url.startswith("sqlite:"):
+        return url
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    port = f":{parts.port}" if parts.port else ""
+    return f"{parts.scheme}://{host}{port}{parts.path}"
+
+
+def bootstrap_admin(username: str) -> None:
+    username = username.strip()
+    settings = get_settings()
+    print(f"Database: {_database_summary(settings.database_url)}")
+    with SessionLocal() as db:
+        user = db.scalar(select(User).where(User.username == username))
+        if user is None:
+            raise SystemExit("User not found; create it first with 'auth create-user'")
+        if user.role == Role.ADMIN.value:
+            raise SystemExit("User is already an administrator")
+        print(
+            f"Target user: {user.username!r} current_role={user.role} "
+            f"current_status={user.status}"
+        )
+        print("Planned change: role -> 'admin'")
+    confirmation = input(
+        f"Type the target username {username!r} to confirm: "
+    ).strip()
+    if confirmation != username:
+        raise SystemExit("Confirmation did not match; no changes made")
+
+    from backend.services.admin_service import AdminBootstrapError, bootstrap_first_admin
+
+    try:
+        bootstrap_first_admin(SessionLocal, username)
+    except (AdminBootstrapError, DomainError) as exc:
+        raise SystemExit(str(exc)) from exc
+    print(f"Promoted user {username!r} to administrator")
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="python -m backend.cli")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -73,6 +117,11 @@ def main(argv: list[str] | None = None) -> None:
     create.add_argument("--display-name", default=None)
     setp = auth_sub.add_parser("set-password", help="set a user's password")
     setp.add_argument("--username", required=True)
+    bootstrap = auth_sub.add_parser(
+        "bootstrap-admin",
+        help="promote an existing active user to the first administrator",
+    )
+    bootstrap.add_argument("--username", required=True)
 
     args = parser.parse_args(argv)
     if args.command == "auth":
@@ -80,6 +129,8 @@ def main(argv: list[str] | None = None) -> None:
             create_user(args.username, args.display_name)
         elif args.action == "set-password":
             set_password(args.username)
+        elif args.action == "bootstrap-admin":
+            bootstrap_admin(args.username)
 
 
 if __name__ == "__main__":

@@ -45,6 +45,23 @@ def test_worker_schema_migration_and_constraints():
         _migrate(engine, PREVIOUS_REVISION)
         old_time = datetime.now(UTC).replace(tzinfo=None).isoformat(sep=" ")
         with engine.begin() as connection:
+            legacy_user_id = uuid4().hex
+            connection.execute(
+                text(
+                    "INSERT INTO users "
+                    "(id, username, display_name, password_hash, status, "
+                    "created_at, updated_at) "
+                    "VALUES (:id, :username, :display_name, NULL, 'active', "
+                    ":created_at, :updated_at)"
+                ),
+                {
+                    "id": legacy_user_id,
+                    "username": "legacy-user",
+                    "display_name": "Legacy User",
+                    "created_at": old_time,
+                    "updated_at": old_time,
+                },
+            )
             connection.execute(
                 text(
                     "INSERT INTO workers "
@@ -79,14 +96,89 @@ def test_worker_schema_migration_and_constraints():
             and fk["options"].get("ondelete") == "SET NULL"
             for fk in worker_fks
         )
+        user_columns = {
+            column["name"]: column for column in inspector.get_columns("users")
+        }
+        assert user_columns["role"]["nullable"] is False
+        assert str(user_columns["role"]["default"]).strip("'") == "user"
+        role_checks = inspector.get_check_constraints("users")
+        assert any(
+            item["name"] == "ck_users_role_valid"
+            and "role" in item["sqltext"]
+            for item in role_checks
+        )
+        event_columns = {
+            column["name"]: column
+            for column in inspector.get_columns("auth_events")
+        }
+        assert event_columns["actor_user_id"]["nullable"] is True
+        assert {
+            item["name"] for item in inspector.get_indexes("auth_events")
+        } >= {"ix_auth_events_actor_user_id"}
+        assert any(
+            fk["constrained_columns"] == ["actor_user_id"]
+            and fk["referred_table"] == "users"
+            and fk["options"].get("ondelete") == "RESTRICT"
+            for fk in inspector.get_foreign_keys("auth_events")
+        )
         with engine.connect() as connection:
             legacy_instance = connection.execute(
                 text("SELECT instance_id FROM workers WHERE worker_id='legacy-worker'")
             ).scalar_one()
             assert len(legacy_instance) == 32
+            assert (
+                connection.execute(
+                    text("SELECT role FROM users WHERE username='legacy-user'")
+                ).scalar_one()
+                == "user"
+            )
+            assert (
+                connection.execute(
+                    text("SELECT COUNT(*) FROM users WHERE role='admin'")
+                ).scalar_one()
+                == 0
+            )
             assert connection.execute(text("PRAGMA foreign_keys")).scalar_one() == 1
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "f3c9a1d2e4b6"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "7d2e4b9a1c3f"
             assert not compare_metadata(MigrationContext.configure(connection), Base.metadata)
+
+        # Exercise only the RBAC migration downgrade, then upgrade again.
+        _migrate(engine, "f3c9a1d2e4b6", downgrade=True)
+        downgraded_rbac = inspect(engine)
+        assert "role" not in {
+            column["name"] for column in downgraded_rbac.get_columns("users")
+        }
+        assert "actor_user_id" not in {
+            column["name"] for column in downgraded_rbac.get_columns("auth_events")
+        }
+        assert "ix_auth_events_actor_user_id" not in {
+            item["name"] for item in downgraded_rbac.get_indexes("auth_events")
+        }
+        assert "auth_events" in downgraded_rbac.get_table_names()
+        with engine.connect() as connection:
+            assert (
+                connection.execute(
+                    text("SELECT COUNT(*) FROM users WHERE username='legacy-user'")
+                ).scalar_one()
+                == 1
+            )
+        _migrate(engine, "head")
+        with engine.connect() as connection:
+            assert (
+                connection.execute(
+                    text("SELECT role FROM users WHERE username='legacy-user'")
+                ).scalar_one()
+                == "user"
+            )
+            assert (
+                connection.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                == "7d2e4b9a1c3f"
+            )
+            assert not compare_metadata(
+                MigrationContext.configure(connection), Base.metadata
+            )
 
         # Exercise UUID/UTC ORM round-trip, nullable process data, relationships,
         # and both unique constraints against the migrated on-disk database.

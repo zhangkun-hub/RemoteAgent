@@ -109,13 +109,30 @@ class ProjectService:
             query = query.where(Project.project_type == kind)
         return list(self.db.scalars(query.order_by(Project.created_at.desc()).offset(offset).limit(limit)))
 
-    def patch(self, user: User, project_id: UUID, *, name: str | None, description: str | None) -> Project:
+    def patch(
+        self,
+        user: User,
+        project_id: UUID,
+        *,
+        changes: dict[str, object],
+    ) -> Project:
+        if not changes:
+            raise DomainError(422, "At least one updatable field must be provided")
+        unknown = set(changes) - {"name", "description"}
+        if unknown:
+            raise DomainError(422, f"Unsupported project fields: {sorted(unknown)}")
         project = self.get(user, project_id)
-        if name is not None:
+        if "name" in changes:
+            name = changes["name"]
+            if not isinstance(name, str):
+                raise DomainError(422, "Project name must be a string")
             if project.project_type == "managed":
                 self._validate_name(name)
             project.name = name
-        if description is not None:
+        if "description" in changes:
+            description = changes["description"]
+            if description is not None and not isinstance(description, str):
+                raise DomainError(422, "Project description must be a string or null")
             project.description = description
         try:
             self.db.flush()

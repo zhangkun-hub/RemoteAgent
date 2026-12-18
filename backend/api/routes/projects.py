@@ -33,7 +33,10 @@ def get_project(project_id: UUID, db: Session = Depends(get_db), user: User = De
 
 @router.patch("/{project_id}", response_model=ProjectRead)
 def patch_project(project_id: UUID, payload: ProjectPatch, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    return ProjectService(db, get_settings()).patch(user, project_id, **payload.model_dump(exclude_unset=True))
+    changes = payload.model_dump(exclude_unset=True)
+    return ProjectService(db, get_settings()).patch(
+        user, project_id, changes=changes
+    )
 
 
 @router.post("/{project_id}/deactivate", response_model=ProjectRead)

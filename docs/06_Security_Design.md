@@ -8,7 +8,8 @@ RemoteAgent 拥有对本机科研项目、CLI Agent、SSH 和网盘的访问能�
 
 - QQ：维护允许的 QQ OpenID/发送者标识白名单；消息事件签名/平台鉴权由官方 SDK/协议验证，防重放和幂等去重。不能把昵称作为唯一身份凭据。
 - Web：已实现服务端 AuthSession + HttpOnly Cookie、Argon2id 密码、CSRF Synchronizer Token、登录限速（详见第 8 节）；本机部署也应认证。
-- 管理员配置 QQ 与 Web 用户的角色和审批权限；审计授权变更。
+- 角色：已实现 `user` 与 `admin` 两种本地账户角色（详见第 9 节）。`admin` 只管理用户账户、角色、状态和登录 Session，不自动获得其他用户业务资源权限。
+- QQ 身份与 User Role 分离；后续 QQ 绑定只能映射到已有本地用户，不能通过身份 metadata 推导管理员角色。
 
 ## 3. 路径与 Agent 权限
 
@@ -60,4 +61,16 @@ $env:REMOTE_AGENT_DEVELOPMENT_AUTH_ENABLED = "false"
 $env:REMOTE_AGENT_AUTH_COOKIE_SECURE = "true"
 ```
 
-生产环境必须经 HTTPS 暴露；不得以关闭 Secure Cookie 的方式适配 HTTP。RBAC、Policy Engine、QQ 绑定与 WebSocket 认证将在后续子阶段实现。
+生产环境必须经 HTTPS 暴露；不得以关闭 Secure Cookie 的方式适配 HTTP。Policy Engine、QQ 绑定与 WebSocket 认证尚未实现。
+
+## 9. RBAC 与账户管理（3B-2-2）
+
+- **User Role**：`users.role` 为非空字符串，只允许 `user`、`admin`，默认 `user`，并由数据库 `CHECK` 约束和 Python `Role` 枚举共同限制。迁移只把历史用户回填为 `user`，不会自动创建或提升管理员。
+- **统一授权**：`get_current_auth_context()` 每次请求从数据库读取最新 `User`；`get_current_admin()` 复用该认证上下文，要求有效登录态、`status=active` 且最新 `role=admin`。未认证返回 401，已认证但不是管理员返回 403。角色降级和账户禁用在下一次请求立即生效。
+- **Admin API**：`/api/admin/users` 提供分页、用户名搜索、role/status 过滤；`/api/admin/users/{id}` 提供账户详情和资料、角色、状态修改；`/api/admin/users/{id}/sessions` 与 `/revoke-sessions` 提供登录 Session 元数据查看和批量撤销。响应不包含 `password_hash`、Token Hash、CSRF Token 或 Cookie。
+- **CSRF 与认证**：Admin GET 复用 AuthSession 和最新角色检查；PATCH/POST 还复用现有 Origin 校验、`X-CSRF-Token` 恒定时间比较。非管理员即使持有合法 CSRF Token 也返回 403。
+- **首任管理员**：先由本地 CLI 创建并设置普通用户，再运行 `python -m backend.cli auth bootstrap-admin --username <name>`。命令要求目标用户已存在且 active，显示数据库路径和目标变更预览，并要求再次输入 username 确认。事务内先取得 SQLite 写锁，再检查是否已存在任何 admin，并以 `admin_bootstrap_completed` 事件记录结果；并发执行最多一个成功。CLI 不接受密码参数。
+- **生命周期保护**：Admin API 禁止管理员修改自己的 role/status，也禁止通过该 API 撤销自己的全部 Session；自身会话继续使用 `/api/auth/sessions`。最后 active admin 检查与目标更新在同一 SQLite 写事务中执行，并发管理员操作也不能使 active admin 数量归零。禁用用户时同步撤销其 AuthSession，旧 Cookie 立即失效；不会自动取消其运行中的 Task，也不会绕过 Worker/Supervisor 状态机。
+- **结构化审计**：`AuthEvent.user_id` 继续表示事件关联的目标用户，新增可空 `actor_user_id` 表示执行管理操作的认证管理员。记录 `user_profile_updated`、`user_role_changed`、`user_status_changed`、`admin_sessions_revoked`、`admin_user_sessions_viewed` 和 `admin_bootstrap_completed`；管理员操作同时记录 actor 与 subject。CLI bootstrap 没有已认证用户作为 actor，因此 `actor_user_id` 为空，并在 `detail_json` 中记录 `via=cli`。事件不记录密码、哈希、Session Token、CSRF Token、Cookie 或 API Key。
+- **业务资源边界**：Project、SessionRecord、Task、Approval、TaskEvent 和 AgentSession 继续只按 owner 过滤。`admin` 访问其他用户的普通业务 API 仍返回 404；不能通过 query、path 或 body 中的 `user_id` 绕过。
+- **未实现范围**：本阶段没有公开注册、管理员 HTTP 创建/删除用户、密码代改、Impersonation、RBAC Policy Engine、风险分级或自动免审批。Task 当前仍由普通业务 API 保守地要求人工审批。

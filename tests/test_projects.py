@@ -107,7 +107,11 @@ def test_database_flush_failure_cleans_only_new_empty_directory(db, user, settin
 
 def test_list_patch_and_soft_deactivate(db, user, settings, project):
     service = ProjectService(db, settings)
-    item = service.patch(user, project.id, name="Renamed", description="changed")
+    item = service.patch(
+        user,
+        project.id,
+        changes={"name": "Renamed", "description": "changed"},
+    )
     assert item.name == "Renamed"
     assert service.list(user, offset=0, limit=10, name="name", project_type="existing") == [item]
     assert service.deactivate(user, item.id).status == "archived"

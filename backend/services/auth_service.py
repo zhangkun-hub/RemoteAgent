@@ -182,6 +182,7 @@ class AuthService:
         session: AuthSession,
         *,
         event_type: str = "logout",
+        actor_user_id: UUID | None = None,
         ip_address: str | None = None,
         user_agent: str | None = None,
         detail: dict | None = None,
@@ -193,7 +194,14 @@ class AuthService:
                 .where(AuthSession.id == session.id, AuthSession.revoked_at.is_(None))
                 .values(revoked_at=now)
             )
-            self._add_event(event_type, session.user_id, ip_address, user_agent, detail)
+            self._add_event(
+                event_type,
+                session.user_id,
+                ip_address,
+                user_agent,
+                detail,
+                actor_user_id=actor_user_id,
+            )
             self.db.flush()
 
     def revoke_all_sessions(
@@ -201,9 +209,11 @@ class AuthService:
         user_id: UUID,
         *,
         event_type: str = "sessions_revoked",
+        actor_user_id: UUID | None = None,
         ip_address: str | None = None,
         user_agent: str | None = None,
         detail: dict | None = None,
+        record_when_empty: bool = False,
     ) -> int:
         now = utc_now()
         with transaction(self.db):
@@ -212,16 +222,18 @@ class AuthService:
                 .where(AuthSession.user_id == user_id, AuthSession.revoked_at.is_(None))
                 .values(revoked_at=now)
             )
-            if result.rowcount:
+            revoked_count = int(result.rowcount or 0)
+            if revoked_count or record_when_empty:
                 self._add_event(
                     event_type,
                     user_id,
                     ip_address,
                     user_agent,
-                    {"count": result.rowcount, **(detail or {})},
+                    {"revoked_count": revoked_count, **(detail or {})},
+                    actor_user_id=actor_user_id,
                 )
             self.db.flush()
-            return int(result.rowcount or 0)
+            return revoked_count
 
     def list_sessions(self, user: User) -> list[AuthSession]:
         now = utc_now()
@@ -258,12 +270,20 @@ class AuthService:
         event_type: str,
         *,
         user_id: UUID | None = None,
+        actor_user_id: UUID | None = None,
         ip_address: str | None = None,
         user_agent: str | None = None,
         detail: dict | None = None,
     ) -> None:
         with transaction(self.db):
-            self._add_event(event_type, user_id, ip_address, user_agent, detail)
+            self._add_event(
+                event_type,
+                user_id,
+                ip_address,
+                user_agent,
+                detail,
+                actor_user_id=actor_user_id,
+            )
             self.db.flush()
 
     def _add_event(
@@ -273,10 +293,13 @@ class AuthService:
         ip_address: str | None,
         user_agent: str | None,
         detail: dict | None,
+        *,
+        actor_user_id: UUID | None = None,
     ) -> None:
         self.db.add(
             AuthEvent(
                 user_id=user_id,
+                actor_user_id=actor_user_id,
                 event_type=event_type,
                 ip_address=_truncate(ip_address, 64),
                 user_agent=_truncate(user_agent, 512),
