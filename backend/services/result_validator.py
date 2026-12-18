@@ -13,6 +13,8 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
+from backend.services.project_file_access import FileSystemAccessError, validate_relative_path
+
 VALIDATOR_VERSION = "r5-1"
 
 MAX_RULES = 20
@@ -26,6 +28,7 @@ _SPEC_KEYS = {"version", "mode", "rules"}
 _TEXT_RULE_TYPES = {"contains", "not_contains", "equals"}
 _TEXT_RULE_KEYS = {"id", "type", "value", "case_sensitive", "normalize_whitespace"}
 _JSON_RULE_KEYS = {"id", "type", "required_fields", "expected_values", "allow_extra_fields"}
+_FILE_RULE_KEYS = {"id", "type", "path"}
 
 
 class ValidationError(ValueError):
@@ -35,7 +38,7 @@ class ValidationError(ValueError):
 @dataclass(frozen=True)
 class RuleResult:
     id: str
-    status: str  # passed | failed
+    status: str  # passed | failed | error
     reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -143,6 +146,7 @@ class ResultValidator:
         *,
         final_answer: str | None,
         final_answer_truncated: bool = False,
+        filesystem: Any | None = None,
     ) -> ValidationReport:
         try:
             rules = self._parse_spec(spec)
@@ -178,13 +182,24 @@ class ResultValidator:
             )
 
         digest = hashlib.sha256(final_answer.encode("utf-8")).hexdigest()
-        rule_results = [self._eval_rule(rule, final_answer) for rule in rules]
-        overall = "passed" if all(rule.status == "passed" for rule in rule_results) else "failed"
+        rule_results = [
+            self._eval_rule(rule, final_answer, filesystem=filesystem) for rule in rules
+        ]
+        if any(rule.status == "error" for rule in rule_results):
+            overall = "error"
+            error_code = "file_error"
+        elif all(rule.status == "passed" for rule in rule_results):
+            overall = "passed"
+            error_code = None
+        else:
+            overall = "failed"
+            error_code = None
         return ValidationReport(
             status=overall,
             validator_version=VALIDATOR_VERSION,
             rule_results=rule_results,
             answer_digest=f"sha256:{digest}",
+            error_code=error_code,
         )
 
     @staticmethod
@@ -228,6 +243,13 @@ class ResultValidator:
                 parsed.append(ResultValidator._parse_text_rule(rule, rule_type))
             elif rule_type == "json":
                 parsed.append(ResultValidator._parse_json_rule(rule))
+            elif rule_type == "file_exists":
+                parsed.append(ResultValidator._parse_file_rule(rule, rule_type))
+            elif rule_type == "file_absent":
+                raise ValidationError(
+                    "rule type 'file_absent' is not supported because its path-safety "
+                    "semantics cannot be guaranteed against concurrent directory replacement"
+                )
             elif rule_type == "regex":
                 raise ValidationError(
                     "rule type 'regex' is not supported in this validator version"
@@ -283,12 +305,30 @@ class ResultValidator:
         }
 
     @staticmethod
-    def _eval_rule(rule: dict[str, Any], answer: str) -> RuleResult:
+    def _parse_file_rule(rule: dict[str, Any], rule_type: str) -> dict[str, Any]:
+        unknown = set(rule) - _FILE_RULE_KEYS
+        if unknown:
+            raise ValidationError(f"unknown file rule keys: {sorted(unknown)}")
+        path = rule.get("path")
+        if not isinstance(path, str) or not path:
+            raise ValidationError("file rule path must be a non-empty string")
+        try:
+            validate_relative_path(path)
+        except ValueError as exc:
+            raise ValidationError(f"invalid file path: {exc}") from exc
+        return {"id": rule["id"], "type": rule_type, "path": path}
+
+    @staticmethod
+    def _eval_rule(
+        rule: dict[str, Any], answer: str, *, filesystem: Any | None = None
+    ) -> RuleResult:
         rule_id = rule["id"]
         rule_type = rule["type"]
         if rule_type in _TEXT_RULE_TYPES:
             return ResultValidator._eval_text_rule(rule, answer)
-        return ResultValidator._eval_json_rule(rule, answer)
+        if rule_type == "json":
+            return ResultValidator._eval_json_rule(rule, answer)
+        return ResultValidator._eval_file_rule(rule, filesystem)
 
     @staticmethod
     def _eval_text_rule(rule: dict[str, Any], answer: str) -> RuleResult:
@@ -375,3 +415,26 @@ class ResultValidator:
                     reason=f"unexpected fields: {', '.join(sorted(extra))}",
                 )
         return RuleResult(id=rule_id, status="passed")
+
+    @staticmethod
+    def _eval_file_rule(rule: dict[str, Any], filesystem: Any | None) -> RuleResult:
+        rule_id = rule["id"]
+        rule_type = rule["type"]
+        path = rule["path"]
+        if filesystem is None:
+            return RuleResult(
+                id=rule_id,
+                status="error",
+                reason="file validation requires a filesystem context",
+            )
+        try:
+            if rule_type == "file_exists":
+                exists = filesystem.file_exists(path)
+                return RuleResult(
+                    id=rule_id,
+                    status="passed" if exists else "failed",
+                    reason=None if exists else "required file does not exist",
+                )
+        except FileSystemAccessError as exc:
+            return RuleResult(id=rule_id, status="error", reason=str(exc))
+        return RuleResult(id=rule_id, status="error", reason="unsupported file rule")

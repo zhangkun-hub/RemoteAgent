@@ -811,6 +811,35 @@ def test_invalid_persisted_spec_fails_closed(file_store):
     assert report[-1].metadata_json["error_code"] == "spec_invalid"
 
 
+def test_persisted_file_absent_spec_fails_closed(file_store):
+    _engine, factory = file_store
+    task_id, *_ = add_task(factory)
+    with factory() as db:
+        task = db.get(Task, task_id)
+        append_event(
+            db,
+            task,
+            "task.validation_spec",
+            metadata={
+                "version": 1,
+                "mode": "all",
+                "rules": [{"id": "f", "type": "file_absent", "path": "tmp.txt"}],
+            },
+        )
+        db.commit()
+    worker = make_worker(
+        factory,
+        f"persisted-file-absent-{uuid4().hex}",
+        adapter=FixedAdapter(AdapterResult(True, "done", exit_code=0, final_answer="x")),
+    )
+    assert run_once_with(worker) is True
+    with factory() as db:
+        assert db.get(Task, task_id).status == "failed"
+    report = task_events(factory, task_id, "task.validation_report")
+    assert report[-1].metadata_json["validation_status"] == "error"
+    assert report[-1].metadata_json["error_code"] == "spec_invalid"
+
+
 def test_manual_review_blocks_pending_finalization(file_store):
     _engine, factory = file_store
     worker_id = f"mr-pending-{uuid4().hex}"
@@ -879,3 +908,53 @@ def test_wrong_execution_identity_blocks_pending(file_store):
     assert worker._pending_finalization is not None
     with factory() as db:
         assert db.get(Task, task_id).status == "running"
+
+
+def test_file_rule_worker_integration(file_store, tmp_path):
+    _engine, factory = file_store
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "report.txt").write_text("x", encoding="utf-8")
+    spec = normalized_spec([{"id": "f", "type": "file_exists", "path": "report.txt"}])
+    task_id, *_ = add_task(factory, spec=spec)
+    with factory() as db:
+        task = db.get(Task, task_id)
+        project = db.get(Project, task.project_id)
+        project.root_path = str(root)
+        db.commit()
+
+    worker = make_worker(
+        factory,
+        f"file-rule-{uuid4().hex}",
+        adapter=FixedAdapter(AdapterResult(True, "done", exit_code=0, final_answer="x")),
+    )
+    assert run_once_with(worker) is True
+    with factory() as db:
+        assert db.get(Task, task_id).status == "succeeded"
+    report = task_events(factory, task_id, "task.validation_report")
+    assert report[-1].metadata_json["validation_status"] == "passed"
+
+
+def test_file_rule_failure_fails_task(file_store, tmp_path):
+    _engine, factory = file_store
+    root = tmp_path / "project"
+    root.mkdir()
+    spec = normalized_spec([{"id": "f", "type": "file_exists", "path": "missing.txt"}])
+    task_id, *_ = add_task(factory, spec=spec)
+    with factory() as db:
+        task = db.get(Task, task_id)
+        project = db.get(Project, task.project_id)
+        project.root_path = str(root)
+        db.commit()
+
+    worker = make_worker(
+        factory,
+        f"file-rule-fail-{uuid4().hex}",
+        adapter=FixedAdapter(AdapterResult(True, "done", exit_code=0, final_answer="x")),
+    )
+    assert run_once_with(worker) is True
+    with factory() as db:
+        assert db.get(Task, task_id).status == "failed"
+    report = task_events(factory, task_id, "task.validation_report")
+    assert report[-1].metadata_json["validation_status"] == "failed"
+    assert report[-1].metadata_json["rule_results"][0]["reason"] == "required file does not exist"

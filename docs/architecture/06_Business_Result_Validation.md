@@ -61,10 +61,30 @@ The JSON rule requires a top-level JSON object. Duplicate object keys, `NaN`,
 `Infinity`, and `-Infinity` are rejected. Nested depth, input length, rule
 count, and rule value length are bounded.
 
+### Supported file rules
+
+```json
+{"id": "report_exists", "type": "file_exists", "path": "output/report.txt"}
+```
+
+- `file_exists` passes when the path is an existing regular file inside the
+  Task's Project Root.
+- `path` must be a relative path inside the Project Root. Absolute paths,
+  drive-relative paths, UNC/device paths, `..`, alternate data streams,
+  reserved device names, trailing dots/spaces, and empty components are
+  rejected at Task creation time.
+- Project Root ancestors, intermediate components, and the final target are
+  checked for symbolic links, junctions, and other reparse points. The opened
+  file is verified by handle against the Project Root, so a file whose final
+  path is outside the Project Root is never reported as existing.
+
 ### Not supported
 
 - `regex` is explicitly rejected in this version.
-- File-system validation and arbitrary command execution are not supported.
+- `file_absent` is temporarily rejected because its path-safety semantics
+  cannot be guaranteed against concurrent directory replacement.
+- Reading file contents, glob matching, and arbitrary command execution are
+  not supported.
 
 ## 3. Validation lifecycle
 
@@ -80,8 +100,9 @@ Worker claims task
   -> Task terminal state + Worker ownership release (single transaction)
 ```
 
-`ResultValidator` is pure in-memory work: it has no database, filesystem,
-process, or network access and never invokes an LLM.
+`ResultValidator` is pure in-memory work for text and JSON rules. File rules
+receive a confined `FileSystemContext` from the Worker; the validator itself
+has no database, process, or network access and never invokes an LLM.
 
 ## 4. Persisted events
 
@@ -132,8 +153,9 @@ The complete final answer is never persisted; only a SHA-256 digest is stored.
 | `error` | `failed` |
 | no validation requested | legacy behavior, no `validation_report` event |
 
-`error_code` values: `spec_invalid` for an invalid persisted spec, and
-`validator_error` for an unexpected validator failure.
+`error_code` values: `spec_invalid` for an invalid persisted spec,
+`validator_error` for an unexpected validator failure, and `file_error` for a
+file-rule safety or infrastructure error.
 
 ## 6. Querying results
 
@@ -160,6 +182,11 @@ structured validation data; the complete final answer is never returned.
 
 - The complete `final_answer` is not persisted and cannot be recovered after
   the Worker process exits.
-- `regex`, file validation, and command validation are not implemented.
+- `regex`, file content validation, and command validation are not implemented.
+- `file_exists` rejects any object whose final handle path is outside the
+  Project Root and never reads file contents. Under an adversarial concurrent
+  directory mutation it may still open and query metadata for a project-external
+  object before rejecting it; this residual metadata-level access is not yet
+  eliminated.
 - The Claude Code Adapter is not yet implemented; validation is independent of
   any specific Agent Adapter.

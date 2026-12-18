@@ -187,6 +187,26 @@ def test_task_create_rejects_invalid_validation_before_write(db, user, project, 
     assert after == before
 
 
+def test_task_create_rejects_file_absent_validation(db, user, project, remote_session):
+    with pytest.raises(DomainError) as error:
+        TaskService(db).create(
+            user,
+            project_id=project.id,
+            session_id=remote_session.id,
+            agent_type="codex",
+            task_type="agent_task",
+            description="Inspect",
+            priority=5,
+            timeout_seconds=60,
+            validation={
+                "version": 1,
+                "mode": "all",
+                "rules": [{"id": "f", "type": "file_absent", "path": "tmp.txt"}],
+            },
+        )
+    assert error.value.status_code == 422
+
+
 def test_task_create_rejects_spec_altered_by_redaction(db, user, project, remote_session):
     spec = {
         "version": 1,

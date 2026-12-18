@@ -23,6 +23,7 @@ from backend.process.supervisor import ProcessSupervisor
 from backend.security.redaction import redact_text
 from backend.services.db import transaction
 from backend.services.errors import DomainError
+from backend.services.project_file_access import FileSystemAccessError, FileSystemContext
 from backend.services.result_validator import (
     VALIDATOR_VERSION,
     ResultValidator,
@@ -31,7 +32,7 @@ from backend.services.result_validator import (
 )
 from backend.services.task_state_machine import TaskStateMachine, append_event
 from backend.settings import Settings
-from backend.storage.models import Task, TaskEvent, Worker as WorkerRecord
+from backend.storage.models import Project, Task, TaskEvent, Worker as WorkerRecord
 from backend.storage.models.base import utc_now
 from backend.workers.scheduler import ExecutionClaim, Scheduler
 
@@ -399,6 +400,37 @@ class Worker:
         except ValidationError as exc:
             raise ValidationSpecInvalid(f"invalid persisted validation spec: {exc}") from exc
 
+    def _load_project_root(self, task_id: UUID) -> str:
+        """Load the Task's Project Root from trusted Project data."""
+        try:
+            with self.session_factory() as db:
+                task = db.get(Task, task_id)
+                if task is None:
+                    raise ValidationSpecStorageUnavailable(
+                        "task not found while loading project root"
+                    )
+                project = db.get(Project, task.project_id)
+                if project is None or not project.root_path:
+                    raise ValidationSpecStorageUnavailable(
+                        "project not found while loading project root"
+                    )
+                return project.root_path
+        except ValidationSpecStorageError:
+            raise
+        except OperationalError as exc:
+            if self._is_transient_db_error(exc):
+                raise ValidationSpecStorageTransient(
+                    "database busy while reading project root"
+                ) from exc
+            raise ValidationSpecStorageUnavailable(
+                "database error while reading project root"
+            ) from exc
+        except Exception as exc:
+            logger.exception("Could not read project root for validation task_id=%s", task_id)
+            raise ValidationSpecStorageUnavailable(
+                "could not read the project root"
+            ) from exc
+
     def _recover_owned_task(self) -> bool:
         """Fail-closed recovery for a task whose adapter context was lost.
 
@@ -761,11 +793,13 @@ class Worker:
             return "succeeded", "task.succeeded", result.error_message
         if report.status == "passed":
             return "succeeded", "task.succeeded", None
-        failed_rules = [rule for rule in report.rule_results if rule.status == "failed"]
+        problem_rules = [
+            rule for rule in report.rule_results if rule.status in {"failed", "error"}
+        ]
         error_message = report.reason
-        if not error_message and failed_rules:
-            error_message = failed_rules[0].reason or (
-                f"validation rule {failed_rules[0].id} failed"
+        if not error_message and problem_rules:
+            error_message = problem_rules[0].reason or (
+                f"validation rule {problem_rules[0].id} failed"
             )
         if not error_message:
             error_message = "Business validation failed"
@@ -875,24 +909,7 @@ class Worker:
                 if spec is None:
                     pending.report = None
                 else:
-                    try:
-                        pending.report = self.result_validator.validate(
-                            spec,
-                            final_answer=pending.result.final_answer,
-                            final_answer_truncated=pending.result.final_answer_truncated,
-                        )
-                    except Exception:
-                        logger.exception(
-                            "ResultValidator raised unexpectedly task_id=%s",
-                            pending.claim.task_id,
-                        )
-                        pending.report = ValidationReport(
-                            status="error",
-                            validator_version=VALIDATOR_VERSION,
-                            rule_results=[],
-                            reason="business validation failed due to an internal error",
-                            error_code="validator_error",
-                        )
+                    pending.report = self._run_validation(pending, spec)
             pending.validation_resolved = True
 
         status, event_type, error_message = self._finalization_plan(
@@ -910,6 +927,47 @@ class Worker:
             execution_result=pending.result,
             validation_report=pending.report,
         )
+
+    def _run_validation(
+        self, pending: PendingFinalization, spec: dict
+    ) -> ValidationReport:
+        filesystem = None
+        if any(
+            rule.get("type") == "file_exists"
+            for rule in spec.get("rules", [])
+        ):
+            try:
+                project_root = self._load_project_root(pending.claim.task_id)
+                filesystem = FileSystemContext(project_root)
+            except ValidationSpecStorageError:
+                raise
+            except FileSystemAccessError as exc:
+                return ValidationReport(
+                    status="error",
+                    validator_version=VALIDATOR_VERSION,
+                    rule_results=[],
+                    reason=str(exc),
+                    error_code="file_error",
+                )
+        try:
+            return self.result_validator.validate(
+                spec,
+                final_answer=pending.result.final_answer,
+                final_answer_truncated=pending.result.final_answer_truncated,
+                filesystem=filesystem,
+            )
+        except Exception:
+            logger.exception(
+                "ResultValidator raised unexpectedly task_id=%s",
+                pending.claim.task_id,
+            )
+            return ValidationReport(
+                status="error",
+                validator_version=VALIDATOR_VERSION,
+                rule_results=[],
+                reason="business validation failed due to an internal error",
+                error_code="validator_error",
+            )
 
     def _finalization_already_committed(self, pending: PendingFinalization) -> bool:
         """True when the same Execution has already been finalized idempotently."""
