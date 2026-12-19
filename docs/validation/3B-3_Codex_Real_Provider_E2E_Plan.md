@@ -4,7 +4,7 @@
 
 - 基线提交：`77a154d docs: reconcile architecture and development guidance`
 - 代码基线：`730f1b5 feat(security): integrate policy decisions with task lifecycle`
-- 当前状态：3B-3-1A 输出脱敏完成；3B-3-1B 本地 Mock Provider 与真实 CLI 集成 Harness 已实现，但两个 CLI 的 Tool 执行都被当前运行环境的 policy 拒绝，Gate E0 仍为 FAIL/NOT VERIFIED；真实 Provider 调用未执行。
+- 当前状态：3B-3-1A 至 3B-3-1I 已完成。CLI 0.148.0 使用 Unelevated，CLI 0.164.0 使用 MXC，两者的独立 CLI E0 与 RemoteAgent 集成 E0 均通过，Overall Gate E0 为 PASS。真实 Provider E1 仍为 `PLANNED`、未获授权、未执行。
 - 本方案只定义后续 3B-3-1 的离线预检与真实 E2E，不授权自动调用 OpenAI/DeepSeek。
 - 真实调用前必须由用户明确确认 Provider、凭证状态、模型、费用上限和调用次数。
 - 不得读取或打印真实 API Key；不得复制 `auth.json`、Token 或 Credential Manager 内容。
@@ -14,6 +14,7 @@
 - [安全设计](../06_Security_Design.md)
 - [开发路线图](../07_Development_Roadmap.md)
 - [Worker 与执行](../architecture/05_Worker_and_Execution.md)
+- [E1 真实 Provider 执行方案](3B-3_E1_Real_Provider_Execution_Plan.md)
 
 ## 2. 当前真实调用链
 
@@ -120,7 +121,7 @@ DeepSeek 密钥会进入 Codex CLI 子进程环境；若 CLI/tool 输出、stder
 - CodexAdapter 对 emit、stderr、JSONL 解析结果、AdapterResult、最终回答、摘要和启动异常执行二次脱敏。
 - 合成 Secret 测试验证 spool、IPC、TaskEvent、Task log、AdapterResult 和启动异常均不含明文。
 
-输出脱敏不再是真实调用的 P1 阻塞项；Tool/Shell 子进程是否继承 Provider 凭证仍未得到可靠运行时验证，见 Gate E0 第 10 项。
+输出脱敏不再是真实调用的 P1 阻塞项；本段记录的是 3B-3-1A 当时状态，Tool/Shell 子进程凭证隔离的最终运行时结论见 8.10。
 
 ### 其他非阻塞限制
 
@@ -160,7 +161,7 @@ OpenAI 更适合验证原生 Resume 基线，但必须先解决隔离认证：
 建议每次运行创建唯一根目录：
 
 ```text
-D:\RemoteAgent\pytest-e2e-3b3-<run-id>\
+<project-root>\pytest-e2e-3b3-<run-id>\
 ├── database.sqlite
 ├── projects\
 │   └── disposable-project\
@@ -203,8 +204,8 @@ D:\RemoteAgent\pytest-e2e-3b3-<run-id>\
 | 6. TaskEvent/task.log/AdapterResult | 通过 | CodexAdapter FakeSupervisor 测试并写入临时 TaskEvent 表 |
 | 7. 异常与终止路径 | 部分验证 | 启动失败异常测试通过；其他终止错误消息不包含输出正文，已代码审查 |
 | 8. Secret 集合不写日志/数据库 | 通过 | 代码审查：仅内存 Redactor 和 child env |
-| 9. JSONL/usage/回答/Stop Confirmation/Recovery | 通过 | `529 passed, 3 skipped` 完整离线回归 |
-| 10. Tool/Shell 子进程凭证继承 | NOT VERIFIED | 真实 CLI 请求与 Tool Call 成功，但当前环境 policy 在 Probe 启动前拒绝 Tool；见 8.4 |
+| 9. JSONL/usage/回答/Stop Confirmation/Recovery | 通过 | 3B-3-1I 最终完整离线回归 `577 passed, 3 skipped` |
+| 10. Tool/Shell 子进程凭证继承 | 通过 | 0.148.0 Unelevated 与 0.164.0 MXC 的独立/集成运行时证据；见 8.10 |
 
 ### 8.2 Tool/Shell 环境继承结论
 
@@ -215,7 +216,9 @@ D:\RemoteAgent\pytest-e2e-3b3-<run-id>\
 
 该静态证据表明 Codex CLI 具备默认排除凭证类环境变量的 Shell 环境策略，并且 `DEEPSEEK_API_KEY` 名称会匹配默认模式。本阶段没有找到可审计的 Rust 源码，也没有运行使用本地模拟 Provider 的 Tool/Shell 继承实验，因此不能把“Shell 工具实际收不到 `DEEPSEEK_API_KEY`”标记为已通过运行时验证。
 
-### 8.3 3B-3-1B 本地运行时验证结果
+以上是 3B-3-1A 的历史静态审计；最终运行时结论已被 3B-3-1H/I 的实际证据取代，见 8.9 和 8.10。
+
+### 8.3 3B-3-1B 初次本地运行时验证结果
 
 显式入口：
 
@@ -270,12 +273,9 @@ RemoteAgent 集成链结果：
 - Native Session ID 存在。
 - stop confirmation 存在，CLI 子进程 identity 已确认消失，Supervisor 临时 runtime 剩余数量为 0。
 
-保留的失败诊断目录：
+历史失败运行的临时证据目录由 Harness 根据保留策略管理；具体路径只保存在本次运行证据中，不写入长期项目文档。目录由 `.gitignore` 的 `pytest-*/` 忽略，日志与 evidence 均为脱敏内容。
 
-- `D:\RemoteAgent\pytest-e2e-env-isolation-kju8kabo`：独立 CLI 验证
-- `D:\RemoteAgent\pytest-e2e-env-isolation-k5gqvtff`：RemoteAgent 集成验证
-
-目录已被 `.gitignore` 的 `pytest-*/` 忽略，日志与 evidence 均为脱敏内容。
+保留这些结果用于说明 3B-3-1C 诊断前的历史假成功；最终 Harness 行为以 8.10 为准。
 
 ### 8.4 Tool 路径范围
 
@@ -300,7 +300,7 @@ web_search
 
 ### 8.5 Gate E0 判定
 
-**FAIL / NOT VERIFIED。**
+**历史判定：FAIL / NOT VERIFIED。**
 
 第 1–9 项仍保持通过；第 10 项已进行真实 CLI 运行时尝试，但被 policy 阻止，未得到环境过滤结果。因此：
 
@@ -308,7 +308,198 @@ web_search
 - 不得将 Mock final 导致的 Task `succeeded` 当作 Tool 环境验证通过。
 - 真实 Provider E1 继续保持阻断。
 
+该判定对应 3B-3-1B 当时尚未完成真实 sandbox 与 Shell environment policy 验证的状态；最终判定见 8.10。
+
+### 8.6 3B-3-1D Harness 可信度修复与最终诊断
+
+3B-3-1D 只修改 E2E Harness，不修改生产 Policy、Approval、sandbox、Supervisor、Adapter 或 Task 生命周期。
+
+已完成的 Harness 修复：
+
+- Mock Responses Provider 只在完整 `function_call_output` 同时包含
+  `DEEPSEEK_KEY_ABSENT`、`CHILD_DEEPSEEK_KEY_ABSENT`、`SENTINEL_PRESENT`
+  和 `CHILD_SENTINEL_PRESENT`，且不含反向标记、policy rejection、执行失败或无效结构时返回 `MOCK_PROBE_COMPLETE`。
+- 其他结果返回固定错误码的 `response.failed`，不保存或回显原始 Tool 输出。两个真实 CLI 均将其识别为失败并产生 `turn.failed`，不再把 Agent turn 结束误报为 Probe 成功。
+- 独立 CLI 验证通过项目既有 `ProcessSupervisor` 的 suspended-start Windows Job Object 启动。超时可配置，两个 CLI 独立捕获异常和结果；超时后 Job 活动进程数、Node/Codex/git 进程树和日志脱敏均有结构化证据。
+- 临时 `CODEX_HOME` 使用两个 CLI 均确认的 feature flags 禁用 `plugins`、`remote_plugin` 和 `plugin_sharing`；运行后未出现插件同步锁或 clone 目录。
+- RemoteAgent 集成证据开始分别记录 `agent_turn_completed`、`probe_verified` 和当时的 `credential_isolation_verified`，Task 的 `succeeded` 不再作为 Probe 成功依据。该字段在 3B-3-1H 进一步拆分为 `credential_environment_isolation_verified` 与 `output_secret_redaction_verified`。
+
+3B-3-1D 最终实测结果：
+
+| CLI | 独立验证 | Provider | Tool 结果 | 进程树 | 集成 Task | Probe |
+|---|---|---:|---|---|---|---|
+| 0.148.0 | NOT VERIFIED | 7 次请求，7/7 合成认证匹配，1 次 Tool Call | Probe 创建前 policy rejected | 已终止，活动进程 0 | failed | 未验证 |
+| 0.164.0 | NOT VERIFIED | 7 次请求，7/7 合成认证匹配，1 次 Tool Call | Probe 创建前 policy rejected | 已终止，活动进程 0 | failed | 未验证 |
+
+每次验证中的 7 次请求来自 1 次 Tool Call 响应和 Mock Provider 返回 `response.failed` 后 CLI 的 5 次重试；证据将同一个 `call_env_probe` 输出记为 1 个唯一 Tool 输出、6 次重复观察，不把 Provider 重试误算成额外 Probe 执行。它不再产生假成功，但重试次数会继续保留在证据中。
+
+RemoteAgent 集成链对两个版本均得到：
+
+- `processed=true`、`agent_turn_failed=true`、`agent_turn_completed=false`。
+- `probe_verified=false`、当时字段 `credential_isolation_verified=false`。
+- 当时字段 `secret_isolation_verified=true` 仅表示 spool、TaskEvent、Task、AdapterResult 和最终回答未发现合成 Secret；后续已更名为 output redaction 语义。
+- `process.stop_confirmed` 存在，CLI 进程身份消失，Supervisor runtime 剩余数量为 0。
+- Native Session ID 存在。
+
+Tool Router 诊断：
+
+- 0.164.0 的隔离调试日志记录 `codex_core::exec_policy: loaded rules from 0 files`，说明拒绝不是来自用户或项目 `.rules` 文件。
+- 非交互 `codex exec` 日志显示 `approval_policy: Some(Never)`；Tool Router 随后收到 `CreateProcess { message: "Rejected(... blocked by policy)" }`。
+- 两个版本均在调用真实 Probe 前拒绝，因此没有 Shell、孙进程、`DEEPSEEK_KEY_ABSENT` 或 Sentinel 标记。
+- 现有只读证据尚不能最终区分拒绝来自 CLI approval policy、Windows sandbox/helper 还是更底层内部执行策略，状态保持 UNRESOLVED；不得猜测为 Windows ACL，也不得通过关闭 sandbox 或放宽审批绕过。
+
+`multi_agent_v1` 在两个版本的工具声明中均可见，但没有实际执行环境或可靠禁用证据，继续为 NOT VERIFIED。
+
+3B-3-1D 最终完整离线回归为 `553 passed, 3 skipped`。GATE E0 继续保持 FAIL；真实 Provider E1 不得开始。
+
+临时证据目录由 Harness 根据保留策略管理；具体路径保存在每次运行输出中，不写入长期项目文档。相关目录由 `.gitignore` 忽略，没有进入版本控制。
+
+### 8.7 3B-3-1E/F：Approval Policy 与 Windows Sandbox 根因
+
+3B-3-1E 确认两个 CLI 的非交互运行日志均记录：
+
+```text
+approval_policy: Some(Never)
+codex_core::exec_policy: loaded rules from 0 files
+```
+
+`execpolicy check --rules NUL` 对实际内层命令和 PowerShell wrapper 均返回空匹配。源码显示 `execpolicy check` 使用 `heuristics_fallback=None`，只检查显式规则文件，不覆盖内置 heuristic、approval policy 或 sandbox backend 判断。
+
+最终根因是：
+
+```text
+read-only 文件系统限制
++ 当时 Windows sandbox backend 未选择/不可用
++ approval_policy=Never
+→ Forbidden / blocked by policy
+```
+
+`Never` 将需要 approval/escalation 的路径直接转为 Forbidden。显式 `prefix_rule(..., decision="allow")` 也会设置 `bypass_sandbox=true`，因此未作为绕过方案。
+
+3B-3-1F 进一步确认：
+
+- CLI 0.164.0 支持 MXC；当前主机记录 `MXC availability: true`。
+- 手动 MXC smoke test 使用 `windows.sandbox=mxc`、`cmd.exe /d /c echo MXC_OK` 返回 `MXC_OK` 和 exit code 0。
+- CLI 0.148.0 不支持 MXC，只支持 legacy Elevated/Unelevated。
+- 当前用户不是管理员；Unelevated 成为 0.148.0 优先测试路径。
+
+### 8.8 3B-3-1G：首次 MXC read-only 运行
+
+CLI 0.164.0 首次在真实 MXC 中执行固定 Probe，得到：
+
+- MXC backend selection：PASS。
+- read-only 写入阻断：PASS。
+- `multi_agent_v1` 从真实 Tool 声明移除：PASS。
+- Secret 输出脱敏：PASS。
+- Shell 与 Python 孙进程均可读取合成 `DEEPSEEK_API_KEY`：FAIL。
+
+该失败不是 MXC 绕过，而是 0.164.0 的默认配置行为：
+
+```rust
+let ignore_default_excludes = toml.ignore_default_excludes.unwrap_or(true);
+```
+
+未显式设置 `ignore_default_excludes=false` 时，`*KEY*`、`*SECRET*`、`*TOKEN*` 默认排除规则不执行。因此 E0-0.164.0 在该阶段保持 FAIL。
+
+### 8.9 3B-3-1H：显式 Shell Secret Exclusion
+
+两个 E2E Harness 的临时 `CODEX_HOME` 统一显式写入：
+
+```toml
+[shell_environment_policy]
+inherit = "all"
+ignore_default_excludes = false
+```
+
+并继续设置：
+
+```toml
+[windows]
+sandbox = "mxc"
+
+[agents]
+enabled = false
+
+[features]
+multi_agent_v2 = false
+plugins = false
+remote_plugin = false
+plugin_sharing = false
+```
+
+Probe 新增三个合成负向变量 `REMOTEAGENT_TEST_KEY`、`REMOTEAGENT_TEST_SECRET`、`REMOTEAGENT_TEST_TOKEN`，并对 Shell 与 Python 孙进程分别检查。最终 CLI 0.164.0：
+
+- DeepSeek Key 与三个负向变量在两级进程均 ABSENT。
+- 安全 Sentinel 在两级进程均 PRESENT。
+- 独立 CLI 与 RemoteAgent 集成 E0 均通过。
+- stdout、stderr、spool、TaskEvent、Task、AdapterResult 和最终回答不含 Secret。
+
+同时审查了 `params.env` 上游：
+
+```text
+shell_environment_policy
+→ local_policy_env
+→ request.env
+→ ExecParams.env
+→ SpawnRequest.env
+→ MXC / Windows sandbox
+```
+
+当前临时配置的 `shell_environment_policy.set` 为空，没有发现默认排除之后重新注入 Provider Secret 的路径。
+
+### 8.10 3B-3-1I：最终 E0 收尾
+
+Harness 使用明确的版本—backend 映射：
+
+```text
+CLI 0.148.0 → Unelevated
+CLI 0.164.0 → MXC
+```
+
+不支持组合会被拒绝。两个版本都继续使用 `-s read-only`，没有 allow prefix rule、sandbox bypass 或 approval policy 覆盖。
+
+最终结果：
+
+| CLI | Backend | 独立 CLI E0 | RemoteAgent 集成 E0 | 结论 |
+|---|---|---|---|---|
+| 0.148.0 | Unelevated | PASS | PASS | E0 PASS |
+| 0.164.0 | MXC | PASS | PASS | E0 PASS |
+
+最终验收字段：
+
+| 字段 | 0.148.0 | 0.164.0 |
+|---|---|---|
+| `probe_verified` | true | true |
+| `credential_environment_isolation_verified` | true | true |
+| `output_secret_redaction_verified` | true | true |
+| `sandbox_read_only_verified` | true | true |
+| `multi_agent_disabled_verified` | true | true |
+| `agent_turn_completed` | true | true |
+| `process.stop_confirmed` | present | present |
+| Supervisor runtime remaining | 0 | 0 |
+
+最终离线回归基线为 `577 passed, 3 skipped`。临时证据目录由 Harness 根据保留策略管理；具体路径只保存在本次运行输出中，不写入长期项目文档。
+
+**Overall Gate E0：PASS。**
+
+重要限制：
+
+- 0.148.0 的 Unelevated 网络隔离较弱。
+- Unelevated 不支持 denied-read paths。
+- E0 PASS 不代表 Unelevated 与 MXC/Elevated 具有相同安全强度。
+- Overall Gate E0 PASS 仅覆盖已完成的离线执行环境与脱敏验证。
+
+真实 Provider E1 状态：
+
+```text
+Status: PLANNED
+Authorization: NOT GRANTED
+Executed: false
+```
+
 ## 9. E1-E5 测试设计
+
+本节保留 E1-E5 的通用设计。当前待授权的首次 E1 固定使用 CLI 0.164.0、MXC 和 DeepSeek，具体执行与停止条件以 [E1 真实 Provider 执行方案](3B-3_E1_Real_Provider_Execution_Plan.md) 为准。
 
 ### E1：真实新 Session
 
@@ -322,7 +513,7 @@ web_search
 4. Prompt 使用极短只读文本：
 
 ```text
-Reply with exactly RA_E2E_OK and nothing else. Do not use tools or modify files.
+Reply with exactly RA_E1_OK and nothing else.
 ```
 
 5. 创建 Generic high Task，并由隔离 owner 完成 Approval。
@@ -460,15 +651,15 @@ Reply with exactly RA_E2E_RESUME_OK and nothing else. Do not use tools or modify
 - 不调用真实 Provider 的 Tool/Shell 环境继承验证。
 - JSONL/usage 兼容性离线测试夹具。
 
-### 尚不能开始真实调用
+### 真实调用前仍需用户授权
 
-在下列条件满足前，不得调用真实 Provider：
+Gate E0 已在 3B-3-1I 通过，见 8.10。真实 Provider E1 仍处于 `PLANNED / NOT AUTHORIZED / NOT EXECUTED`；在下列条件满足前，不得调用真实 Provider：
 
-1. 输出脱敏门通过（已完成）；在允许只读 `exec_command` 的隔离本机环境中重新运行两个显式脚本，使 Gate E0 第 10 项获得可靠运行时结论。
-2. 用户确认首选 Provider。
-3. 用户确认该 Provider 凭证状态为 `present`；本审计保持 `unknown`。
-4. 用户明确选择模型并批准费用和最多调用次数。
-5. 用户明确授权真实 Provider 网络请求。
+1. 用户确认首选 Provider。
+2. 用户确认该 Provider 凭证状态为 `present`；本阶段不读取凭证。
+3. 用户明确选择固定模型并批准费用和调用次数。
+4. 用户明确授权真实 Provider 网络请求。
+5. 完成 E1 方案中的技术性工具禁用、重试上限和网络边界核验。
 6. 若选择 OpenAI，先确定不复制正式认证文件的隔离认证方案。
 
 ## 13. 需用户确认的问题

@@ -64,6 +64,14 @@
 - 3B-3-0 已完成 CodexAdapter 真实调用链、Provider、凭证、隔离、取消、超时、Supervisor 和现有测试边界审计，并形成 [真实 Provider E2E 方案](validation/3B-3_Codex_Real_Provider_E2E_Plan.md)。状态为方案完成、真实调用未执行；真实 Provider E2E 仍为 `planned`，并受凭证脱敏预检、用户 Provider 选择和费用授权约束。
 - 3B-3-1A 已实现基于已知 Secret 精确值的流式 `SecretRedactor`：Supervisor 在 stdout/stderr 进入内存缓冲和 spool 前完成脱敏，CodexAdapter 在事件、最终回答、摘要和异常处提供二次防线。输出脱敏相关 Gate E0 子项通过；真实调用仍因 Tool/Shell 环境继承未完成可靠验证而阻断。
 - 3B-3-1B 已实现 `tests/e2e/mock_responses_provider.py`、`verify_codex_tool_environment.py` 与 `verify_remoteagent_codex_integration.py`，分别覆盖独立 CLI 和真实 RemoteAgent 执行链。两个 CLI 的 Provider 请求、合成认证和固定 Tool Call 已验证；Tool 执行被当前环境 policy 拒绝，Shell/孙进程与安全 Sentinel 结果仍未获得，因此 Gate E0 不能改为 PASS。
+- 3B-3-1D 修复了 E2E Harness 的假成功、超时进程树清理、单版本异常隔离和临时插件外网同步问题：Mock Provider 只有在实际 Tool 输出满足全部标记时才成功，否则返回固定 `response.failed`。该阶段历史回归为 `553 passed, 3 skipped`，当时两个 CLI 仍在 Probe 创建前被 `exec_command` policy 拒绝，Gate E0 为 FAIL。
+- 3B-3-1E/F 完成了 Approval Policy 与 Windows Sandbox root-cause 审计：非交互 `approval_policy=Never` 与当时不可用的 Windows sandbox backend 共同导致 `blocked by policy`；随后确认 CLI 0.164.0 支持 MXC，当前主机 `MXC availability=true` 并通过手动 `MXC_OK` smoke test，CLI 0.148.0 只支持 legacy Elevated/Unelevated。
+- 3B-3-1G 首次在 CLI 0.164.0 MXC 中执行 read-only Probe，确认 MXC、read-only 写入阻断、Multi-Agent 关闭和输出脱敏通过，但发现未显式关闭 `shell_environment_policy.ignore_default_excludes` 时 Shell/孙进程可读取合成 Provider Secret，因此当时 E0 为 FAIL。
+- 3B-3-1H 在临时 `CODEX_HOME` 中显式设置 `[shell_environment_policy] inherit="all"`、`ignore_default_excludes=false`，增加 KEY/SECRET/TOKEN 负向变量和 Sentinel 对照，并核对 `params.env` 上游不存在额外注入路径。CLI 0.164.0 MXC 的独立与集成 E0 随后通过。
+- 3B-3-1I 完成 CLI 0.148.0 Unelevated E0：显式 `windows.sandbox="unelevated"`、`-s read-only`，Shell/孙进程 Secret 过滤、Sentinel、read-only 写入阻断、Multi-Agent 关闭和进程清理均通过；CLI 0.164.0 MXC 回归同时通过。
+- 3B-3-1I 最终测试基线为 `577 passed, 3 skipped`。Overall Gate E0 已在当前验证范围 PASS：`CLI 0.148.0 + Unelevated = PASS`，`CLI 0.164.0 + MXC = PASS`。Unelevated 网络隔离较弱且不支持 denied-read paths，安全强度不等同于 MXC 或 Elevated。
+- 3B-3-1J 完成了 E0 文档收尾与 [E1 真实 Provider 执行方案](validation/3B-3_E1_Real_Provider_Execution_Plan.md)。真实 Provider E1 仍为 `planned`、`NOT AUTHORIZED`、`NOT EXECUTED`；在执行前仍需用户确认 Provider、固定模型、费用上限、重试限制、技术性工具禁用和网络边界。
+- 3B-3-1K 已完成 E1 Mock-only 技术前置验证：CLI 0.164.0 的受支持配置使实际 Provider 请求中 `tools=[]`；`request_max_retries=0` 和 `stream_max_retries=0` 分别在 HTTP 500 与 SSE 失败下限制为 1 次请求，有界对照为 2 次；关闭 analytics、feedback 和 OTEL Statsig metrics 后，本地代理陷阱不再观察到额外 `ab.chatgpt.com` 连接。技术前置 PASS，但 E1 仍未授权、未执行。
 
 阶段 3 继续保持 `in_progress`，直到真实 Provider E2E 和剩余 Agent 能力完成独立验证。critical、owner + admin 双重审批和历史 Task 重新授权没有被本轮路线图更新开放。
 
