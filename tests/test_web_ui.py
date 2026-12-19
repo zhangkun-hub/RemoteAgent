@@ -45,6 +45,20 @@ def _contrast_ratio(foreground: str, background: str) -> float:
     return (lighter + 0.05) / (darker + 0.05)
 
 
+def _normalize_space(value: str) -> str:
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def _css_rules(css: str) -> list[tuple[str, str]]:
+    return [
+        (_normalize_space(selector), _normalize_space(declarations))
+        for selector, declarations in re.findall(
+            r"(?P<selector>[^{}]+)\{(?P<body>[^{}]*)\}",
+            css,
+        )
+    ]
+
+
 async def _get(path: str):
     async with AsyncClient(
         transport=ASGITransport(app=app),
@@ -60,9 +74,18 @@ async def test_homepage_returns_html_and_references_self_hosted_assets():
     assert response.status_code == 200
     assert response.headers["content-type"].split(";")[0] == "text/html"
     html = response.text
-    assert '<link rel="stylesheet" href="/static/styles.css">' in html
-    assert '<script src="/static/js/preferences.js"></script>' in html
-    assert '<script src="/static/app.js" defer></script>' in html
+    assert (
+        '<link rel="stylesheet" href="/static/styles.css?v=20261220-b2">'
+        in html
+    )
+    assert (
+        '<script src="/static/js/preferences.js?v=20261220-b2"></script>'
+        in html
+    )
+    assert (
+        '<script src="/static/app.js?v=20261220-b2" defer></script>'
+        in html
+    )
 
 
 @pytest.mark.asyncio
@@ -72,8 +95,8 @@ async def test_homepage_has_no_inline_scripts_or_styles():
 
     script_tags = re.findall(r"<script\b[^>]*>", html, flags=re.IGNORECASE)
     assert script_tags == [
-        '<script src="/static/js/preferences.js">',
-        '<script src="/static/app.js" defer>',
+        '<script src="/static/js/preferences.js?v=20261220-b2">',
+        '<script src="/static/app.js?v=20261220-b2" defer>',
     ]
     preferences_position = html.index("/static/js/preferences.js")
     stylesheet_position = html.index("/static/styles.css")
@@ -259,6 +282,164 @@ def test_theme_control_layout_can_wrap_without_fixed_mobile_widths():
     assert "min-height: var(--control-height);" in theme_select.group("body")
     assert "min-width: 320px;" in css
     assert "@media (min-width: 768px)" in css
+
+
+@pytest.mark.asyncio
+async def test_dual_navigation_dom_order_targets_and_semantics():
+    response = await _get("/")
+    html = response.text
+
+    header_position = html.index('<header class="app-header">')
+    sidebar_position = html.index('id="sidebar-nav"')
+    main_position = html.index('<main id="app-content"')
+    bottom_position = html.index('id="bottom-nav"')
+    assert header_position < sidebar_position < main_position < bottom_position
+
+    ids = re.findall(r'\bid="([^"]+)"', html)
+    assert len(ids) == len(set(ids))
+    assert ids.count("sidebar-nav") == 1
+    assert ids.count("bottom-nav") == 1
+
+    sidebar = re.search(
+        r'<nav\s+id="sidebar-nav".*?</nav>',
+        html,
+        flags=re.DOTALL,
+    )
+    bottom = re.search(
+        r'<nav\s+id="bottom-nav".*?</nav>',
+        html,
+        flags=re.DOTALL,
+    )
+    assert sidebar is not None
+    assert bottom is not None
+    assert 'aria-label="主导航"' in sidebar.group(0)
+    assert 'aria-label="移动端主导航"' in bottom.group(0)
+    assert " hidden" in bottom.group(0).split(">", 1)[0]
+
+    expected_targets = [
+        "project-section",
+        "session-section",
+        "task-section",
+        "approval-section",
+        "history-section",
+    ]
+    for nav in (sidebar.group(0), bottom.group(0)):
+        assert re.findall(r'data-section-target="([^"]+)"', nav) == expected_targets
+        buttons = re.findall(r"<button\b[^>]*>", nav)
+        assert len(buttons) == 5
+        assert all('type="button"' in button for button in buttons)
+
+    for heading_id, expected_text in (
+        ("project-title", "项目"),
+        ("session-title", "会话"),
+        ("task-title", "任务"),
+        ("approval-title", "审批"),
+        ("history-title", "历史"),
+    ):
+        assert (
+            f'<h3 id="{heading_id}">{expected_text}</h3>'
+            in html
+        )
+
+    for forbidden_role in ('role="menu"', 'role="menubar"', 'role="tablist"'):
+        assert forbidden_role not in html
+
+
+def test_responsive_sidebar_layout_and_scroll_offsets_use_layout_tokens():
+    css = (Path(FRONTEND_DIR) / "styles.css").read_text(encoding="utf-8")
+    rules = _css_rules(css)
+
+    def declarations(selector: str) -> list[str]:
+        normalized = _normalize_space(selector)
+        return [
+            body
+            for candidate, body in rules
+            if candidate == normalized
+        ]
+
+    light = _parse_css_variables(css, ":root")
+    assert light["layout-sidebar-width"] == "14rem"
+    assert light["layout-content-width"] == "70rem"
+    assert light["layout-header-min-height"] == "4.25rem"
+    assert light["layout-scroll-offset"] == "8rem"
+    assert float(light["layout-scroll-offset"].removesuffix("rem")) > float(
+        light["layout-header-min-height"].removesuffix("rem")
+    )
+
+    sidebar_base = declarations(".sidebar-nav")
+    assert any("display: none;" in body for body in sidebar_base)
+
+    main_blocks = declarations(".app-content")
+    assert any("min-width: 0;" in body for body in main_blocks)
+    assert any(
+        "width: min(100%, var(--layout-content-width));" in body
+        for body in main_blocks
+    )
+
+    authenticated_shell = declarations(
+        'body[data-auth-state="authenticated"] .app-shell'
+    )
+    assert any("display: grid;" in body for body in authenticated_shell)
+    assert any(
+        "grid-template-columns: var(--layout-sidebar-width) minmax(0, 1fr);"
+        in body
+        for body in authenticated_shell
+    )
+    assert any("padding-bottom: 0;" in body for body in authenticated_shell)
+
+    authenticated_sidebar = declarations(
+        'body[data-auth-state="authenticated"] .sidebar-nav'
+    )
+    assert any("display: flex;" in body for body in authenticated_sidebar)
+    assert any("position: fixed;" in body for body in authenticated_sidebar)
+    assert any(
+        "top: var(--layout-header-min-height);" in body
+        for body in authenticated_sidebar
+    )
+    assert any("bottom: 0;" in body for body in authenticated_sidebar)
+    assert any("left: 0;" in body for body in authenticated_sidebar)
+    assert any(
+        "width: var(--layout-sidebar-width);" in body
+        for body in authenticated_sidebar
+    )
+    assert any("overflow-y: auto;" in body for body in authenticated_sidebar)
+    assert any("z-index: 5;" in body for body in authenticated_sidebar)
+
+    authenticated_bottom = declarations(
+        'body[data-auth-state="authenticated"] .bottom-nav'
+    )
+    assert any("display: none;" in body for body in authenticated_bottom)
+
+    active_sidebar = declarations(
+        '.sidebar-nav button[aria-current="location"]'
+    )
+    assert any(
+        "background: var(--color-info-surface);" in body
+        for body in active_sidebar
+    )
+    assert any(
+        "box-shadow: inset 3px 0 0 var(--color-primary);" in body
+        for body in active_sidebar
+    )
+    assert all("#" not in body for body in active_sidebar)
+
+    for selector in (".feature-card", ".detail-panel", ".history-list"):
+        assert any(
+            "scroll-margin-top: var(--layout-scroll-offset);" in body
+            for body in declarations(selector)
+        )
+
+    normalized_css = _normalize_space(css)
+    assert "overflow-x: clip;" in css
+    assert "overflow-x: hidden;" not in css
+    assert (
+        "@media (min-width: 560px) { :root { "
+        "--layout-scroll-offset: 5.5rem; }"
+    ) in normalized_css
+    assert "scroll-padding-top" not in css
+    assert "@media (max-width: 559px)" in css
+    assert "flex-basis: 100%;" in css
+    assert "@media (min-width: 1024px)" in css
 
 
 @pytest.mark.asyncio

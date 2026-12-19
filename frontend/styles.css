@@ -49,6 +49,10 @@
   --focus-outline-offset: 2px;
   --motion-fast: 120ms;
   --motion-normal: 180ms;
+  --layout-sidebar-width: 14rem;
+  --layout-content-width: 70rem;
+  --layout-header-min-height: 4.25rem;
+  --layout-scroll-offset: 8rem;
 
   --color-canvas: #f3f6fb;
   --color-surface: #ffffff;
@@ -163,7 +167,7 @@
 html {
   min-width: 320px;
   min-height: 100%;
-  overflow-x: hidden;
+  overflow-x: clip;
   background: var(--color-canvas);
 }
 
@@ -171,7 +175,7 @@ body {
   min-height: 100vh;
   min-height: 100dvh;
   margin: 0;
-  overflow-x: hidden;
+  overflow-x: clip;
   color: var(--color-text);
   background: var(--color-canvas);
 }
@@ -243,7 +247,7 @@ textarea:focus-visible {
   align-items: center;
   justify-content: space-between;
   gap: var(--space-3);
-  min-height: 4.25rem;
+  min-height: var(--layout-header-min-height);
   padding: 0.65rem max(0.875rem, env(safe-area-inset-left));
   background: var(--color-surface);
   background: color-mix(in srgb, var(--color-surface) 92%, transparent);
@@ -340,8 +344,13 @@ textarea:focus-visible {
   border-radius: var(--radius-md);
 }
 
+.sidebar-nav {
+  display: none;
+}
+
 .app-content {
-  width: min(100%, 70rem);
+  width: min(100%, var(--layout-content-width));
+  min-width: 0;
   margin: 0 auto;
   padding: var(--space-4) 0.875rem var(--space-6);
 }
@@ -484,7 +493,7 @@ textarea:focus-visible {
   position: relative;
   min-width: 0;
   padding: var(--space-4);
-  scroll-margin-top: var(--space-10);
+  scroll-margin-top: var(--layout-scroll-offset);
 }
 
 .feature-card h3 {
@@ -737,7 +746,7 @@ textarea:focus-visible {
 
 .detail-panel {
   margin-top: var(--space-4);
-  scroll-margin-top: var(--space-10);
+  scroll-margin-top: var(--layout-scroll-offset);
 }
 
 .detail-header {
@@ -995,6 +1004,7 @@ textarea:focus-visible {
 
 .history-list {
   margin-top: var(--space-3);
+  scroll-margin-top: var(--layout-scroll-offset);
 }
 
 .secondary-button {
@@ -1085,7 +1095,18 @@ textarea:focus-visible {
   display: none;
 }
 
+@media (max-width: 559px) {
+  .header-actions {
+    flex-basis: 100%;
+    justify-content: flex-end;
+  }
+}
+
 @media (min-width: 560px) {
+  :root {
+    --layout-scroll-offset: 5.5rem;
+  }
+
   .selection-summary {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -1149,6 +1170,75 @@ textarea:focus-visible {
 }
 
 @media (min-width: 1024px) {
+  body[data-auth-state="authenticated"] .app-shell {
+    display: grid;
+    grid-template-columns:
+      var(--layout-sidebar-width)
+      minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+    padding-bottom: 0;
+  }
+
+  body[data-auth-state="authenticated"] .app-header {
+    grid-column: 1 / -1;
+    grid-row: 1;
+    flex-wrap: nowrap;
+  }
+
+  body[data-auth-state="authenticated"] .header-actions {
+    flex-wrap: nowrap;
+  }
+
+  body[data-auth-state="authenticated"] .sidebar-nav {
+    position: fixed;
+    top: var(--layout-header-min-height);
+    bottom: 0;
+    left: 0;
+    z-index: 5;
+    display: flex;
+    width: var(--layout-sidebar-width);
+    flex-direction: column;
+    gap: var(--space-1);
+    padding: var(--space-4) var(--space-3);
+    overflow-y: auto;
+    background: var(--color-surface);
+    border-right: 1px solid var(--color-border);
+  }
+
+  .sidebar-nav button {
+    width: 100%;
+    min-width: 0;
+    min-height: var(--control-height);
+    padding: var(--space-2) var(--space-3);
+    font-size: var(--text-base);
+    font-weight: 700;
+    text-align: left;
+    color: var(--color-text-muted);
+    background: transparent;
+    border: 0;
+    border-radius: var(--radius-md);
+    box-shadow: inset 3px 0 0 transparent;
+  }
+
+  .sidebar-nav button:hover {
+    background: var(--color-surface-subtle);
+  }
+
+  .sidebar-nav button[aria-current="location"] {
+    color: var(--color-info-foreground);
+    background: var(--color-info-surface);
+    box-shadow: inset 3px 0 0 var(--color-primary);
+  }
+
+  body[data-auth-state="authenticated"] .app-content {
+    grid-column: 2;
+    grid-row: 2;
+  }
+
+  body[data-auth-state="authenticated"] .bottom-nav {
+    display: none;
+  }
+
   .app-content {
     padding-top: var(--space-8);
   }

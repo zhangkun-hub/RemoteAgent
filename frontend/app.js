@@ -6,7 +6,7 @@
   const EVENT_DISPLAY_LABELS = Object.freeze({
     "task.created": "任务已创建",
     "task.policy_decision": "已完成执行策略检查",
-    "task.approval_requested": "已请求 Owner 审批",
+    "task.approval_requested": "已请求所有者审批",
     "task.approval_approved": "审批已通过",
     "task.approval_rejected": "审批已拒绝",
     "task.validation_spec": "已记录结果验证规则",
@@ -33,7 +33,7 @@
     "task.error": "运行错误事件（内容暂不展示）",
     "agent.event": "Agent 运行时事件（内容暂不展示）",
     "agent.session": "Agent 会话事件（内容暂不展示）",
-    "turn.completed": "模型回合结束（不代表 Task 成功）",
+    "turn.completed": "模型回合结束（不代表任务成功）",
     "process.output_overflow": "进程输出超过限制",
   });
   const views = Array.from(document.querySelectorAll("[data-view]"));
@@ -644,18 +644,18 @@
       !canCreate || workspace.sessionCreatePending;
     elements.sessionSubmit.textContent = workspace.sessionCreatePending
       ? "正在创建…"
-      : "创建 Session";
+      : "创建会话";
 
     if (!project) {
-      elements.sessionCreateHelp.textContent = "请先选择一个 active Project。";
+      elements.sessionCreateHelp.textContent = "请先选择一个可用项目。";
     } else if (project.status !== "active") {
       elements.sessionCreateHelp.textContent =
-        "已归档 Project 可以浏览 Session，但不能创建新 Session。";
+        "已归档项目可以浏览会话，但不能创建新会话。";
     } else if (workspace.sessionCreatePending) {
-      elements.sessionCreateHelp.textContent = "正在提交 Session 创建请求…";
+      elements.sessionCreateHelp.textContent = "正在提交会话创建请求…";
     } else {
       elements.sessionCreateHelp.textContent =
-        "Session 创建后可在后续批次用于 Codex 任务。";
+        "会话创建后可在后续批次用于 Codex 任务。";
     }
   }
 
@@ -858,12 +858,12 @@
       setMessage(elements.sessionLoadStatus, "正在加载会话…");
       elements.sessionList.textContent = "";
     } else if (workspace.sessionLoadState === "empty") {
-      setMessage(elements.sessionLoadStatus, "该项目还没有 Session。");
+      setMessage(elements.sessionLoadStatus, "该项目还没有会话。");
       elements.sessionList.textContent = "";
     } else if (workspace.sessionLoadState === "error") {
       setMessage(
         elements.sessionLoadStatus,
-        workspace.sessionError || "Session 加载失败。",
+        workspace.sessionError || "会话加载失败。",
         "error",
       );
       elements.sessionRetryButton.hidden = false;
@@ -1014,7 +1014,7 @@
       return context === "project-create"
         ? "项目名称、路径或描述不符合要求。"
         : context === "session-create"
-          ? "Session 标题或 Project 参数无效。"
+          ? "会话标题或项目参数无效。"
           : context === "task-create"
             ? "任务描述或请求参数无效。"
           : "列表查询参数无效。";
@@ -1286,7 +1286,7 @@
     elements.taskSubmit.disabled = blocked;
     elements.taskSubmit.textContent = workspace.taskCreatePending
       ? "正在创建…"
-      : "创建 Task";
+      : "创建任务";
 
     if (workspace.taskCreatePending) {
       elements.taskCreateHint.textContent = "正在提交任务创建请求…";
@@ -1294,20 +1294,20 @@
       elements.taskCreateHint.textContent =
         "任务创建结果未确认，请先刷新任务列表核对。";
     } else if (!project) {
-      elements.taskCreateHint.textContent = "请先选择一个 active Project。";
+      elements.taskCreateHint.textContent = "请先选择一个可用项目。";
     } else if (project.status !== "active") {
       elements.taskCreateHint.textContent =
-        "已归档 Project 不能创建 Task。";
+        "已归档项目不能创建任务。";
     } else if (!session) {
-      elements.taskCreateHint.textContent = "请先选择一个 active Session。";
+      elements.taskCreateHint.textContent = "请先选择一个可用会话。";
     } else if (session.status !== "active") {
-      elements.taskCreateHint.textContent = "已关闭 Session 不能创建 Task。";
+      elements.taskCreateHint.textContent = "已关闭会话不能创建任务。";
     } else if (session.project_id !== project.id) {
       elements.taskCreateHint.textContent =
-        "当前 Session 不属于已选择的 Project。";
+        "当前会话不属于已选择的项目。";
     } else {
       elements.taskCreateHint.textContent =
-        "将创建一个 Generic Codex Task，创建后等待当前用户审批。";
+        "将创建一个 Generic Codex 任务，创建后等待当前用户审批。";
     }
   }
 
@@ -1334,7 +1334,7 @@
       createTextElement("p", "task-description", task.description || ""),
     );
     main.appendChild(
-      createTextElement("p", "resource-meta", `Task ID：${task.id}`),
+      createTextElement("p", "resource-meta", `任务 ID：${task.id}`),
     );
     if (showProjectSession) {
       const project = workspace.projects.find(
@@ -1347,14 +1347,14 @@
         createTextElement(
           "p",
           "resource-meta path",
-          `Project：${project ? project.name : task.project_id}`,
+          `项目：${project ? project.name : task.project_id}`,
         ),
       );
       main.appendChild(
         createTextElement(
           "p",
           "resource-meta path",
-          `Session：${
+          `会话：${
             session ? session.title || "未命名会话" : task.session_id
           }`,
         ),
@@ -1710,12 +1710,12 @@
       setMessage(elements.taskLoadStatus, "正在加载任务…");
       elements.taskList.textContent = "";
     } else if (workspace.taskLoadState === "empty") {
-      setMessage(elements.taskLoadStatus, "当前 Session 还没有 Task。");
+      setMessage(elements.taskLoadStatus, "当前会话还没有任务。");
       elements.taskList.textContent = "";
     } else if (workspace.taskLoadState === "error") {
       setMessage(
         elements.taskLoadStatus,
-        workspace.taskError || "Task 加载失败。",
+        workspace.taskError || "任务加载失败。",
         "error",
       );
       elements.taskList.textContent = "";
@@ -1727,7 +1727,7 @@
       );
       renderTaskList();
     } else {
-      setMessage(elements.taskLoadStatus, "请先选择一个 Session。");
+      setMessage(elements.taskLoadStatus, "请先选择一个会话。");
       elements.taskList.textContent = "";
     }
     syncTaskCreationControls();
@@ -1886,7 +1886,7 @@
     ) {
       setMessage(
         elements.taskCreateMessage,
-        "当前 Project 和 Session 不满足创建 Task 的条件。",
+        "当前项目和会话不满足创建任务的条件。",
         "error",
       );
       return;
@@ -1954,7 +1954,7 @@
       } else {
         setMessage(
           elements.taskMessage,
-          "任务已在之前选择的 Session 中创建，当前列表未修改。",
+          "任务已在之前选择的会话中创建，当前列表未修改。",
           "info",
         );
       }
@@ -1979,7 +1979,7 @@
         } else {
           setMessage(
             elements.taskMessage,
-            "任务已在之前选择的 Session 中创建，但待审批列表刷新失败。",
+            "任务已在之前选择的会话中创建，但待审批列表刷新失败。",
             "error",
           );
         }
@@ -2002,7 +2002,7 @@
         workspace.taskCreationUnconfirmed = true;
         setMessage(
           elements.taskCreateMessage,
-          "任务创建结果未确认。请刷新当前 Session 的 Task 列表核对，不要立即重复提交。",
+          "任务创建结果未确认。请刷新当前会话的任务列表核对，不要立即重复提交。",
           "error",
         );
       } else {
@@ -2088,10 +2088,10 @@
     );
 
     const grid = createTextElement("div", "detail-grid");
-    grid.appendChild(createDetailRow("Task ID", task.id));
+    grid.appendChild(createDetailRow("任务 ID", task.id));
     grid.appendChild(
       createDetailRow(
-        "Project",
+        "项目",
         project
           ? `${project.name} (${task.project_id})`
           : task.project_id,
@@ -2099,7 +2099,7 @@
     );
     grid.appendChild(
       createDetailRow(
-        "Session",
+        "会话",
         session
           ? `${session.title || "未命名会话"} (${task.session_id})`
           : task.session_id,
@@ -2108,7 +2108,7 @@
     grid.appendChild(
       createDetailRow("Agent", task.agent_type || "后端默认"),
     );
-    grid.appendChild(createDetailRow("Task 类型", task.task_type));
+    grid.appendChild(createDetailRow("任务类型", task.task_type));
     grid.appendChild(createDetailRow("状态", taskStatusLabel(task.status)));
     grid.appendChild(
       createDetailRow(
@@ -2602,7 +2602,7 @@
       task.status === "running" &&
       workspace.processStopConfirmedObserved
     ) {
-      return "进程停止已确认，正在等待 Task 最终状态写入。";
+      return "进程停止已确认，正在等待任务最终状态写入。";
     }
     if (
       task.status === "running" &&
@@ -2905,14 +2905,14 @@
         createTextElement(
           "p",
           "resource-meta",
-          `Approval ID：${approval.id}`,
+          `审批 ID：${approval.id}`,
         ),
       );
       main.appendChild(
         createTextElement(
           "p",
           "resource-meta",
-          `Task ID：${approval.task_id}`,
+          `任务 ID：${approval.task_id}`,
         ),
       );
       main.appendChild(
@@ -3655,7 +3655,7 @@
     if (!project || project.status !== "active") {
       setMessage(
         elements.sessionCreateMessage,
-        "只能为 active Project 创建 Session。",
+        "只能为可用项目创建会话。",
         "error",
       );
       return;

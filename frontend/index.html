@@ -5,9 +5,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="light dark">
     <title>RemoteAgent</title>
-    <script src="/static/js/preferences.js"></script>
-    <link rel="stylesheet" href="/static/styles.css">
-    <script src="/static/app.js" defer></script>
+    <script src="/static/js/preferences.js?v=20261220-b2"></script>
+    <link rel="stylesheet" href="/static/styles.css?v=20261220-b2">
+    <script src="/static/app.js?v=20261220-b2" defer></script>
   </head>
   <body data-render-mode="ra-p1">
     <div class="app-shell">
@@ -15,7 +15,7 @@
         <div class="brand-block">
           <span class="brand-mark" aria-hidden="true">RA</span>
           <div>
-            <p class="eyebrow">Local Agent Console</p>
+            <p class="eyebrow">本机任务管理</p>
             <h1>RemoteAgent</h1>
           </div>
         </div>
@@ -35,6 +35,28 @@
         </div>
       </header>
 
+      <nav
+        id="sidebar-nav"
+        class="sidebar-nav"
+        aria-label="主导航"
+      >
+        <button type="button" data-section-target="project-section">
+          项目
+        </button>
+        <button type="button" data-section-target="session-section">
+          会话
+        </button>
+        <button type="button" data-section-target="task-section">
+          任务
+        </button>
+        <button type="button" data-section-target="approval-section">
+          审批
+        </button>
+        <button type="button" data-section-target="history-section">
+          历史
+        </button>
+      </nav>
+
       <main id="app-content" class="app-content">
         <section
           id="auth-loading-view"
@@ -47,7 +69,7 @@
             <span class="loading-indicator" aria-hidden="true"></span>
             <h2 id="auth-loading-title">正在确认登录状态</h2>
             <p class="placeholder-text">
-              正在安全连接 RemoteAgent 后端，请稍候。
+              正在连接 RemoteAgent，请稍候。
             </p>
           </div>
         </section>
@@ -60,10 +82,10 @@
           hidden
         >
           <div class="panel login-panel">
-            <p class="section-kicker">Authentication</p>
+            <p class="section-kicker">身份认证</p>
             <h2 id="login-title">登录 RemoteAgent</h2>
             <p class="placeholder-text">
-              使用本机 RemoteAgent 账户登录。会话 Cookie 由后端安全设置，页面不会保存密码或认证 Token。
+              使用本机 RemoteAgent 账号登录。登录状态由服务器管理，页面不会保存密码或登录凭证。
             </p>
 
             <div
@@ -124,10 +146,10 @@
           aria-labelledby="main-title"
         >
           <div class="page-intro">
-            <p class="section-kicker">Workspace</p>
+            <p class="section-kicker">工作区</p>
             <h2 id="main-title">项目、会话与任务</h2>
             <p class="placeholder-text">
-              管理项目、会话和任务，并处理等待当前用户审批的执行请求。
+              在这里管理项目、会话和任务，并审批等待处理的请求。
             </p>
             <p
               id="main-message"
@@ -162,9 +184,9 @@
               aria-labelledby="project-title"
             >
               <span class="card-index" aria-hidden="true">01</span>
-              <h3 id="project-title">Project</h3>
+              <h3 id="project-title">项目</h3>
               <p class="section-description">
-                浏览当前账户的项目，或将已有目录安全映射为项目。
+                查看已有项目，或把本机已有目录登记为项目。
               </p>
 
               <p
@@ -267,7 +289,7 @@
                     required
                   >
                   <p class="field-help">
-                    仅提交路径文本，不移动或修改原项目目录。路径必须位于后端配置的允许范围内。
+                    这里只登记路径，不会移动或修改原目录。目录必须位于服务器允许的范围内。
                   </p>
 
                   <label for="existing-project-description">描述（可选）</label>
@@ -300,9 +322,9 @@
               aria-labelledby="session-title"
             >
               <span class="card-index" aria-hidden="true">02</span>
-              <h3 id="session-title">Session</h3>
+              <h3 id="session-title">会话</h3>
               <p class="section-description">
-                浏览所选 Project 下的独立会话。
+                查看当前项目中的会话。
               </p>
 
               <p
@@ -347,7 +369,7 @@
 
               <form id="session-form" class="stack-form" novalidate>
                 <fieldset id="session-create-fieldset" disabled>
-                  <legend>创建 Session</legend>
+                  <legend>创建会话</legend>
                   <label for="session-title-input">标题（可选）</label>
                   <input
                     id="session-title-input"
@@ -360,7 +382,7 @@
                     id="session-create-help"
                     class="field-help"
                   >
-                    请先选择 active Project。
+                    请先选择可用项目。
                   </p>
                   <p
                     id="session-create-message"
@@ -373,7 +395,7 @@
                     class="primary-button"
                     type="submit"
                   >
-                    创建 Session
+                    创建会话
                   </button>
                 </fieldset>
               </form>
@@ -385,9 +407,9 @@
               aria-labelledby="task-title"
             >
               <span class="card-index" aria-hidden="true">03</span>
-              <h3 id="task-title">Task</h3>
+              <h3 id="task-title">任务</h3>
               <p class="section-description">
-                为当前 Session 创建任务并查看持久化的基本信息。
+                在当前会话中创建任务，并查看任务状态。
               </p>
 
               <p
@@ -396,7 +418,7 @@
                 role="status"
                 aria-live="polite"
               >
-                请先选择一个 Session。
+                请先选择一个会话。
               </p>
               <p
                 id="task-message"
@@ -428,12 +450,12 @@
 
               <form id="task-form" class="stack-form task-form" novalidate>
                 <fieldset id="task-create-fieldset" disabled>
-                  <legend>新建 Task</legend>
+                  <legend>新建任务</legend>
                   <p id="task-create-hint" class="field-help">
-                    请先选择一个 active Project 和 active Session。
+                    请先选择一个可用项目和可用会话。
                   </p>
                   <p class="field-help">
-                    创建后需要当前用户审批。审批通过只会使任务进入队列，之后仍需等待 Scheduler 和 Worker 领取执行。
+                    任务创建后需要你审批。审批通过后只会进入队列，实际运行仍要等待 Scheduler 和 Worker 接手。
                   </p>
                   <label for="task-description">任务描述</label>
                   <textarea
@@ -453,7 +475,7 @@
                     class="primary-button"
                     type="submit"
                   >
-                    创建 Task
+                    创建任务
                   </button>
                 </fieldset>
               </form>
@@ -465,9 +487,9 @@
               aria-labelledby="approval-title"
             >
               <span class="card-index" aria-hidden="true">04</span>
-              <h3 id="approval-title">Approval</h3>
+              <h3 id="approval-title">审批</h3>
               <p class="section-description">
-                查看当前账户的待审批任务，并执行 Owner Approve 或 Reject。
+                查看等待你审批的任务，并选择批准或拒绝。
               </p>
 
               <p
@@ -520,7 +542,7 @@
           >
             <div class="detail-header">
               <div>
-                <p class="section-kicker">Task Detail</p>
+                <p class="section-kicker">详情</p>
                 <h3 id="task-detail-title">任务详情</h3>
               </div>
               <button
@@ -573,7 +595,7 @@
               hidden
             >
               <p>
-                取消请求会交给 RemoteAgent 执行内核处理。如果任务正在运行，需要 Worker 和 Supervisor 确认实际进程停止。提交取消请求不代表进程已经停止。
+                提交后，RemoteAgent 会把取消请求交给后台处理。运行中的任务还需要 Worker 和 Supervisor 确认进程已经停止，因此提交成功不代表任务马上取消。
               </p>
               <div class="approval-button-row">
                 <button
@@ -634,9 +656,9 @@
             aria-labelledby="history-title"
           >
             <span class="card-index" aria-hidden="true">05</span>
-            <h3 id="history-title">History</h3>
+            <h3 id="history-title">历史</h3>
             <p class="section-description">
-              跨 Project 和 Session 浏览当前账户的历史任务。
+              查看你在所有项目和会话中的历史任务。
             </p>
 
             <div class="history-toolbar">
@@ -694,7 +716,7 @@
               </button>
             </div>
             <p id="history-limit-note" class="field-help">
-              History 使用 offset/limit 分页，不提供总数或完整快照保证。
+              历史记录按页加载，不显示总数；加载期间如果新增了任务，列表可能会有少量重复或变化。
             </p>
           </section>
         </section>

@@ -9,6 +9,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     app_name: str = "RemoteAgent"
     log_level: str = "INFO"
+    log_file: str | None = None
     database_url: str = "sqlite:///D:/RemoteAgent/data/remote_agent.db"
     app_env: str = "development"
     development_auth_enabled: bool = False

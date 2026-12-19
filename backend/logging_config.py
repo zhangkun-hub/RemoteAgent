@@ -1,9 +1,14 @@
 """Central logging configuration."""
 
 import logging
+import os
 import re
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+
+
+DEFAULT_LOG_PATH = Path(__file__).resolve().parents[1] / "logs" / "remote_agent.log"
+PID_PLACEHOLDER = "{pid}"
 
 
 class SecretRedactionFilter(logging.Filter):
@@ -19,13 +24,44 @@ class SecretRedactionFilter(logging.Filter):
         return True
 
 
-def configure_logging(level: str = "INFO") -> None:
+def resolve_log_path(
+    log_file: str | None = None,
+    *,
+    pid: int | None = None,
+) -> Path:
+    if log_file is None:
+        from backend.settings import get_settings
+
+        log_file = get_settings().log_file
+
+    if log_file is None:
+        return DEFAULT_LOG_PATH
+    if not isinstance(log_file, str) or not log_file.strip():
+        raise ValueError("Log file path must be a non-empty string")
+
+    resolved_text = log_file.strip().replace(
+        PID_PLACEHOLDER,
+        str(os.getpid() if pid is None else pid),
+    )
+    if "{" in resolved_text or "}" in resolved_text:
+        raise ValueError("Unsupported placeholder in log file path")
+
+    log_path = Path(resolved_text).expanduser()
+    if not log_path.is_absolute():
+        raise ValueError("Log file path must be absolute")
+    return log_path.resolve(strict=False)
+
+
+def configure_logging(
+    level: str = "INFO",
+    log_file: str | None = None,
+) -> None:
     root_logger = logging.getLogger()
     root_logger.setLevel(getattr(logging, level.upper(), logging.INFO))
     if root_logger.handlers:
         return
 
-    log_path = Path(__file__).resolve().parents[1] / "logs" / "remote_agent.log"
+    log_path = resolve_log_path(log_file)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     formatter = logging.Formatter(
         "%(asctime)s %(levelname)s %(name)s: %(message)s"

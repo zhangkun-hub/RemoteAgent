@@ -21,6 +21,7 @@ REQUIRED_SHELL_IDS = {
     "auth-retry-button",
     "current-user",
     "logout-button",
+    "sidebar-nav",
     "bottom-nav",
     "selected-project-summary",
     "selected-session-summary",
@@ -150,20 +151,28 @@ const views = [
   }),
 ];
 
-const sectionTargets = [
+const sectionTargetIds = [
   "project-section",
   "session-section",
   "task-section",
   "approval-section",
   "history-section",
-].map(
-  (id) =>
-    new FakeElement(`nav-${id}`, {
-      dataset: { sectionTarget: id },
-    }),
+];
+
+const sectionTargets = ["sidebar", "bottom"].flatMap((navigation) =>
+  sectionTargetIds.map(
+    (id) =>
+      new FakeElement(`nav-${navigation}-${id}`, {
+        dataset: {
+          sectionTarget: id,
+          navigation,
+        },
+      }),
+  ),
 );
 
 const elements = {
+  "sidebar-nav": new FakeElement("sidebar-nav", { hidden: true }),
   "bottom-nav": new FakeElement("bottom-nav", { hidden: true }),
   "current-user": new FakeElement("current-user", { hidden: true }),
   "logout-button": new FakeElement("logout-button", {
@@ -2419,12 +2428,12 @@ def test_task_creation_requires_active_matching_project_and_session():
     )
 
     assert result["result"]["initial"]["disabled"] is True
-    assert "Project" in result["result"]["initial"]["hint"]
+    assert "可用项目" in result["result"]["initial"]["hint"]
     assert result["result"]["archivedState"]["disabled"] is True
     assert "已归档" in result["result"]["archivedState"]["hint"]
     assert result["result"]["closedDisabled"] is True
     assert result["result"]["finalDisabled"] is False
-    assert "Generic Codex Task" in result["result"]["finalHint"]
+    assert "Generic Codex 任务" in result["result"]["finalHint"]
     assert not any(
         call["url"] == "/api/tasks" and call["method"] == "POST"
         for call in result["calls"]
@@ -2767,7 +2776,7 @@ def test_mismatched_project_session_response_cannot_enable_task_creation():
 
     assert result["result"]["selectedSession"] == "未选择"
     assert result["result"]["disabled"] is True
-    assert "Session" in result["result"]["hint"]
+    assert "可用会话" in result["result"]["hint"]
     assert result["snapshot"]["sessionListCount"] == 0
 
 
@@ -3574,8 +3583,8 @@ def test_task_detail_loads_latest_taskread_and_initial_events():
     assert "Running" not in detail
     assert "正在执行" in detail
     assert "Original Description" in detail
-    assert "Project：Research Project" in detail
-    assert "Session：Research Session" in detail
+    assert "项目：Research Project" in detail
+    assert "会话：Research Session" in detail
     assert "Policy 风险：高风险" in detail
     assert "正在执行" in result["snapshot"]["taskListText"]
     detail_call = next(
@@ -3731,7 +3740,7 @@ def test_events_sort_dedupe_and_display_whitelist_hides_raw_content_and_metadata
     assert result["result"] == ["#1", "#2", "#3", "#4", "#5", "#6"]
     text = result["snapshot"]["taskEventsText"]
     assert "任务已创建" in text
-    assert "模型回合结束（不代表 Task 成功）" in text
+    assert "模型回合结束（不代表任务成功）" in text
     assert "运行时输出事件（内容暂不展示）" in text
     assert "模型输出事件（内容暂不展示）" in text
     assert "执行进程停止已确认" in text
@@ -4009,7 +4018,7 @@ def test_running_cancel_waits_for_worker_and_process_stop_confirmed():
     )
     assert result["result"]["waiting"]["cancelHidden"] is True
     assert result["result"]["stopped"] == (
-        "进程停止已确认，正在等待 Task 最终状态写入。"
+        "进程停止已确认，正在等待任务最终状态写入。"
     )
     assert result["snapshot"]["taskCancelMessage"] == "任务已取消。"
     assert "已取消" in result["snapshot"]["taskDetailBodyText"]
@@ -4734,12 +4743,12 @@ def test_history_initial_load_uses_cross_session_scope_and_cache_fallbacks():
     assert result["result"]["state"] == "ready"
     assert result["result"]["count"] == 2
     assert "Known context task" in result["result"]["text"]
-    assert "Project：Research Project" in result["result"]["text"]
-    assert "Session：session-1" in result["result"]["text"]
-    assert "Project：project-9" in result["snapshot"]["historyListText"]
-    assert "Session：session-9" in result["snapshot"]["historyListText"]
-    assert "Project：Research Project" in result["snapshot"]["historyListText"]
-    assert "Session：Research Session" in result["snapshot"]["historyListText"]
+    assert "项目：Research Project" in result["result"]["text"]
+    assert "会话：session-1" in result["result"]["text"]
+    assert "项目：project-9" in result["snapshot"]["historyListText"]
+    assert "会话：session-9" in result["snapshot"]["historyListText"]
+    assert "项目：Research Project" in result["snapshot"]["historyListText"]
+    assert "会话：Research Session" in result["snapshot"]["historyListText"]
     history_call = next(
         call
         for call in result["calls"]
@@ -6369,3 +6378,98 @@ def test_preferences_defer_select_binding_until_dom_is_ready():
     assert result["result"] == {"ready": "loading", "selectValue": ""}
     assert result["snapshot"]["selectValue"] == "dark"
     assert result["snapshot"]["selectListenerCount"] == 1
+
+
+def test_dual_navigation_synchronizes_aria_current_without_api_requests():
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+        ],
+        """
+        const targets = test.sectionTargets;
+        const sidebar = targets.filter(
+          (item) => item.dataset.navigation === "sidebar",
+        );
+        const bottom = targets.filter(
+          (item) => item.dataset.navigation === "bottom",
+        );
+        const states = () =>
+          Object.fromEntries(
+            targets.map((item) => [
+              `${item.dataset.navigation}:${item.dataset.sectionTarget}`,
+              item.attributes.get("aria-current") || null,
+            ]),
+          );
+        const callsBefore = test.calls.length;
+        sidebar
+          .find((item) => item.dataset.sectionTarget === "task-section")
+          .dispatch("click");
+        const afterSidebar = states();
+        const callsAfterSidebar = test.calls.length;
+        bottom
+          .find((item) => item.dataset.sectionTarget === "history-section")
+          .dispatch("click");
+        await test.sleep(0);
+        return {
+          sidebarCount: sidebar.length,
+          bottomCount: bottom.length,
+          callsBefore,
+          callsAfterSidebar,
+          callsAfterBottom: test.calls.length,
+          afterSidebar,
+          afterBottom: states(),
+        };
+        """,
+    )
+
+    assert result["result"]["sidebarCount"] == 5
+    assert result["result"]["bottomCount"] == 5
+    assert result["result"]["callsAfterSidebar"] == result["result"]["callsBefore"]
+    assert result["result"]["callsAfterBottom"] == result["result"]["callsBefore"]
+    assert result["result"]["afterSidebar"]["sidebar:task-section"] == "location"
+    assert result["result"]["afterSidebar"]["bottom:task-section"] == "location"
+    assert result["result"]["afterSidebar"]["sidebar:project-section"] is None
+    assert result["result"]["afterBottom"]["sidebar:history-section"] == "location"
+    assert result["result"]["afterBottom"]["bottom:history-section"] == "location"
+    assert result["result"]["afterBottom"]["sidebar:task-section"] is None
+    assert result["result"]["afterBottom"]["bottom:task-section"] is None
+    assert result["snapshot"]["bottomNavHidden"] is False
+
+
+def test_bottom_navigation_visibility_follows_auth_state():
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _json_response(200, {"status": "logged_out"}),
+        ],
+        """
+        const authenticated = {
+          state: document.body.dataset.authState,
+          bottomHidden: test.elements["bottom-nav"].hidden,
+        };
+        test.elements["logout-button"].dispatch("click");
+        await test.waitFor(
+          () => document.body.dataset.authState === "unauthenticated",
+          "logout",
+        );
+        return {
+          authenticated,
+          loggedOut: {
+            state: document.body.dataset.authState,
+            bottomHidden: test.elements["bottom-nav"].hidden,
+          },
+        };
+        """,
+    )
+
+    assert result["result"]["authenticated"] == {
+        "state": "authenticated",
+        "bottomHidden": False,
+    }
+    assert result["result"]["loggedOut"] == {
+        "state": "unauthenticated",
+        "bottomHidden": True,
+    }
+    assert result["snapshot"]["view"] == "login"
