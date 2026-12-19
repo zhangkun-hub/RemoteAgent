@@ -16,7 +16,7 @@
 
 ## 当前进度总览
 
-截至 3B-2-3-2-S2-R1 文档核对：
+截至 3B-3-0 真实 Provider E2E 前置审计：
 
 | 阶段 | 当前状态 | 说明 |
 |---|---|---|
@@ -29,7 +29,7 @@
 | 阶段 6：QQ 与通知 | `planned` | QQ Adapter 与通知链尚未实现 |
 | 阶段 7：运维与发布准备 | `partially_implemented` | 健康检查、日志脱敏、Supervisor 恢复已存在；部署自动化、备份轮转和外网启用仍未完成 |
 
-当前最优先工作是对未提交的 3B-2-3 业务改动做最终审查、验证和独立提交准备；路线图更新本身不授权提交。之后仍需处理历史 Task 重新授权、Blocked Task 人工处置、critical 双重审批，以及真实 Provider 和 Skills 模型侧验证。
+3B-2-3 安全实现和项目工程文档已分别提交到 `730f1b5`、`77a154d`。3B-3-1A 已完成精确 Secret 输出脱敏、Supervisor spool 前置脱敏和离线 Gate E0 测试；完整回归为 `529 passed, 3 skipped`。3B-3-1B 已建立 loopback Mock Responses Provider、独立 CLI 验证脚本和真实 Worker/AdapterFactory/CodexAdapter/Supervisor 集成 Harness。0.148.0 与 0.164.0 均成功到达 Mock Provider、认证 2/2 匹配并收到固定 Tool Call，但 `exec_command` 都被当前嵌套环境的 policy 在执行 Probe 前拒绝，因此第 10 项仍为 NOT VERIFIED，Gate E0 保持 FAIL。当前最优先工作是在允许 read-only Tool 执行的隔离本机环境中重跑显式验证，不得修改 approval 或 sandbox 绕过。之后再由用户确认 Provider、凭证、模型和费用。未获授权前不得发起真实模型请求。
 
 ## 阶段 0：调研与设计（历史，implemented）
 
@@ -56,13 +56,16 @@
 - Codex Agent 任务已接入统一 Policy、Approval、日志脱敏和进程监督；真实外部 Provider 的完整取消、超时、恢复和 Skill 调用仍需单独验证。
 - 后端 3B-2-1/3B-2-2 已完成 Argon2id 登录、服务端 AuthSession、CSRF、`user`/`admin` 角色、Admin API、首任管理员 CLI、账户审计和最后 active admin 保护；业务资源仍严格按 owner 隔离。
 - 3B-2-3-1/3B-2-3-2 已实现独立纯规则 Policy Engine 与 Task 生命周期集成：新 Task 持久化不可由客户端控制的 Decision，TaskService、ApprovalService、TaskStateMachine、Scheduler 和 Worker 在创建、审批和领取前校验规则、审批证据及实际 Adapter/sandbox Profile。缺少可信历史执行上下文的 NULL Policy 历史 Task 不再由旧 Approval 放行：queued 记录被 Scheduler 阻断为 `legacy_policy_context_unverified`，pending 记录禁止 approve 但仍可 reject/cancel，重新执行必须取消旧任务并创建新 Task。Generic Codex 始终 high + owner approval，Mock low 仅限 development/test 的可信内部精确 Operation；critical 双重审批、显式历史任务重新授权和未来专用工具仍未实现。
-- 3B-2-3-1 Policy Engine 已实现并通过纯规则测试；3B-2-3-2 的持久化、事务、Approval、StateMachine、Scheduler、Worker、API 安全字段和审计测试位于当前未提交工作区，状态为 `implemented`，验证记录来自已提供的阶段报告。
+- 3B-2-3-1 Policy Engine 与 3B-2-3-2 持久化、事务、Approval、StateMachine、Scheduler、Worker、API 安全字段已实现，并提交到 `730f1b5 feat(security): integrate policy decisions with task lifecycle`。此前最终审计实际记录了 `447 passed, 3 skipped`；本路线图同步本身没有重新运行测试。
 - 3B-2-3-2-R1 已完成只读审计，识别出历史 NULL Policy Task 仅凭旧 Approval 在权限配置变化后执行的风险；该阶段不修改代码。
-- 3B-2-3-2-R2 已实现历史 `false + NULL` 阻断、`true + NULL` 和不一致标记 fail-closed、历史 pending approve 拒绝、Scheduler 阻断、reject/cancel 保留、read-only/workspace-write 覆盖和 fallback 生命周期测试。此前实施报告记录全量回归为 `447 passed, 3 skipped`；本路线图更新没有重新运行 pytest，且当前 R2 改动尚未提交。
+- 3B-2-3-2-R2 已实现历史 `false + NULL` 阻断、`true + NULL` 和不一致标记 fail-closed、历史 pending approve 拒绝、Scheduler 阻断、reject/cancel 保留、read-only/workspace-write 覆盖和 fallback 生命周期测试，并已随 `730f1b5` 提交。此前最终审计记录全量回归为 `447 passed, 3 skipped`；本轮没有重新运行 pytest。
 - 3B-2-3-2-S1 已创建 `remoteagent-security-audit`、`remoteagent-task-lifecycle`、`remoteagent-testing` 三个 P0 Project Skills，0.148.0 和 0.164.0 Discovery 均发现三个目标 Skills 且 errors=0，并已提交到 `ba47116`。真实模型侧 `$skill-name` 使用效果仍未验证。
-- 3B-2-3-2-S2 已完成四份架构文档一致性修正并建立根目录 `AGENTS.md`，同时更新 Skills 管理说明；该阶段当前仍未提交。
+- 3B-2-3-2-S2 已完成架构文档一致性修正并建立根目录 `AGENTS.md`，同时更新 Skills 管理说明，相关文档已提交到 `77a154d docs: reconcile architecture and development guidance`。
+- 3B-3-0 已完成 CodexAdapter 真实调用链、Provider、凭证、隔离、取消、超时、Supervisor 和现有测试边界审计，并形成 [真实 Provider E2E 方案](validation/3B-3_Codex_Real_Provider_E2E_Plan.md)。状态为方案完成、真实调用未执行；真实 Provider E2E 仍为 `planned`，并受凭证脱敏预检、用户 Provider 选择和费用授权约束。
+- 3B-3-1A 已实现基于已知 Secret 精确值的流式 `SecretRedactor`：Supervisor 在 stdout/stderr 进入内存缓冲和 spool 前完成脱敏，CodexAdapter 在事件、最终回答、摘要和异常处提供二次防线。输出脱敏相关 Gate E0 子项通过；真实调用仍因 Tool/Shell 环境继承未完成可靠验证而阻断。
+- 3B-3-1B 已实现 `tests/e2e/mock_responses_provider.py`、`verify_codex_tool_environment.py` 与 `verify_remoteagent_codex_integration.py`，分别覆盖独立 CLI 和真实 RemoteAgent 执行链。两个 CLI 的 Provider 请求、合成认证和固定 Tool Call 已验证；Tool 执行被当前环境 policy 拒绝，Shell/孙进程与安全 Sentinel 结果仍未获得，因此 Gate E0 不能改为 PASS。
 
-阶段 3 继续保持 `in_progress`，直到当前 3B 工作区完成最终核对，以及明确决定是否实施仍需单独设计的能力。critical、owner + admin 双重审批和历史 Task 重新授权没有被本轮路线图更新开放。
+阶段 3 继续保持 `in_progress`，直到真实 Provider E2E 和剩余 Agent 能力完成独立验证。critical、owner + admin 双重审批和历史 Task 重新授权没有被本轮路线图更新开放。
 
 ## 阶段 4：Web 管理界面（in_progress）
 
