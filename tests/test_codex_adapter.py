@@ -9,8 +9,16 @@ from sqlalchemy.orm import sessionmaker
 from backend.adapters.base import AdapterResult, TaskCancelled, TaskInput, TaskTimedOut
 from backend.adapters.codex_adapter import CodexAdapter
 from backend.adapters.codex_cli import CodexCliError, CodexCliPaths
+from backend.services.task_state_machine import TaskStateMachine, append_event
 from backend.settings import Settings
-from backend.storage.models import Base, Project, SessionRecord, Task, User
+from backend.storage.models import (
+    Base,
+    Project,
+    SessionRecord,
+    Task,
+    TaskEvent,
+    User,
+)
 from backend.storage.models.agent_session import AgentSession
 from backend.storage.models.base import utc_now
 
@@ -167,6 +175,145 @@ def test_new_session_succeeds_and_persists_thread_id(db_factory, tmp_path):
         )
         assert agent is not None and agent.native_session_id == "thread-abc"
     assert any(kind == "agent.output" for kind, _c, _m in events)
+
+
+def test_codex_adapter_redacts_exact_provider_secret_from_all_outputs(
+    db_factory, tmp_path, monkeypatch
+):
+    from backend.adapters import codex_adapter as adapter_module
+
+    secret = "sk-test-remoteagent-123456789"
+    root = tmp_path / "proj"
+    root.mkdir()
+    task_id, _user_id, _session_id, project_id = seed_codex_task(
+        db_factory, root
+    )
+    monkeypatch.setattr(
+        adapter_module,
+        "build_provider_env",
+        lambda _settings, _spec: {"DEEPSEEK_API_KEY": secret},
+    )
+    stdout = make_items_stdout(
+        [agent_message(f"credential {secret}")]
+    )
+    stderr = f"DEEPSEEK_API_KEY={secret}\n".encode("utf-8")
+    adapter = CodexAdapter(
+        db_factory,
+        Settings(
+            codex_provider="deepseek",
+            codex_output_poll_interval=0.01,
+        ),
+        cli_paths=make_cli_paths(tmp_path / "cli"),
+        project_root=tmp_path,
+    )
+    supervisor = FakeSupervisor(
+        stdout=stdout,
+        stderr=stderr,
+        exit_code=0,
+        state="succeeded",
+    )
+    events = []
+
+    def capture(kind, content, metadata):
+        events.append((kind, content, metadata))
+        with db_factory() as db:
+            task = db.get(Task, task_id)
+            append_event(db, task, kind, content, metadata)
+            db.commit()
+
+    result = adapter.execute(
+        TaskInput(task_id, project_id, "codex", "hello", 30),
+        emit=capture,
+        cancellation_requested=lambda: False,
+        process_supervisor=supervisor,
+    )
+    assert result.succeeded is True
+    assert result.final_answer == "credential [REDACTED]"
+    assert result.summary == "credential [REDACTED]"
+    assert secret not in str(events)
+    assert any(
+        kind == "task.log"
+        and content == "DEEPSEEK_API_KEY=[REDACTED]\n"
+        for kind, content, _metadata in events
+    )
+    assert any(
+        kind == "agent.output"
+        and content == "credential [REDACTED]"
+        for kind, content, _metadata in events
+    )
+    with db_factory() as db:
+        persisted = list(
+            db.scalars(
+                select(TaskEvent)
+                .where(TaskEvent.task_id == task_id)
+                .order_by(TaskEvent.sequence)
+            )
+        )
+    assert persisted
+    assert secret not in str(
+        [(event.content, event.metadata_json) for event in persisted]
+    )
+    assert any(
+        event.event_type == "task.log"
+        and event.content == "DEEPSEEK_API_KEY=[REDACTED]\n"
+        for event in persisted
+    )
+
+    with db_factory() as db:
+        TaskStateMachine(db).transition(
+            task_id,
+            "succeeded",
+            "task.succeeded",
+            content=result.summary,
+            result_summary=result.summary,
+            error_message=result.error_message,
+        )
+        db.commit()
+        task = db.get(Task, task_id)
+        assert secret not in (task.result_summary or "")
+        assert secret not in (task.error_message or "")
+        assert task.result_summary == "credential [REDACTED]"
+
+
+def test_codex_adapter_redacts_secret_from_start_failure(
+    db_factory, tmp_path, monkeypatch
+):
+    from backend.adapters import codex_adapter as adapter_module
+
+    secret = "sk-test-remoteagent-start-failure"
+    root = tmp_path / "proj"
+    root.mkdir()
+    task_id, _user_id, _session_id, project_id = seed_codex_task(
+        db_factory, root
+    )
+    monkeypatch.setattr(
+        adapter_module,
+        "build_provider_env",
+        lambda _settings, _spec: {"DEEPSEEK_API_KEY": secret},
+    )
+
+    class FailingStartSupervisor(FakeSupervisor):
+        def start(self, command, *, cwd=None, env=None, stdio=False):
+            raise RuntimeError(f"startup failed with {secret}")
+
+    adapter = CodexAdapter(
+        db_factory,
+        Settings(
+            codex_provider="deepseek",
+            codex_output_poll_interval=0.01,
+        ),
+        cli_paths=make_cli_paths(tmp_path / "cli"),
+        project_root=tmp_path,
+    )
+    with pytest.raises(CodexCliError) as error:
+        adapter.execute(
+            TaskInput(task_id, project_id, "codex", "hello", 30),
+            emit=lambda _kind, _content, _metadata: None,
+            cancellation_requested=lambda: False,
+            process_supervisor=FailingStartSupervisor(),
+        )
+    assert secret not in str(error.value)
+    assert "[REDACTED]" in str(error.value)
 
 
 def test_existing_native_session_is_resumed(db_factory, tmp_path):

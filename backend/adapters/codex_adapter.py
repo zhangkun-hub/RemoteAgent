@@ -32,6 +32,11 @@ from backend.adapters.codex_jsonl import (
     extract_usage,
 )
 from backend.process.ipc import OutputOverflowError, StdinBackpressure
+from backend.security.redaction import (
+    redact_metadata,
+    redact_text,
+    secret_values_from_env,
+)
 from backend.services.session_service import SessionService
 from backend.settings import Settings
 from backend.storage.models import AgentSession, Project, Task, User
@@ -94,13 +99,31 @@ class CodexAdapter:
             skip_git_repo_check=self.settings.codex_skip_git_repo_check,
         )
         assert_no_forbidden_arguments(argv)
-        env = build_env(paths, extra=build_provider_env(self.settings, spec))
+        provider_env = build_provider_env(self.settings, spec)
+        redaction_secrets = secret_values_from_env(provider_env)
+        env = build_env(paths, extra=provider_env)
 
-        emit("task.progress", "Starting Codex CLI", {"agent": "codex", "phase": "start"})
+        def safe_emit(
+            event_type: str,
+            content: str | None,
+            metadata: dict | None,
+        ) -> None:
+            emit(
+                event_type,
+                redact_text(content, redaction_secrets)
+                if content is not None
+                else None,
+                redact_metadata(metadata, redaction_secrets)
+                if metadata is not None
+                else None,
+            )
+
+        safe_emit("task.progress", "Starting Codex CLI", {"agent": "codex", "phase": "start"})
         try:
             managed = process_supervisor.start(argv, cwd=working_directory, env=env, stdio=True)
         except Exception as exc:
-            raise CodexCliError(f"Could not start Codex CLI: {exc}") from exc
+            detail = redact_text(str(exc), redaction_secrets)
+            raise CodexCliError(f"Could not start Codex CLI: {detail}") from None
 
         if not self._deliver_prompt(process_supervisor, task.description.encode("utf-8")):
             process_supervisor.terminate(managed)
@@ -156,7 +179,7 @@ class CodexAdapter:
                     if data:
                         progressed = True
                         for event in parser.feed(data):
-                            self._apply_event(event, state, emit)
+                            self._apply_event(event, state, safe_emit)
                             self._persist_thread_id(
                                 event, state, native_session_id, session_id, user_id, agent_session_id
                             )
@@ -168,7 +191,7 @@ class CodexAdapter:
                     )
                     if data:
                         progressed = True
-                        emit(
+                        safe_emit(
                             "task.log",
                             data.decode("utf-8", errors="replace")[:4000],
                             {"agent": "codex", "stream": "stderr"},
@@ -177,7 +200,7 @@ class CodexAdapter:
                     time.sleep(self.settings.codex_output_poll_interval)
 
             for event in parser.finalize():
-                self._apply_event(event, state, emit)
+                self._apply_event(event, state, safe_emit)
                 self._persist_thread_id(
                     event, state, native_session_id, session_id, user_id, agent_session_id
                 )
@@ -196,12 +219,18 @@ class CodexAdapter:
             exit_code = result.exit_code
         except OutputOverflowError as exc:
             return AdapterResult(
-                False, "Codex output overflowed", exit_code=1, error_message=str(exc)
+                False,
+                "Codex output overflowed",
+                exit_code=1,
+                error_message=redact_text(str(exc), redaction_secrets),
             )
         except CodexJsonlError as exc:
             process_supervisor.terminate(managed)
             return AdapterResult(
-                False, "Codex output could not be parsed", exit_code=1, error_message=str(exc)
+                False,
+                "Codex output could not be parsed",
+                exit_code=1,
+                error_message=redact_text(str(exc), redaction_secrets),
             )
         except (TaskCancelled, TaskTimedOut):
             raise
@@ -212,9 +241,16 @@ class CodexAdapter:
             and not state["saw_error"]
             and exit_code == 0
         )
-        summary = state["final_text"] or ("Codex completed" if succeeded else "Codex failed")
+        summary = redact_text(
+            state["final_text"] or ("Codex completed" if succeeded else "Codex failed"),
+            redaction_secrets,
+        )
         error_message = None if succeeded else "Codex run did not reach a successful terminal state"
-        final_answer = state["final_text"] or None
+        final_answer = (
+            redact_text(state["final_text"], redaction_secrets)
+            if state["final_text"]
+            else None
+        )
         final_answer_truncated = False
         if final_answer is not None and len(final_answer) > FINAL_ANSWER_CHAR_LIMIT:
             final_answer = final_answer[:FINAL_ANSWER_CHAR_LIMIT]

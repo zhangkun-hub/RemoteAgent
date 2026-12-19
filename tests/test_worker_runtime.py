@@ -924,6 +924,64 @@ def test_supervisor_rejects_start_after_stop_confirmation(file_store):
         service._start_process(SimpleNamespace(worker_id="test"), task, execution_id, job_id, {"argv": [sys.executable]})
 
 
+def test_supervisor_start_failure_redacts_synthetic_provider_secret(
+    file_store, tmp_path, monkeypatch
+):
+    _engine, factory = file_store
+    task_id, *_ = add_task(factory)
+    execution_id = uuid4()
+    job_id = uuid4()
+    with factory() as db:
+        with transaction(db):
+            TaskStateMachine(db).transition(task_id, "running", "task.started")
+            task = db.get(Task, task_id)
+            append_event(
+                db,
+                task,
+                "execution.created",
+                metadata={
+                    "execution_id": str(execution_id),
+                    "job_id": str(job_id),
+                },
+            )
+            db.expunge(task)
+
+    from types import SimpleNamespace
+    from backend.process import supervisor_service as service_module
+    from backend.process.supervisor_service import SupervisorService, SupervisorState
+
+    secret = "sk-test-remoteagent-startup-failure"
+
+    def fail_start(*_args, **_kwargs):
+        raise RuntimeError(f"process launch failed with {secret}")
+
+    monkeypatch.setattr(
+        service_module.ProcessSupervisor,
+        "start",
+        fail_start,
+    )
+    service = SupervisorService(
+        factory,
+        Settings(supervisor_spool_dir=str(tmp_path / "spool")),
+    )
+    service._set_state(SupervisorState.READY)
+    request = {
+        "argv": [sys.executable, "-c", "pass"],
+        "env": {"DEEPSEEK_API_KEY": secret},
+        "stdio": True,
+    }
+    with pytest.raises(RuntimeError) as error:
+        service._start_process(
+            SimpleNamespace(worker_id="test-worker", instance_id=uuid4()),
+            task,
+            execution_id,
+            job_id,
+            request,
+        )
+    assert secret not in str(error.value)
+    assert "[REDACTED]" in str(error.value)
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Named Pipe and Job Object integration requires Windows")
 def test_named_pipe_launches_and_stops_real_job_process(file_store):
     _engine, factory = file_store
@@ -1085,6 +1143,119 @@ def test_named_pipe_stdio_write_read_and_sequence_resume(file_store, tmp_path):
 
         result = client.wait(managed, timeout_seconds=10)
         assert result.state == "succeeded"
+        client.close()
+        client.acknowledge_finished()
+    finally:
+        pipe.stop()
+        server.join(timeout=2)
+        if client.execution_id:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Named Pipe secret redaction requires Windows")
+def test_named_pipe_supervisor_redacts_env_secret_before_spool(file_store, tmp_path):
+    _engine, factory = file_store
+    task_id, *_ = add_task(factory)
+    worker_id, worker_instance_id, execution_id, job_id = _seed_running_execution(
+        factory, task_id
+    )
+
+    from backend.process.supervisor_service import SupervisorService, SupervisorState
+
+    secret = "sk-test-remoteagent-supervisor-123456789"
+    secret_bytes = secret.encode("utf-8")
+    pipe_name = f"RemoteAgent.Test.{uuid4().hex}"
+    spool_root = tmp_path / "spool"
+    service = SupervisorService(
+        factory,
+        Settings(
+            supervisor_pipe_name=pipe_name,
+            supervisor_spool_dir=str(spool_root),
+            supervisor_output_memory_limit=4096,
+            supervisor_output_global_limit=1024 * 1024,
+            supervisor_output_execution_limit=1024 * 1024,
+        ),
+    )
+    service._set_state(SupervisorState.READY)
+    pipe = NamedPipe(pipe_name)
+    server = threading.Thread(
+        target=pipe.serve_forever,
+        args=(service._dispatch,),
+        daemon=True,
+    )
+    server.start()
+    assert pipe.ready.wait(3)
+    client = SupervisorClient(
+        pipe_name,
+        worker_id=worker_id,
+        instance_id=str(worker_instance_id),
+        process_id=os.getpid(),
+    )
+    client.bind_execution(str(task_id), str(execution_id), str(job_id))
+    script = """
+import os
+import sys
+
+secret = os.environ["DEEPSEEK_API_KEY"].encode("utf-8")
+pad = b"Z" * 7000
+sys.stdout.buffer.write(b"DEEPSEEK_API_KEY=" + secret[:15])
+sys.stdout.buffer.flush()
+sys.stdout.buffer.write(secret[15:] + b"\\n" + pad)
+sys.stdout.buffer.flush()
+sys.stderr.buffer.write(b"credential=" + secret[:8])
+sys.stderr.buffer.flush()
+sys.stderr.buffer.write(secret[8:] + b"\\n" + pad)
+sys.stderr.buffer.flush()
+"""
+    child_env = {
+        "SystemRoot": os.environ.get("SystemRoot", r"C:\Windows"),
+        "WINDIR": os.environ.get("WINDIR", r"C:\Windows"),
+        "PATH": os.environ.get("PATH", ""),
+        "PATHEXT": os.environ.get("PATHEXT", ".EXE"),
+        "TEMP": os.environ.get("TEMP", str(tmp_path)),
+        "TMP": os.environ.get("TMP", str(tmp_path)),
+        "DEEPSEEK_API_KEY": secret,
+    }
+    try:
+        managed = client.start(
+            [sys.executable, "-c", script],
+            env=child_env,
+            stdio=True,
+        )
+        streams = {}
+        for stream in ("stdout", "stderr"):
+            chunks = []
+            sequence = 0
+            while True:
+                _name, sequence, data, eof = client.read_output(
+                    stream,
+                    after_seq=sequence,
+                    max_bytes=65536,
+                )
+                if data:
+                    chunks.append(data)
+                if eof:
+                    break
+            streams[stream] = b"".join(chunks)
+        result = client.wait(managed, timeout_seconds=10)
+
+        assert result.state == "succeeded"
+        assert secret_bytes not in streams["stdout"]
+        assert secret_bytes not in streams["stderr"]
+        assert b"DEEPSEEK_API_KEY=[REDACTED]" in streams["stdout"]
+        assert b"credential=[REDACTED]" in streams["stderr"]
+
+        spool_dir = spool_root / f"exec-{execution_id}"
+        stdout_spool = (spool_dir / "stdout.bin").read_bytes()
+        stderr_spool = (spool_dir / "stderr.bin").read_bytes()
+        assert stdout_spool
+        assert stderr_spool
+        assert secret_bytes not in stdout_spool
+        assert secret_bytes not in stderr_spool
+
         client.close()
         client.acknowledge_finished()
     finally:

@@ -33,6 +33,7 @@ from backend.process.stdio import (
 )
 from backend.services.db import transaction
 from backend.services.task_state_machine import TaskStateMachine, append_event
+from backend.security.redaction import redact_text, secret_values_from_env
 from backend.settings import Settings
 from backend.storage.models import Task, TaskEvent, Worker
 from backend.storage.models.base import utc_now
@@ -244,6 +245,8 @@ class SupervisorService:
             raise ValueError("command must be a non-empty list of strings")
         if env is not None and (not isinstance(env, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in env.items())):
             raise ValueError("env must map strings to strings")
+        redaction_secrets = secret_values_from_env(env)
+        stdio_endpoint = None
         with self._runtime_lock:
             if execution_id in self._runtimes:
                 raise RuntimeError("This execution already has a process runtime")
@@ -288,6 +291,7 @@ class SupervisorService:
                         stderr,
                         StdinController(self.settings.supervisor_stdin_max_pending),
                         overflow_callback=lambda stream, eid=execution_id: self._handle_output_overflow(eid, stream),
+                        redaction_secrets=redaction_secrets,
                     )
                     runtime.stdio = stdio_endpoint
                 runtime.process = controller.start(
@@ -310,18 +314,26 @@ class SupervisorService:
                     "pid": runtime.process.process_id,
                     "process_started_at": runtime.process.process_started_at.isoformat(),
                 }
-            except Exception:
+            except Exception as exc:
                 self._set_state(SupervisorState.DEGRADED)
                 try:
                     controller.close()
                 except Exception:
                     logger.exception("Could not confirm failed process launch cleanup execution_id=%s", execution_id)
+                if stdio_endpoint is not None:
+                    try:
+                        stdio_endpoint.finalize()
+                    except Exception:
+                        logger.exception("Could not finalize failed stdio cleanup execution_id=%s", execution_id)
                 if runtime.spool_quota is not None:
                     runtime.spool_quota.remove_all()
                     runtime.spool_quota = None
                 if runtime.spool_dir is not None:
                     SpoolStore.remove_execution_dir(runtime.spool_dir)
                     runtime.spool_dir = None
+                safe_message = redact_text(str(exc), redaction_secrets)
+                if safe_message != str(exc):
+                    raise RuntimeError(safe_message) from None
                 raise
 
     def _process_status(self, execution_id: UUID) -> dict[str, Any]:

@@ -21,10 +21,13 @@ import os
 import stat
 import threading
 import time
+from collections.abc import Iterable
 from collections import deque
 from ctypes import wintypes
 from pathlib import Path
 from typing import Callable
+
+from backend.security.redaction import SecretRedactor
 
 logger = logging.getLogger(__name__)
 
@@ -516,6 +519,7 @@ class StdioEndpoint:
         stderr: StreamBuffer,
         stdin: StdinController,
         overflow_callback: Callable[[str], None] | None = None,
+        redaction_secrets: Iterable[str | bytes] | None = None,
     ):
         self.stdout = stdout
         self.stderr = stderr
@@ -523,6 +527,10 @@ class StdioEndpoint:
         self._overflow_callback = overflow_callback
         self._handles: dict[str, int] = {}
         self._threads: list[threading.Thread] = []
+        self._finalized = False
+        secrets = tuple(redaction_secrets or ())
+        self._stdout_redactor = SecretRedactor(secrets)
+        self._stderr_redactor = SecretRedactor(secrets)
 
     def start(self, stdin_write: int, stdout_read: int, stderr_read: int) -> None:
         self._handles = {
@@ -534,13 +542,13 @@ class StdioEndpoint:
         self._threads = [
             threading.Thread(
                 target=self._drain,
-                args=("stdout", stdout_read, self.stdout),
+                args=("stdout", stdout_read, self.stdout, self._stdout_redactor),
                 name="remote-agent-stdout-reader",
                 daemon=True,
             ),
             threading.Thread(
                 target=self._drain,
-                args=("stderr", stderr_read, self.stderr),
+                args=("stderr", stderr_read, self.stderr, self._stderr_redactor),
                 name="remote-agent-stderr-reader",
                 daemon=True,
             ),
@@ -548,8 +556,26 @@ class StdioEndpoint:
         for thread in self._threads:
             thread.start()
 
-    def _drain(self, name: str, handle: int, buffer: StreamBuffer) -> None:
+    def _drain(
+        self,
+        name: str,
+        handle: int,
+        buffer: StreamBuffer,
+        redactor: SecretRedactor,
+    ) -> None:
         kernel32 = _kernel32()
+        overflowed = False
+
+        def append_safe(data: bytes) -> None:
+            nonlocal overflowed
+            if not data or overflowed:
+                return
+            try:
+                buffer.append(data)
+            except OutputOverflow:
+                overflowed = True
+                self._on_overflow(name)
+
         try:
             while True:
                 read_buffer = ctypes.create_string_buffer(self.READ_BLOCK)
@@ -564,19 +590,21 @@ class StdioEndpoint:
                     raise ctypes.WinError(error)
                 if read.value == 0:
                     break
-                try:
-                    buffer.append(read_buffer.raw[: read.value])
-                except OutputOverflow:
-                    self._on_overflow(name)
+                append_safe(redactor.feed(read_buffer.raw[: read.value]))
+                if overflowed:
                     break
+            if not overflowed:
+                append_safe(redactor.finalize())
             buffer.mark_eof()
         except Exception:
             logger.exception("Could not drain child %s", name)
             try:
+                append_safe(redactor.finalize())
                 buffer.mark_eof()
             except Exception:
                 pass
         finally:
+            redactor.release()
             kernel32.CloseHandle(handle)
 
     def _on_overflow(self, stream: str) -> None:
@@ -613,6 +641,9 @@ class StdioEndpoint:
         return self.stdout.overflowed or self.stderr.overflowed
 
     def finalize(self) -> None:
+        if self._finalized:
+            return
+        self._finalized = True
         kernel32 = _kernel32()
         for handle in self._handles.values():
             try:
@@ -626,6 +657,8 @@ class StdioEndpoint:
         for thread in self._threads:
             if thread.is_alive():
                 thread.join(timeout=2)
+        self._stdout_redactor.release()
+        self._stderr_redactor.release()
         self.stdout.close()
         self.stderr.close()
         self._handles.clear()

@@ -181,13 +181,27 @@ def test_forced_supervisor_process_exit_closes_job_and_kills_child(tmp_path):
             host.wait(timeout=5)
 
 
-def _make_endpoint(tmp_path, *, memory_limit=8 * 1024 * 1024, execution_limit=256 * 1024 * 1024, max_pending=32, overflow_callback=None):
+def _make_endpoint(
+    tmp_path,
+    *,
+    memory_limit=8 * 1024 * 1024,
+    execution_limit=256 * 1024 * 1024,
+    max_pending=32,
+    overflow_callback=None,
+    redaction_secrets=None,
+):
     store = SpoolStore(tmp_path, global_limit=1024 * 1024 * 1024)
     quota = ExecutionSpool(execution_limit, store)
     stdout = StreamBuffer("stdout", tmp_path / "stdout.bin", memory_limit, quota)
     stderr = StreamBuffer("stderr", tmp_path / "stderr.bin", memory_limit, quota)
     stdin = StdinController(max_pending)
-    return StdioEndpoint(stdout, stderr, stdin, overflow_callback=overflow_callback)
+    return StdioEndpoint(
+        stdout,
+        stderr,
+        stdin,
+        overflow_callback=overflow_callback,
+        redaction_secrets=redaction_secrets,
+    )
 
 
 def _drain(endpoint, stream):
@@ -260,6 +274,66 @@ def test_stdio_separates_stdout_and_stderr(tmp_path):
         assert _drain(endpoint, "stderr") == b"ERR"
         result = supervisor.wait(managed, timeout_seconds=10)
         assert result.state == "succeeded"
+    finally:
+        supervisor.close()
+
+
+def test_stdio_redacts_secret_before_ipc_and_spool(tmp_path):
+    secret = "sk-test-remoteagent-123456789"
+    secret_bytes = secret.encode("utf-8")
+    endpoint = _make_endpoint(
+        tmp_path,
+        memory_limit=4096,
+        execution_limit=1024 * 1024,
+        redaction_secrets=(secret,),
+    )
+    script = """
+import os
+import sys
+import time
+
+secret = os.environ["DEEPSEEK_API_KEY"].encode("utf-8")
+stdout_pad = b"A" * 7000
+sys.stdout.buffer.write(
+    b"prefix-" + stdout_pad[:2600] + b"DEEPSEEK_API_KEY=" + secret[:12]
+)
+sys.stdout.buffer.flush()
+time.sleep(0.05)
+sys.stdout.buffer.write(secret[12:] + b"\\n" + stdout_pad)
+sys.stdout.buffer.flush()
+
+stderr_pad = b"B" * 6000
+sys.stderr.buffer.write(b"credential=" + secret[:9])
+sys.stderr.buffer.flush()
+time.sleep(0.05)
+sys.stderr.buffer.write(secret[9:] + b"\\n" + stderr_pad)
+sys.stderr.buffer.flush()
+"""
+    child_env = os.environ.copy()
+    child_env["DEEPSEEK_API_KEY"] = secret
+    supervisor = ProcessSupervisor()
+    try:
+        managed = supervisor.start(
+            [sys.executable, "-c", script],
+            env=child_env,
+            stdio_endpoint=endpoint,
+        )
+        stdout = _drain(endpoint, "stdout")
+        stderr = _drain(endpoint, "stderr")
+        result = supervisor.wait(managed, timeout_seconds=10)
+
+        assert result.state == "succeeded"
+        assert secret_bytes not in stdout
+        assert secret_bytes not in stderr
+        assert b"DEEPSEEK_API_KEY=[REDACTED]" in stdout
+        assert b"credential=[REDACTED]" in stderr
+
+        stdout_spool = (tmp_path / "stdout.bin").read_bytes()
+        stderr_spool = (tmp_path / "stderr.bin").read_bytes()
+        assert stdout_spool
+        assert stderr_spool
+        assert secret_bytes not in stdout_spool
+        assert secret_bytes not in stderr_spool
     finally:
         supervisor.close()
 
