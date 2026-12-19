@@ -3,12 +3,701 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
     <title>RemoteAgent</title>
+    <link rel="stylesheet" href="/static/styles.css">
+    <script src="/static/app.js" defer></script>
   </head>
-  <body>
-    <main>
-      <h1>RemoteAgent</h1>
-      <p>前端骨架，管理界面将在后续阶段实现。</p>
-    </main>
+  <body data-render-mode="ra-p1">
+    <div class="app-shell">
+      <header class="app-header">
+        <div class="brand-block">
+          <span class="brand-mark" aria-hidden="true">RA</span>
+          <div>
+            <p class="eyebrow">Local Agent Console</p>
+            <h1>RemoteAgent</h1>
+          </div>
+        </div>
+        <div class="header-actions">
+          <span id="current-user" class="user-badge" hidden></span>
+          <button id="logout-button" class="logout-button" type="button" hidden>
+            退出
+          </button>
+        </div>
+      </header>
+
+      <main id="app-content" class="app-content">
+        <section
+          id="auth-loading-view"
+          class="view"
+          data-view="initializing"
+          aria-labelledby="auth-loading-title"
+          aria-live="polite"
+        >
+          <div class="panel loading-panel">
+            <span class="loading-indicator" aria-hidden="true"></span>
+            <h2 id="auth-loading-title">正在确认登录状态</h2>
+            <p class="placeholder-text">
+              正在安全连接 RemoteAgent 后端，请稍候。
+            </p>
+          </div>
+        </section>
+
+        <section
+          id="login-view"
+          class="view"
+          data-view="login"
+          aria-labelledby="login-title"
+          hidden
+        >
+          <div class="panel login-panel">
+            <p class="section-kicker">Authentication</p>
+            <h2 id="login-title">登录 RemoteAgent</h2>
+            <p class="placeholder-text">
+              使用本机 RemoteAgent 账户登录。会话 Cookie 由后端安全设置，页面不会保存密码或认证 Token。
+            </p>
+
+            <div
+              id="auth-error-panel"
+              class="form-message error-message"
+              role="alert"
+              hidden
+            >
+              <span id="auth-error-message"></span>
+              <button
+                id="auth-retry-button"
+                class="secondary-button"
+                type="button"
+              >
+                重试连接
+              </button>
+            </div>
+
+            <form id="login-form" class="login-form" novalidate>
+              <label for="login-username">用户名</label>
+              <input
+                id="login-username"
+                name="username"
+                type="text"
+                autocomplete="username"
+                maxlength="100"
+                required
+              >
+
+              <label for="login-password">密码</label>
+              <input
+                id="login-password"
+                name="password"
+                type="password"
+                autocomplete="current-password"
+                maxlength="4096"
+                required
+              >
+
+              <p
+                id="login-message"
+                class="form-message"
+                role="status"
+                aria-live="polite"
+              ></p>
+
+              <button id="login-submit" class="primary-button" type="submit">
+                登录
+              </button>
+            </form>
+          </div>
+        </section>
+
+        <section
+          id="main-view"
+          class="view"
+          data-view="main"
+          aria-labelledby="main-title"
+        >
+          <div class="page-intro">
+            <p class="section-kicker">Workspace</p>
+            <h2 id="main-title">项目、会话与任务</h2>
+            <p class="placeholder-text">
+              管理项目、会话和任务，并处理等待当前用户审批的执行请求。
+            </p>
+            <p
+              id="main-message"
+              class="form-message"
+              role="status"
+              aria-live="polite"
+            ></p>
+          </div>
+
+          <section
+            class="selection-summary"
+            aria-label="当前选择"
+          >
+            <div class="summary-item">
+              <span class="summary-label">当前项目</span>
+              <strong id="selected-project-summary" class="summary-value">
+                未选择
+              </strong>
+            </div>
+            <div class="summary-item">
+              <span class="summary-label">当前会话</span>
+              <strong id="selected-session-summary" class="summary-value">
+                未选择
+              </strong>
+            </div>
+          </section>
+
+          <div class="section-grid">
+            <section
+              id="project-section"
+              class="feature-card resource-section"
+              aria-labelledby="project-title"
+            >
+              <span class="card-index" aria-hidden="true">01</span>
+              <h3 id="project-title">Project</h3>
+              <p class="section-description">
+                浏览当前账户的项目，或将已有目录安全映射为项目。
+              </p>
+
+              <p
+                id="project-load-status"
+                class="load-state"
+                role="status"
+                aria-live="polite"
+              >
+                尚未加载项目。
+              </p>
+              <p
+                id="project-message"
+                class="form-message"
+                role="status"
+                aria-live="polite"
+              ></p>
+
+              <div
+                id="project-list"
+                class="resource-list"
+                aria-live="polite"
+              ></div>
+
+              <div class="inline-actions">
+                <button
+                  id="project-retry-button"
+                  class="secondary-button"
+                  type="button"
+                  hidden
+                >
+                  重试加载项目
+                </button>
+                <button
+                  id="project-load-more-button"
+                  class="secondary-button"
+                  type="button"
+                  hidden
+                >
+                  加载更多项目
+                </button>
+              </div>
+
+              <details class="action-disclosure">
+                <summary>新建 RemoteAgent 项目</summary>
+                <form id="managed-project-form" class="stack-form" novalidate>
+                  <label for="managed-project-name">项目名称</label>
+                  <input
+                    id="managed-project-name"
+                    name="name"
+                    type="text"
+                    maxlength="160"
+                    autocomplete="off"
+                    required
+                  >
+
+                  <label for="managed-project-description">描述（可选）</label>
+                  <textarea
+                    id="managed-project-description"
+                    name="description"
+                    maxlength="2000"
+                  ></textarea>
+
+                  <p
+                    id="managed-project-message"
+                    class="form-message"
+                    role="status"
+                    aria-live="polite"
+                  ></p>
+                  <button
+                    id="managed-project-submit"
+                    class="primary-button"
+                    type="submit"
+                  >
+                    创建项目
+                  </button>
+                </form>
+              </details>
+
+              <details class="action-disclosure">
+                <summary>注册已有项目目录</summary>
+                <form id="existing-project-form" class="stack-form" novalidate>
+                  <label for="existing-project-name">项目名称</label>
+                  <input
+                    id="existing-project-name"
+                    name="name"
+                    type="text"
+                    maxlength="160"
+                    autocomplete="off"
+                    required
+                  >
+
+                  <label for="existing-project-path">本机目录路径</label>
+                  <input
+                    id="existing-project-path"
+                    name="root_path"
+                    type="text"
+                    maxlength="1024"
+                    autocomplete="off"
+                    spellcheck="false"
+                    required
+                  >
+                  <p class="field-help">
+                    仅提交路径文本，不移动或修改原项目目录。路径必须位于后端配置的允许范围内。
+                  </p>
+
+                  <label for="existing-project-description">描述（可选）</label>
+                  <textarea
+                    id="existing-project-description"
+                    name="description"
+                    maxlength="2000"
+                  ></textarea>
+
+                  <p
+                    id="existing-project-message"
+                    class="form-message"
+                    role="status"
+                    aria-live="polite"
+                  ></p>
+                  <button
+                    id="existing-project-submit"
+                    class="primary-button"
+                    type="submit"
+                  >
+                    注册已有项目
+                  </button>
+                </form>
+              </details>
+            </section>
+
+            <section
+              id="session-section"
+              class="feature-card resource-section"
+              aria-labelledby="session-title"
+            >
+              <span class="card-index" aria-hidden="true">02</span>
+              <h3 id="session-title">Session</h3>
+              <p class="section-description">
+                浏览所选 Project 下的独立会话。
+              </p>
+
+              <p
+                id="session-load-status"
+                class="load-state"
+                role="status"
+                aria-live="polite"
+              >
+                请先选择一个项目。
+              </p>
+              <p
+                id="session-message"
+                class="form-message"
+                role="status"
+                aria-live="polite"
+              ></p>
+
+              <div
+                id="session-list"
+                class="resource-list"
+                aria-live="polite"
+              ></div>
+
+              <div class="inline-actions">
+                <button
+                  id="session-retry-button"
+                  class="secondary-button"
+                  type="button"
+                  hidden
+                >
+                  重试加载会话
+                </button>
+                <button
+                  id="session-load-more-button"
+                  class="secondary-button"
+                  type="button"
+                  hidden
+                >
+                  加载更多会话
+                </button>
+              </div>
+
+              <form id="session-form" class="stack-form" novalidate>
+                <fieldset id="session-create-fieldset" disabled>
+                  <legend>创建 Session</legend>
+                  <label for="session-title-input">标题（可选）</label>
+                  <input
+                    id="session-title-input"
+                    name="title"
+                    type="text"
+                    maxlength="200"
+                    autocomplete="off"
+                  >
+                  <p
+                    id="session-create-help"
+                    class="field-help"
+                  >
+                    请先选择 active Project。
+                  </p>
+                  <p
+                    id="session-create-message"
+                    class="form-message"
+                    role="status"
+                    aria-live="polite"
+                  ></p>
+                  <button
+                    id="session-submit"
+                    class="primary-button"
+                    type="submit"
+                  >
+                    创建 Session
+                  </button>
+                </fieldset>
+              </form>
+            </section>
+
+            <section
+              id="task-section"
+              class="feature-card resource-section"
+              aria-labelledby="task-title"
+            >
+              <span class="card-index" aria-hidden="true">03</span>
+              <h3 id="task-title">Task</h3>
+              <p class="section-description">
+                为当前 Session 创建任务并查看持久化的基本信息。
+              </p>
+
+              <p
+                id="task-load-status"
+                class="load-state"
+                role="status"
+                aria-live="polite"
+              >
+                请先选择一个 Session。
+              </p>
+              <p
+                id="task-message"
+                class="form-message"
+                role="status"
+                aria-live="polite"
+              ></p>
+
+              <div id="task-list" class="resource-list" aria-live="polite"></div>
+
+              <div class="inline-actions">
+                <button
+                  id="task-refresh-button"
+                  class="secondary-button"
+                  type="button"
+                  hidden
+                >
+                  刷新任务列表
+                </button>
+                <button
+                  id="task-load-more-button"
+                  class="secondary-button"
+                  type="button"
+                  hidden
+                >
+                  加载更多任务
+                </button>
+              </div>
+
+              <form id="task-form" class="stack-form task-form" novalidate>
+                <fieldset id="task-create-fieldset" disabled>
+                  <legend>新建 Task</legend>
+                  <p id="task-create-hint" class="field-help">
+                    请先选择一个 active Project 和 active Session。
+                  </p>
+                  <p class="field-help">
+                    创建后需要当前用户审批。审批通过只会使任务进入队列，之后仍需等待 Scheduler 和 Worker 领取执行。
+                  </p>
+                  <label for="task-description">任务描述</label>
+                  <textarea
+                    id="task-description"
+                    name="description"
+                    rows="5"
+                    required
+                  ></textarea>
+                  <p
+                    id="task-create-message"
+                    class="form-message"
+                    role="status"
+                    aria-live="polite"
+                  ></p>
+                  <button
+                    id="task-submit"
+                    class="primary-button"
+                    type="submit"
+                  >
+                    创建 Task
+                  </button>
+                </fieldset>
+              </form>
+            </section>
+
+            <section
+              id="approval-section"
+              class="feature-card resource-section"
+              aria-labelledby="approval-title"
+            >
+              <span class="card-index" aria-hidden="true">04</span>
+              <h3 id="approval-title">Approval</h3>
+              <p class="section-description">
+                查看当前账户的待审批任务，并执行 Owner Approve 或 Reject。
+              </p>
+
+              <p
+                id="approval-load-status"
+                class="load-state"
+                role="status"
+                aria-live="polite"
+              >
+                尚未加载待审批列表。
+              </p>
+              <p
+                id="approval-message"
+                class="form-message"
+                role="status"
+                aria-live="polite"
+              ></p>
+
+              <div
+                id="approval-list"
+                class="resource-list"
+                aria-live="polite"
+              ></div>
+
+              <div class="inline-actions">
+                <button
+                  id="approval-refresh-button"
+                  class="secondary-button"
+                  type="button"
+                  hidden
+                >
+                  刷新待审批列表
+                </button>
+                <button
+                  id="approval-load-more-button"
+                  class="secondary-button"
+                  type="button"
+                  hidden
+                >
+                  加载更多审批
+                </button>
+              </div>
+            </section>
+          </div>
+
+          <section
+            id="task-detail-section"
+            class="feature-card detail-panel"
+            aria-labelledby="task-detail-title"
+            hidden
+          >
+            <div class="detail-header">
+              <div>
+                <p class="section-kicker">Task Detail</p>
+                <h3 id="task-detail-title">任务详情</h3>
+              </div>
+              <button
+                id="task-detail-close-button"
+                class="secondary-button compact-button"
+                type="button"
+              >
+                关闭
+              </button>
+            </div>
+
+            <p
+              id="task-detail-load-status"
+              class="load-state"
+              role="status"
+              aria-live="polite"
+            ></p>
+            <p
+              id="task-detail-message"
+              class="form-message"
+              role="status"
+              aria-live="polite"
+            ></p>
+            <div id="task-detail-body" class="detail-body"></div>
+
+            <div class="inline-actions detail-actions">
+              <button
+                id="task-detail-refresh-button"
+                class="secondary-button"
+                type="button"
+                hidden
+              >
+                刷新详情与事件
+              </button>
+              <button
+                id="task-cancel-button"
+                class="reject-button"
+                type="button"
+                hidden
+              >
+                取消任务
+              </button>
+            </div>
+
+            <div
+              id="task-cancel-confirmation"
+              class="cancel-confirmation"
+              role="group"
+              aria-label="确认取消任务"
+              hidden
+            >
+              <p>
+                取消请求会交给 RemoteAgent 执行内核处理。如果任务正在运行，需要 Worker 和 Supervisor 确认实际进程停止。提交取消请求不代表进程已经停止。
+              </p>
+              <div class="approval-button-row">
+                <button
+                  id="task-cancel-confirm-button"
+                  class="reject-button"
+                  type="button"
+                >
+                  确认取消
+                </button>
+                <button
+                  id="task-cancel-back-button"
+                  class="secondary-button"
+                  type="button"
+                >
+                  返回
+                </button>
+              </div>
+            </div>
+
+            <p
+              id="task-cancel-message"
+              class="form-message"
+              role="status"
+              aria-live="polite"
+            ></p>
+
+            <div class="event-section">
+              <div class="detail-header">
+                <h4>执行事件</h4>
+              </div>
+              <p
+                id="task-events-status"
+                class="load-state"
+                role="status"
+                aria-live="polite"
+              ></p>
+              <p
+                id="task-events-message"
+                class="form-message"
+                role="status"
+                aria-live="polite"
+              ></p>
+              <ol id="task-events-list" class="event-timeline"></ol>
+              <button
+                id="task-events-load-more-button"
+                class="secondary-button"
+                type="button"
+                hidden
+              >
+                加载更多事件
+              </button>
+            </div>
+          </section>
+
+          <section
+            id="history-section"
+            class="feature-card history-card resource-section"
+            aria-labelledby="history-title"
+          >
+            <span class="card-index" aria-hidden="true">05</span>
+            <h3 id="history-title">History</h3>
+            <p class="section-description">
+              跨 Project 和 Session 浏览当前账户的历史任务。
+            </p>
+
+            <div class="history-toolbar">
+              <label for="history-status-filter">任务状态</label>
+              <select id="history-status-filter">
+                <option value="">全部</option>
+                <option value="pending_approval">等待审批</option>
+                <option value="queued">已进入队列</option>
+                <option value="running">正在执行</option>
+                <option value="succeeded">执行成功</option>
+                <option value="failed">执行失败</option>
+                <option value="cancelled">已取消</option>
+                <option value="timed_out">执行超时</option>
+                <option value="interrupted">执行中断</option>
+              </select>
+            </div>
+
+            <p
+              id="history-load-status"
+              class="load-state"
+              role="status"
+              aria-live="polite"
+            >
+              尚未加载历史任务。
+            </p>
+            <p
+              id="history-message"
+              class="form-message"
+              role="status"
+              aria-live="polite"
+            ></p>
+
+            <div
+              id="history-list"
+              class="resource-list history-list"
+              aria-live="polite"
+            ></div>
+
+            <div class="inline-actions">
+              <button
+                id="history-refresh-button"
+                class="secondary-button"
+                type="button"
+                hidden
+              >
+                刷新历史任务
+              </button>
+              <button
+                id="history-load-more-button"
+                class="secondary-button"
+                type="button"
+                hidden
+              >
+                加载更多历史
+              </button>
+            </div>
+            <p id="history-limit-note" class="field-help">
+              History 使用 offset/limit 分页，不提供总数或完整快照保证。
+            </p>
+          </section>
+        </section>
+      </main>
+
+      <nav id="bottom-nav" class="bottom-nav" aria-label="移动端主导航" hidden>
+        <button type="button" data-section-target="project-section">项目</button>
+        <button type="button" data-section-target="session-section">会话</button>
+        <button type="button" data-section-target="task-section">任务</button>
+        <button type="button" data-section-target="approval-section">审批</button>
+        <button type="button" data-section-target="history-section">历史</button>
+      </nav>
+    </div>
   </body>
 </html>

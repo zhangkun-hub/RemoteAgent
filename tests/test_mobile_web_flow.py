@@ -1,0 +1,5768 @@
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from backend.main import FRONTEND_DIR
+
+
+REQUIRED_SHELL_IDS = {
+    "auth-loading-view",
+    "login-view",
+    "main-view",
+    "login-form",
+    "login-username",
+    "login-password",
+    "login-submit",
+    "login-message",
+    "auth-error-panel",
+    "auth-retry-button",
+    "current-user",
+    "logout-button",
+    "bottom-nav",
+    "selected-project-summary",
+    "selected-session-summary",
+    "project-load-status",
+    "project-list",
+    "managed-project-form",
+    "existing-project-form",
+    "session-load-status",
+    "session-list",
+    "session-form",
+    "task-load-status",
+    "task-list",
+    "task-form",
+    "task-description",
+    "task-submit",
+    "approval-load-status",
+    "approval-list",
+    "task-detail-section",
+    "task-detail-body",
+    "task-detail-refresh-button",
+    "task-cancel-button",
+    "task-cancel-confirmation",
+    "task-cancel-confirm-button",
+    "task-cancel-back-button",
+    "task-events-list",
+    "task-events-load-more-button",
+    "history-status-filter",
+    "history-load-status",
+    "history-list",
+    "history-refresh-button",
+    "history-load-more-button",
+    "project-section",
+    "session-section",
+    "task-section",
+    "approval-section",
+    "history-section",
+}
+
+NODE_HARNESS = r"""
+const fs = require("node:fs");
+const vm = require("node:vm");
+
+const input = JSON.parse(fs.readFileSync(0, "utf8"));
+const appSource = fs.readFileSync(input.appPath, "utf8");
+
+class FakeElement {
+  constructor(id, options = {}) {
+    this.id = id;
+    this.dataset = { ...(options.dataset || {}) };
+    this.hidden = Boolean(options.hidden);
+    this.className = options.className || "";
+    this.type = options.type || "";
+    this.children = [];
+    this._textContent = options.textContent || "";
+    this.value = options.value || "";
+    this.disabled = Boolean(options.disabled);
+    this.listeners = new Map();
+    this.attributes = new Map();
+    this.scrolledIntoView = false;
+  }
+
+  get textContent() {
+    if (this.children.length > 0) {
+      return this.children.map((child) => child.textContent).join(" ");
+    }
+    return this._textContent;
+  }
+
+  set textContent(value) {
+    this._textContent = String(value ?? "");
+    if (this._textContent === "") {
+      this.children = [];
+    }
+  }
+
+  appendChild(child) {
+    this.children.push(child);
+    return child;
+  }
+
+  addEventListener(type, handler) {
+    const handlers = this.listeners.get(type) || [];
+    handlers.push(handler);
+    this.listeners.set(type, handlers);
+  }
+
+  dispatch(type, properties = {}) {
+    const event = {
+      type,
+      defaultPrevented: false,
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+      ...properties,
+    };
+    for (const handler of this.listeners.get(type) || []) {
+      handler(event);
+    }
+    return event;
+  }
+
+  setAttribute(name, value) {
+    this.attributes.set(name, String(value));
+  }
+
+  removeAttribute(name) {
+    this.attributes.delete(name);
+  }
+
+  scrollIntoView() {
+    this.scrolledIntoView = true;
+  }
+}
+
+const views = [
+  new FakeElement("auth-loading-view", {
+    dataset: { view: "initializing" },
+    hidden: false,
+  }),
+  new FakeElement("login-view", {
+    dataset: { view: "login" },
+    hidden: true,
+  }),
+  new FakeElement("main-view", {
+    dataset: { view: "main" },
+    hidden: true,
+  }),
+];
+
+const sectionTargets = [
+  "project-section",
+  "session-section",
+  "task-section",
+  "approval-section",
+  "history-section",
+].map(
+  (id) =>
+    new FakeElement(`nav-${id}`, {
+      dataset: { sectionTarget: id },
+    }),
+);
+
+const elements = {
+  "bottom-nav": new FakeElement("bottom-nav", { hidden: true }),
+  "current-user": new FakeElement("current-user", { hidden: true }),
+  "logout-button": new FakeElement("logout-button", {
+    hidden: true,
+    textContent: "退出",
+  }),
+  "login-form": new FakeElement("login-form", { hidden: false }),
+  "login-username": new FakeElement("login-username"),
+  "login-password": new FakeElement("login-password"),
+  "login-submit": new FakeElement("login-submit", {
+    textContent: "登录",
+  }),
+  "login-message": new FakeElement("login-message"),
+  "auth-error-panel": new FakeElement("auth-error-panel", { hidden: true }),
+  "auth-error-message": new FakeElement("auth-error-message"),
+  "auth-retry-button": new FakeElement("auth-retry-button"),
+  "main-message": new FakeElement("main-message"),
+  "selected-project-summary": new FakeElement("selected-project-summary", {
+    textContent: "未选择",
+  }),
+  "selected-session-summary": new FakeElement("selected-session-summary", {
+    textContent: "未选择",
+  }),
+  "project-load-status": new FakeElement("project-load-status", {
+    textContent: "尚未加载项目。",
+  }),
+  "project-message": new FakeElement("project-message"),
+  "project-list": new FakeElement("project-list"),
+  "project-retry-button": new FakeElement("project-retry-button", {
+    hidden: true,
+  }),
+  "project-load-more-button": new FakeElement(
+    "project-load-more-button",
+    { hidden: true },
+  ),
+  "managed-project-form": new FakeElement("managed-project-form"),
+  "managed-project-name": new FakeElement("managed-project-name"),
+  "managed-project-description": new FakeElement(
+    "managed-project-description",
+  ),
+  "managed-project-submit": new FakeElement("managed-project-submit", {
+    textContent: "创建项目",
+  }),
+  "managed-project-message": new FakeElement("managed-project-message"),
+  "existing-project-form": new FakeElement("existing-project-form"),
+  "existing-project-name": new FakeElement("existing-project-name"),
+  "existing-project-path": new FakeElement("existing-project-path"),
+  "existing-project-description": new FakeElement(
+    "existing-project-description",
+  ),
+  "existing-project-submit": new FakeElement("existing-project-submit", {
+    textContent: "注册已有项目",
+  }),
+  "existing-project-message": new FakeElement("existing-project-message"),
+  "session-load-status": new FakeElement("session-load-status", {
+    textContent: "请先选择一个项目。",
+  }),
+  "session-message": new FakeElement("session-message"),
+  "session-list": new FakeElement("session-list"),
+  "session-retry-button": new FakeElement("session-retry-button", {
+    hidden: true,
+  }),
+  "session-load-more-button": new FakeElement(
+    "session-load-more-button",
+    { hidden: true },
+  ),
+  "session-form": new FakeElement("session-form"),
+  "session-create-fieldset": new FakeElement("session-create-fieldset", {
+    disabled: true,
+  }),
+  "session-title-input": new FakeElement("session-title-input"),
+  "session-create-help": new FakeElement("session-create-help"),
+  "session-create-message": new FakeElement("session-create-message"),
+  "session-submit": new FakeElement("session-submit", {
+    textContent: "创建 Session",
+    disabled: true,
+  }),
+  "task-load-status": new FakeElement("task-load-status", {
+    textContent: "请先选择一个 Session。",
+  }),
+  "task-message": new FakeElement("task-message"),
+  "task-list": new FakeElement("task-list"),
+  "task-refresh-button": new FakeElement("task-refresh-button", {
+    hidden: true,
+  }),
+  "task-load-more-button": new FakeElement("task-load-more-button", {
+    hidden: true,
+  }),
+  "task-form": new FakeElement("task-form"),
+  "task-create-fieldset": new FakeElement("task-create-fieldset", {
+    disabled: true,
+  }),
+  "task-create-hint": new FakeElement("task-create-hint"),
+  "task-description": new FakeElement("task-description"),
+  "task-create-message": new FakeElement("task-create-message"),
+  "task-submit": new FakeElement("task-submit", {
+    textContent: "创建 Task",
+    disabled: true,
+  }),
+  "approval-load-status": new FakeElement("approval-load-status", {
+    textContent: "尚未加载待审批列表。",
+  }),
+  "approval-message": new FakeElement("approval-message"),
+  "approval-list": new FakeElement("approval-list"),
+  "approval-refresh-button": new FakeElement("approval-refresh-button", {
+    hidden: true,
+  }),
+  "approval-load-more-button": new FakeElement(
+    "approval-load-more-button",
+    { hidden: true },
+  ),
+  "task-detail-section": new FakeElement("task-detail-section", {
+    hidden: true,
+  }),
+  "task-detail-title": new FakeElement("task-detail-title", {
+    textContent: "任务详情",
+  }),
+  "task-detail-close-button": new FakeElement("task-detail-close-button"),
+  "task-detail-load-status": new FakeElement("task-detail-load-status"),
+  "task-detail-message": new FakeElement("task-detail-message"),
+  "task-detail-body": new FakeElement("task-detail-body"),
+  "task-detail-refresh-button": new FakeElement(
+    "task-detail-refresh-button",
+    { hidden: true },
+  ),
+  "task-cancel-button": new FakeElement("task-cancel-button", {
+    hidden: true,
+    textContent: "取消任务",
+  }),
+  "task-cancel-confirmation": new FakeElement(
+    "task-cancel-confirmation",
+    { hidden: true },
+  ),
+  "task-cancel-confirm-button": new FakeElement(
+    "task-cancel-confirm-button",
+  ),
+  "task-cancel-back-button": new FakeElement("task-cancel-back-button"),
+  "task-cancel-message": new FakeElement("task-cancel-message"),
+  "task-events-status": new FakeElement("task-events-status"),
+  "task-events-message": new FakeElement("task-events-message"),
+  "task-events-list": new FakeElement("task-events-list"),
+  "task-events-load-more-button": new FakeElement(
+    "task-events-load-more-button",
+    { hidden: true },
+  ),
+  "history-status-filter": new FakeElement("history-status-filter", {
+    value: "",
+  }),
+  "history-load-status": new FakeElement("history-load-status", {
+    textContent: "尚未加载历史任务。",
+  }),
+  "history-message": new FakeElement("history-message"),
+  "history-list": new FakeElement("history-list"),
+  "history-refresh-button": new FakeElement("history-refresh-button", {
+    hidden: true,
+  }),
+  "history-load-more-button": new FakeElement("history-load-more-button", {
+    hidden: true,
+  }),
+  "history-limit-note": new FakeElement("history-limit-note"),
+  "project-section": new FakeElement("project-section"),
+  "session-section": new FakeElement("session-section"),
+  "task-section": new FakeElement("task-section"),
+  "approval-section": new FakeElement("approval-section"),
+  "history-section": new FakeElement("history-section"),
+};
+const body = new FakeElement("body");
+
+elements["managed-project-form"].reset = () => {
+  elements["managed-project-name"].value = "";
+  elements["managed-project-description"].value = "";
+};
+elements["existing-project-form"].reset = () => {
+  elements["existing-project-name"].value = "";
+  elements["existing-project-path"].value = "";
+  elements["existing-project-description"].value = "";
+};
+elements["session-form"].reset = () => {
+  elements["session-title-input"].value = "";
+};
+elements["task-form"].reset = () => {
+  elements["task-description"].value = "";
+};
+
+let createdElementSequence = 0;
+
+const document = {
+  body,
+  readyState: "complete",
+  createElement(tagName) {
+    createdElementSequence += 1;
+    return new FakeElement(`created-${createdElementSequence}`, {
+      className: "",
+      type: "",
+      textContent: "",
+    });
+  },
+  querySelectorAll(selector) {
+    if (selector === "[data-view]") {
+      return views;
+    }
+    if (selector === "[data-section-target]") {
+      return sectionTargets;
+    }
+    return [];
+  },
+  getElementById(id) {
+    return elements[id] || null;
+  },
+  addEventListener() {},
+};
+
+const calls = [];
+const responses = input.responses.slice();
+const deferredResponses = new Map();
+
+function makeResponse(spec) {
+  if (spec.reject) {
+    throw new Error(spec.reject);
+  }
+  const isObjectBody =
+    spec.body !== null &&
+    spec.body !== undefined &&
+    typeof spec.body === "object";
+  const bodyText =
+    spec.body === null || spec.body === undefined
+      ? ""
+      : isObjectBody
+        ? JSON.stringify(spec.body)
+        : String(spec.body);
+  const contentType =
+    spec.contentType === undefined
+      ? isObjectBody
+        ? "application/json"
+        : "text/plain"
+      : spec.contentType;
+  return {
+    status: spec.status,
+    ok: spec.status >= 200 && spec.status < 300,
+    headers: {
+      get(name) {
+        return name.toLowerCase() === "content-type"
+          ? contentType
+          : null;
+      },
+    },
+    async text() {
+      return bodyText;
+    },
+  };
+}
+
+const window = {
+  location: { origin: "https://remoteagent.test" },
+  async fetch(url, init) {
+    calls.push({
+      url,
+      method: init.method,
+      credentials: init.credentials,
+      headers: { ...init.headers },
+      body: init.body === undefined ? null : init.body,
+    });
+    const spec = responses.shift();
+    if (!spec) {
+      throw new Error("No mock response configured");
+    }
+    if (spec.deferred) {
+      return new Promise((resolve, reject) => {
+        deferredResponses.set(spec.deferred, {
+          resolve: () => {
+            try {
+              resolve(makeResponse(spec));
+            } catch (error) {
+              reject(error);
+            }
+          },
+          reject: (message = "deferred failure") => reject(new Error(message)),
+        });
+      });
+    }
+    return makeResponse(spec);
+  },
+};
+
+const sleep = (milliseconds = 0) =>
+  new Promise((resolve) => setTimeout(resolve, milliseconds));
+
+async function waitFor(predicate, label = "condition") {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    if (predicate()) {
+      return true;
+    }
+    await sleep(0);
+  }
+  throw new Error(`Timed out waiting for ${label}`);
+}
+
+const context = vm.createContext({
+  window,
+  document,
+  URL,
+  console,
+  setTimeout,
+  clearTimeout,
+});
+context.test = {
+  elements,
+  sectionTargets,
+  calls,
+  sleep,
+  waitFor,
+  resolveDeferred(name) {
+    const item = deferredResponses.get(name);
+    if (!item) {
+      throw new Error(`Unknown deferred response: ${name}`);
+    }
+    item.resolve();
+  },
+  rejectDeferred(name, message) {
+    const item = deferredResponses.get(name);
+    if (!item) {
+      throw new Error(`Unknown deferred response: ${name}`);
+    }
+    item.reject(message);
+  },
+};
+
+vm.runInContext(appSource, context, { filename: "frontend/app.js" });
+
+(async () => {
+  await window.RemoteAgentUI.ready;
+  const result = await vm.runInContext(
+    `(async () => { ${input.script} })()`,
+    context,
+  );
+  const snapshot = {
+    state: body.dataset.authState,
+    view: window.RemoteAgentUI.getCurrentView(),
+    currentUser: elements["current-user"].textContent,
+    currentUserHidden: elements["current-user"].hidden,
+    logoutHidden: elements["logout-button"].hidden,
+    logoutDisabled: elements["logout-button"].disabled,
+    loginFormHidden: elements["login-form"].hidden,
+    loginMessage: elements["login-message"].textContent,
+    loginTone: elements["login-message"].dataset.tone || "",
+    submitDisabled: elements["login-submit"].disabled,
+    submitText: elements["login-submit"].textContent,
+    passwordValue: elements["login-password"].value,
+    authErrorHidden: elements["auth-error-panel"].hidden,
+    authErrorText: elements["auth-error-message"].textContent,
+    mainMessage: elements["main-message"].textContent,
+    mainTone: elements["main-message"].dataset.tone || "",
+    bottomNavHidden: elements["bottom-nav"].hidden,
+    selectedProject: elements["selected-project-summary"].textContent,
+    selectedSession: elements["selected-session-summary"].textContent,
+    projectState: elements["project-load-status"].dataset.state || "",
+    projectStatusText: elements["project-load-status"].textContent,
+    projectStatusTone:
+      elements["project-load-status"].dataset.tone || "",
+    projectMessage: elements["project-message"].textContent,
+    projectMessageTone: elements["project-message"].dataset.tone || "",
+    projectListText: elements["project-list"].textContent,
+    projectListCount: elements["project-list"].children.length,
+    projectRetryHidden: elements["project-retry-button"].hidden,
+    projectLoadMoreHidden: elements["project-load-more-button"].hidden,
+    projectLoadMoreDisabled: elements["project-load-more-button"].disabled,
+    managedSubmitDisabled: elements["managed-project-submit"].disabled,
+    managedMessage: elements["managed-project-message"].textContent,
+    existingMessage: elements["existing-project-message"].textContent,
+    sessionState: elements["session-load-status"].dataset.state || "",
+    sessionStatusText: elements["session-load-status"].textContent,
+    sessionStatusTone:
+      elements["session-load-status"].dataset.tone || "",
+    sessionMessage: elements["session-message"].textContent,
+    sessionListText: elements["session-list"].textContent,
+    sessionListCount: elements["session-list"].children.length,
+    sessionRetryHidden: elements["session-retry-button"].hidden,
+    sessionLoadMoreHidden: elements["session-load-more-button"].hidden,
+    sessionCreateDisabled: elements["session-create-fieldset"].disabled,
+    sessionSubmitDisabled: elements["session-submit"].disabled,
+    sessionCreateMessage: elements["session-create-message"].textContent,
+    sessionHelp: elements["session-create-help"].textContent,
+    taskState: elements["task-load-status"].dataset.state || "",
+    taskStatusText: elements["task-load-status"].textContent,
+    taskStatusTone: elements["task-load-status"].dataset.tone || "",
+    taskMessage: elements["task-message"].textContent,
+    taskMessageTone: elements["task-message"].dataset.tone || "",
+    taskListCount: elements["task-list"].children.length,
+    taskListText: elements["task-list"].textContent,
+    taskRefreshHidden: elements["task-refresh-button"].hidden,
+    taskLoadMoreHidden: elements["task-load-more-button"].hidden,
+    taskCreateDisabled: elements["task-create-fieldset"].disabled,
+    taskSubmitDisabled: elements["task-submit"].disabled,
+    taskCreateHint: elements["task-create-hint"].textContent,
+    taskCreateMessage: elements["task-create-message"].textContent,
+    taskDescriptionValue: elements["task-description"].value,
+    approvalState: elements["approval-load-status"].dataset.state || "",
+    approvalStatusText: elements["approval-load-status"].textContent,
+    approvalStatusTone:
+      elements["approval-load-status"].dataset.tone || "",
+    approvalMessage: elements["approval-message"].textContent,
+    approvalMessageTone:
+      elements["approval-message"].dataset.tone || "",
+    approvalListCount: elements["approval-list"].children.length,
+    approvalListText: elements["approval-list"].textContent,
+    approvalRefreshHidden: elements["approval-refresh-button"].hidden,
+    approvalLoadMoreHidden:
+      elements["approval-load-more-button"].hidden,
+    taskDetailHidden: elements["task-detail-section"].hidden,
+    taskDetailState:
+      elements["task-detail-load-status"].dataset.state || "",
+    taskDetailStatusText:
+      elements["task-detail-load-status"].textContent,
+    taskDetailMessage: elements["task-detail-message"].textContent,
+    taskDetailBodyText: elements["task-detail-body"].textContent,
+    taskDetailRefreshHidden:
+      elements["task-detail-refresh-button"].hidden,
+    taskCancelHidden: elements["task-cancel-button"].hidden,
+    taskCancelDisabled: elements["task-cancel-button"].disabled,
+    taskCancelConfirmationHidden:
+      elements["task-cancel-confirmation"].hidden,
+    taskCancelMessage: elements["task-cancel-message"].textContent,
+    taskCancelTone: elements["task-cancel-message"].dataset.tone || "",
+    taskEventsState: elements["task-events-status"].dataset.state || "",
+    taskEventsStatusText: elements["task-events-status"].textContent,
+    taskEventsMessage: elements["task-events-message"].textContent,
+    taskEventsCount: elements["task-events-list"].children.length,
+    taskEventsText: elements["task-events-list"].textContent,
+    taskEventsLoadMoreHidden:
+      elements["task-events-load-more-button"].hidden,
+    historyState: elements["history-load-status"].dataset.state || "",
+    historyStatusText: elements["history-load-status"].textContent,
+    historyStatusTone: elements["history-load-status"].dataset.tone || "",
+    historyMessage: elements["history-message"].textContent,
+    historyMessageTone: elements["history-message"].dataset.tone || "",
+    historyListCount: elements["history-list"].children.length,
+    historyListText: elements["history-list"].textContent,
+    historyFilterValue: elements["history-status-filter"].value,
+    historyRefreshHidden: elements["history-refresh-button"].hidden,
+    historyLoadMoreHidden:
+      elements["history-load-more-button"].hidden,
+  };
+  process.stdout.write(JSON.stringify({ result, calls, snapshot }));
+})().catch((error) => {
+  process.stderr.write(`${error.stack || error}\n`);
+  process.exitCode = 1;
+});
+"""
+
+
+def _node_executable() -> str:
+    candidates = [shutil.which("node"), r"D:\nodejs\node.exe"]
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file():
+            return candidate
+    pytest.fail("Node.js is required to test frontend authentication behavior")
+
+
+def _json_response(status: int, payload: object) -> dict:
+    return {
+        "status": status,
+        "body": payload,
+        "contentType": "application/json",
+    }
+
+
+def _deferred_json_response(name: str, status: int, payload: object) -> dict:
+    response = _json_response(status, payload)
+    response["deferred"] = name
+    return response
+
+
+def _text_response(status: int, body: str) -> dict:
+    return {
+        "status": status,
+        "body": body,
+        "contentType": "text/plain",
+    }
+
+
+def _empty_response(status: int) -> dict:
+    return {
+        "status": status,
+        "body": "",
+        "contentType": "",
+    }
+
+
+def _network_error(message: str = "offline") -> dict:
+    return {"reject": message}
+
+
+def _project(
+    project_id: str,
+    name: str,
+    *,
+    project_type: str = "managed",
+    status: str = "active",
+    root_path: str = "D:/RemoteAgent/projects/synthetic",
+    description: str | None = None,
+) -> dict:
+    return {
+        "id": project_id,
+        "owner_id": "user-1",
+        "name": name,
+        "description": description,
+        "root_path": root_path,
+        "project_type": project_type,
+        "status": status,
+        "created_at": "2026-12-19T12:00:00Z",
+        "updated_at": "2026-12-19T12:00:00Z",
+    }
+
+
+def _session(
+    session_id: str,
+    project_id: str,
+    title: str | None,
+    *,
+    status: str = "active",
+) -> dict:
+    return {
+        "id": session_id,
+        "user_id": "user-1",
+        "project_id": project_id,
+        "title": title,
+        "status": status,
+        "last_activity_at": None,
+        "created_at": "2026-12-19T12:00:00Z",
+        "updated_at": "2026-12-19T12:00:00Z",
+    }
+
+
+def _task(
+    task_id: str,
+    project_id: str,
+    session_id: str,
+    description: str,
+    *,
+    status: str = "pending_approval",
+    result_summary: str | None = None,
+    error_message: str | None = None,
+    exit_code: int | None = None,
+) -> dict:
+    return {
+        "id": task_id,
+        "session_id": session_id,
+        "project_id": project_id,
+        "user_id": "user-1",
+        "agent_type": "codex",
+        "task_type": "agent_task",
+        "description": description,
+        "status": status,
+        "priority": 5,
+        "queued_at": None,
+        "started_at": None,
+        "finished_at": None,
+        "timeout_seconds": None,
+        "exit_code": exit_code,
+        "result_summary": result_summary,
+        "error_message": error_message,
+        "policy_decision_json": {
+            "risk": "high",
+            "rule_id": "generic_agent_prompt",
+        },
+        "created_at": "2026-12-19T12:00:00Z",
+        "updated_at": "2026-12-19T12:00:00Z",
+    }
+
+
+def _approval(
+    approval_id: str,
+    task_id: str,
+    description: str,
+    *,
+    project_id: str = "project-1",
+    status: str = "pending",
+    risk: str | None = "high",
+) -> dict:
+    details = {
+        "task_type": "agent_task",
+        "project_id": project_id,
+        "description": description,
+    }
+    if risk is not None:
+        details["policy"] = {
+            "risk": risk,
+            "approval_scope": "owner",
+            "rule_id": "generic_agent_prompt",
+            "rule_version": "policy-rules-1",
+            "operation_type": "agent.generic_prompt",
+            "adapter_type": "codex",
+            "execution_profile_id": "codex.generic.read_only",
+        }
+    return {
+        "id": approval_id,
+        "task_id": task_id,
+        "approval_type": "task_execution",
+        "status": status,
+        "requested_by": "user-1",
+        "reviewed_by": None,
+        "request_details": details,
+        "decision_details": None,
+        "created_at": "2026-12-19T12:00:00Z",
+        "reviewed_at": None,
+    }
+
+
+def _event(
+    sequence: int,
+    event_type: str,
+    *,
+    task_id: str = "task-1",
+    content: str | None = None,
+    metadata: dict | None = None,
+    created_at: str = "2026-12-19T12:00:00Z",
+) -> dict:
+    return {
+        "id": f"event-{task_id}-{sequence}",
+        "task_id": task_id,
+        "sequence": sequence,
+        "event_type": event_type,
+        "content": content,
+        "metadata_json": metadata,
+        "created_at": created_at,
+    }
+
+
+def _projects_response(projects: list[dict] | None = None) -> dict:
+    return _json_response(200, projects or [])
+
+
+def _sessions_response(sessions: list[dict] | None = None) -> dict:
+    return _json_response(200, sessions or [])
+
+
+def _tasks_response(tasks: list[dict] | None = None) -> dict:
+    return _json_response(200, tasks or [])
+
+
+def _approvals_response(approvals: list[dict] | None = None) -> dict:
+    response = _json_response(200, approvals or [])
+    response["_kind"] = "approvals"
+    return response
+
+
+def _approvals_error_response(status: int, payload: object) -> dict:
+    response = _json_response(status, payload)
+    response["_kind"] = "approvals"
+    return response
+
+
+def _history_response(tasks: list[dict] | None = None) -> dict:
+    response = _json_response(200, tasks or [])
+    response["_kind"] = "history"
+    return response
+
+
+def _history_error_response(status: int, payload: object) -> dict:
+    response = _json_response(status, payload)
+    response["_kind"] = "history"
+    return response
+
+
+def _authenticated_me(csrf_token: str = "csrf-token") -> dict:
+    response = _json_response(
+        200,
+        {
+            "user": {
+                "id": "user-1",
+                "username": "alice",
+                "display_name": "Alice",
+            },
+            "auth_mode": "session",
+            "csrf_token": csrf_token,
+        },
+    )
+    response["_kind"] = "auth"
+    return response
+
+
+def _login_success(csrf_token: str = "csrf-login") -> dict:
+    response = _json_response(
+        200,
+        {
+            "user": {
+                "id": "user-1",
+                "username": "alice",
+                "display_name": "Alice",
+            },
+            "csrf_token": csrf_token,
+        },
+    )
+    response["_kind"] = "auth"
+    return response
+
+
+def _run_frontend(responses: list[dict], script: str = "return true;") -> dict:
+    expanded_responses = []
+    index = 0
+    while index < len(responses):
+        response = responses[index]
+        expanded_responses.append(response)
+        index += 1
+        if response.get("_kind") == "auth":
+            if index < len(responses):
+                expanded_responses.append(responses[index])
+                index += 1
+            if index < len(responses) and responses[index].get("_kind") == "approvals":
+                expanded_responses.append(responses[index])
+                index += 1
+            else:
+                expanded_responses.append(_approvals_response([]))
+            if index < len(responses) and responses[index].get("_kind") == "history":
+                expanded_responses.append(responses[index])
+                index += 1
+            else:
+                expanded_responses.append(_history_response([]))
+
+    payload = json.dumps(
+        {
+            "appPath": str(Path(FRONTEND_DIR) / "app.js"),
+            "responses": expanded_responses,
+            "script": script,
+        }
+    )
+    completed = subprocess.run(
+        [_node_executable(), "-e", NODE_HARNESS],
+        input=payload,
+        text=True,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=15,
+        check=False,
+    )
+    assert completed.returncode == 0, (
+        f"Frontend harness failed\nstdout={completed.stdout}\n"
+        f"stderr={completed.stderr}"
+    )
+    return json.loads(completed.stdout)
+
+
+def test_mobile_shell_contains_all_required_regions():
+    html = (FRONTEND_DIR / "index.html").read_text(encoding="utf-8")
+
+    for element_id in REQUIRED_SHELL_IDS:
+        assert f'id="{element_id}"' in html
+    assert 'data-render-mode="ra-p1"' in html
+    assert '<input\n                id="login-password"' in html
+    assert 'type="password"' in html
+    for status in (
+        "pending_approval",
+        "queued",
+        "running",
+        "succeeded",
+        "failed",
+        "cancelled",
+        "timed_out",
+        "interrupted",
+    ):
+        assert f'<option value="{status}">' in html
+
+
+def test_frontend_source_avoids_persistent_auth_storage_and_dangerous_dom_apis():
+    script = (FRONTEND_DIR / "app.js").read_text(encoding="utf-8")
+    css = (FRONTEND_DIR / "styles.css").read_text(encoding="utf-8")
+
+    assert "window.RemoteAgentUI" in script
+    assert "window.fetch(url, request)" in script
+    assert script.count("window.fetch(") == 1
+    for banned_token in (
+        "localStorage",
+        "sessionStorage",
+        "IndexedDB",
+        "document.cookie",
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "eval(",
+        "new Function",
+        "console.log",
+    ):
+        assert banned_token not in script
+    assert "http://" not in css
+    assert "https://" not in css
+    assert "font-size: 16px" in css
+    assert "min-height: 44px" in css
+    assert "@media (min-width: 768px)" in css
+
+
+def test_frontend_directory_contains_only_shell_assets():
+    names = {item.name for item in Path(FRONTEND_DIR).iterdir() if item.is_file()}
+
+    assert names == {"index.html", "app.js", "styles.css"}
+
+
+def test_initialization_401_shows_login_without_authenticated_state():
+    result = _run_frontend(
+        [_json_response(401, {"detail": "Authentication required"})]
+    )
+
+    assert result["snapshot"]["state"] == "unauthenticated"
+    assert result["snapshot"]["view"] == "login"
+    assert result["snapshot"]["loginFormHidden"] is False
+    assert result["snapshot"]["authErrorHidden"] is True
+    assert len(result["calls"]) == 1
+    assert result["calls"][0]["url"] == "/api/auth/me"
+    assert result["calls"][0]["method"] == "GET"
+    assert result["calls"][0]["credentials"] == "same-origin"
+    assert "X-CSRF-Token" not in result["calls"][0]["headers"]
+
+
+def test_initialization_200_restores_session_from_http_only_cookie():
+    result = _run_frontend(
+        [_authenticated_me("csrf-restored"), _projects_response([])]
+    )
+
+    assert result["snapshot"]["state"] == "authenticated"
+    assert result["snapshot"]["view"] == "main"
+    assert result["snapshot"]["currentUser"] == "Alice (alice)"
+    assert result["snapshot"]["currentUserHidden"] is False
+    assert result["snapshot"]["logoutHidden"] is False
+    assert result["snapshot"]["bottomNavHidden"] is False
+    assert len(result["calls"]) == 4
+    assert result["calls"][0]["url"] == "/api/auth/me"
+    assert result["calls"][0]["credentials"] == "same-origin"
+    assert result["calls"][1]["url"] == "/api/projects?offset=0&limit=100"
+    assert result["calls"][2]["url"] == "/api/approvals?status=pending&offset=0&limit=100"
+    assert result["calls"][3]["url"] == "/api/tasks?offset=0&limit=100"
+    assert result["snapshot"]["projectState"] == "empty"
+
+
+def test_initialization_network_error_is_not_misclassified_as_unauthenticated():
+    result = _run_frontend([_network_error("connection refused")])
+
+    assert result["snapshot"]["state"] == "error"
+    assert result["snapshot"]["view"] == "login"
+    assert result["snapshot"]["loginFormHidden"] is True
+    assert result["snapshot"]["authErrorHidden"] is False
+    assert "无法连接 RemoteAgent 服务" in result["snapshot"]["authErrorText"]
+    assert result["snapshot"]["state"] != "unauthenticated"
+
+
+def test_login_success_and_rapid_duplicate_submit_guard():
+    result = _run_frontend(
+        [
+            _json_response(401, {"detail": "Authentication required"}),
+            _login_success("csrf-login"),
+            _projects_response([]),
+        ],
+        """
+        const e = test.elements;
+        e["login-username"].value = " alice ";
+        e["login-password"].value = "synthetic-password";
+        e["login-form"].dispatch("submit");
+        const duringFirst = {
+          state: document.body.dataset.authState,
+          disabled: e["login-submit"].disabled,
+          calls: test.calls.length,
+        };
+        e["login-form"].dispatch("submit");
+        await test.waitFor(
+          () =>
+            document.body.dataset.authState === "authenticated" &&
+            test.elements["project-load-status"].dataset.state === "empty",
+          "authenticated workspace",
+        );
+        return duringFirst;
+        """,
+    )
+
+    assert result["result"] == {
+        "state": "login_pending",
+        "disabled": True,
+        "calls": 2,
+    }
+    assert result["snapshot"]["state"] == "authenticated"
+    assert result["snapshot"]["view"] == "main"
+    assert result["snapshot"]["currentUser"] == "Alice (alice)"
+    assert result["snapshot"]["passwordValue"] == ""
+    assert len(result["calls"]) == 5
+    login_call = result["calls"][1]
+    assert login_call["url"] == "/api/auth/login"
+    assert login_call["method"] == "POST"
+    assert login_call["credentials"] == "same-origin"
+    assert login_call["headers"]["Content-Type"] == "application/json"
+    assert "X-CSRF-Token" not in login_call["headers"]
+    assert json.loads(login_call["body"]) == {
+        "username": "alice",
+        "password": "synthetic-password",
+    }
+
+
+def test_login_401_shows_safe_invalid_credentials_error():
+    result = _run_frontend(
+        [
+            _json_response(401, {"detail": "Authentication required"}),
+            _json_response(401, {"detail": "Invalid username or password"}),
+        ],
+        """
+        const e = test.elements;
+        e["login-username"].value = "alice";
+        e["login-password"].value = "wrong-synthetic-password";
+        e["login-form"].dispatch("submit");
+        await test.waitFor(
+          () => document.body.dataset.authState === "unauthenticated",
+          "unauthenticated state",
+        );
+        return true;
+        """,
+    )
+
+    assert result["snapshot"]["state"] == "unauthenticated"
+    assert result["snapshot"]["view"] == "login"
+    assert result["snapshot"]["loginMessage"] == "用户名或密码错误。"
+    assert result["snapshot"]["loginTone"] == "error"
+    assert result["snapshot"]["submitDisabled"] is False
+    assert result["snapshot"]["passwordValue"] == ""
+
+
+def test_login_429_shows_rate_limit_message():
+    result = _run_frontend(
+        [
+            _json_response(401, {"detail": "Authentication required"}),
+            _json_response(
+                429,
+                {"detail": "Too many login attempts; try again later"},
+            ),
+        ],
+        """
+        const e = test.elements;
+        e["login-username"].value = "alice";
+        e["login-password"].value = "synthetic-password";
+        e["login-form"].dispatch("submit");
+        await test.waitFor(
+          () => e["login-message"].textContent.includes("登录尝试次数过多"),
+          "rate-limit message",
+        );
+        return true;
+        """,
+    )
+
+    assert result["snapshot"]["loginMessage"] == "登录尝试次数过多，请稍后再试。"
+    assert result["snapshot"]["loginTone"] == "error"
+
+
+def test_api_client_adds_csrf_only_to_unsafe_methods():
+    result = _run_frontend(
+        [
+            _authenticated_me("csrf-123"),
+            _projects_response([]),
+            _json_response(200, {"ok": True}),
+            _json_response(200, {"ok": True}),
+            _empty_response(204),
+            _json_response(200, {"items": []}),
+        ],
+        """
+        const api = window.RemoteAgentUI.api;
+        await api.request("/api/projects", {
+          method: "POST",
+          json: { name: "project" },
+        });
+        await api.request("/api/projects/1", {
+          method: "PATCH",
+          json: { name: "renamed" },
+        });
+        await api.request("/api/projects/1", { method: "DELETE" });
+        const list = await api.request("/api/projects", { method: "GET" });
+        return list;
+        """,
+    )
+
+    assert result["result"] == {"items": []}
+    assert len(result["calls"]) == 8
+    for call in result["calls"]:
+        assert call["credentials"] == "same-origin"
+
+    assert "X-CSRF-Token" not in result["calls"][0]["headers"]
+    assert "X-CSRF-Token" not in result["calls"][1]["headers"]
+    assert "X-CSRF-Token" not in result["calls"][2]["headers"]
+    assert "X-CSRF-Token" not in result["calls"][3]["headers"]
+    assert result["calls"][4]["headers"]["X-CSRF-Token"] == "csrf-123"
+    assert result["calls"][4]["headers"]["Content-Type"] == "application/json"
+    assert result["calls"][5]["headers"]["X-CSRF-Token"] == "csrf-123"
+    assert result["calls"][5]["headers"]["Content-Type"] == "application/json"
+    assert result["calls"][6]["headers"]["X-CSRF-Token"] == "csrf-123"
+    assert result["calls"][7]["method"] == "GET"
+    assert "X-CSRF-Token" not in result["calls"][7]["headers"]
+
+
+def test_api_client_handles_empty_and_non_json_success_responses():
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _empty_response(204),
+            _text_response(200, "plain-success"),
+        ],
+        """
+        const api = window.RemoteAgentUI.api;
+        const empty = await api.request("/api/empty", { method: "GET" });
+        const text = await api.request("/api/text", { method: "GET" });
+        return { empty, text };
+        """,
+    )
+
+    assert result["result"] == {
+        "empty": None,
+        "text": "plain-success",
+    }
+
+
+def test_api_client_401_invalidates_in_memory_authentication():
+    result = _run_frontend(
+        [
+            _authenticated_me("csrf-123"),
+            _projects_response([]),
+            _json_response(401, {"detail": "Authentication required"}),
+        ],
+        """
+        const api = window.RemoteAgentUI.api;
+        try {
+          await api.request("/api/projects", { method: "GET" });
+          return null;
+        } catch (error) {
+          return {
+            name: error.name,
+            status: error.status,
+            code: error.code,
+            message: error.message,
+            detail: error.detail,
+          };
+        }
+        """,
+    )
+
+    assert result["result"]["status"] == 401
+    assert result["result"]["code"] == "http_401"
+    assert result["snapshot"]["state"] == "unauthenticated"
+    assert result["snapshot"]["view"] == "login"
+    assert result["snapshot"]["currentUserHidden"] is True
+
+
+@pytest.mark.parametrize(
+    ("status", "message"),
+    [
+        (403, "没有权限执行此操作。"),
+        (409, "当前状态已发生变化，请刷新后重试。"),
+        (422, "请求内容无效，请检查输入。"),
+        (429, "请求过于频繁，请稍后再试。"),
+    ],
+)
+def test_api_client_maps_structured_http_errors(status: int, message: str):
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _json_response(status, {"detail": f"synthetic-{status}"}),
+        ],
+        """
+        try {
+          await window.RemoteAgentUI.api.request(
+            "/api/projects",
+            { method: "GET" },
+          );
+          return null;
+        } catch (error) {
+          return {
+            status: error.status,
+            code: error.code,
+            message: error.message,
+            detail: error.detail,
+          };
+        }
+        """,
+    )
+
+    error = result["result"]
+    assert error["status"] == status
+    assert error["code"] == f"http_{status}"
+    assert error["message"] == message
+    assert error["detail"] == f"synthetic-{status}"
+
+
+def test_network_error_does_not_retry_post_or_clear_session():
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _network_error("connection dropped"),
+        ],
+        """
+        try {
+          await window.RemoteAgentUI.api.request("/api/projects", {
+            method: "POST",
+            json: { name: "must-not-retry" },
+          });
+          return null;
+        } catch (error) {
+          return {
+            status: error.status,
+            code: error.code,
+            message: error.message,
+          };
+        }
+        """,
+    )
+
+    assert result["result"]["status"] == 0
+    assert result["result"]["code"] == "network_error"
+    assert "无法连接 RemoteAgent 服务" in result["result"]["message"]
+    assert len(result["calls"]) == 5
+    assert result["calls"][4]["method"] == "POST"
+    assert result["snapshot"]["state"] == "authenticated"
+    assert result["snapshot"]["view"] == "main"
+
+
+def test_non_json_error_response_returns_structured_error():
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _text_response(500, "upstream gateway unavailable"),
+        ],
+        """
+        try {
+          await window.RemoteAgentUI.api.request(
+            "/api/projects",
+            { method: "GET" },
+          );
+          return null;
+        } catch (error) {
+          return {
+            status: error.status,
+            code: error.code,
+            message: error.message,
+            detail: error.detail,
+          };
+        }
+        """,
+    )
+
+    assert result["result"] == {
+        "status": 500,
+        "code": "http_500",
+        "message": "RemoteAgent 服务暂时不可用，请稍后重试。",
+        "detail": "upstream gateway unavailable",
+    }
+    assert result["snapshot"]["state"] == "authenticated"
+
+
+def test_logout_success_sends_csrf_and_clears_frontend_state():
+    result = _run_frontend(
+        [
+            _authenticated_me("csrf-logout"),
+            _projects_response([]),
+            _json_response(200, {"status": "logged_out"}),
+        ],
+        """
+        test.elements["logout-button"].dispatch("click");
+        await test.waitFor(
+          () => document.body.dataset.authState === "unauthenticated",
+          "logout completion",
+        );
+        return true;
+        """,
+    )
+
+    assert len(result["calls"]) == 5
+    logout_call = result["calls"][4]
+    assert logout_call["url"] == "/api/auth/logout"
+    assert logout_call["method"] == "POST"
+    assert logout_call["credentials"] == "same-origin"
+    assert logout_call["headers"]["X-CSRF-Token"] == "csrf-logout"
+    assert result["snapshot"]["state"] == "unauthenticated"
+    assert result["snapshot"]["view"] == "login"
+    assert result["snapshot"]["currentUserHidden"] is True
+    assert result["snapshot"]["loginMessage"] == "已安全退出当前会话。"
+
+
+def test_logout_failure_does_not_claim_server_session_was_revoked():
+    result = _run_frontend(
+        [
+            _authenticated_me("csrf-logout"),
+            _projects_response([]),
+            _text_response(500, "logout failed"),
+        ],
+        """
+        test.elements["logout-button"].dispatch("click");
+        await test.waitFor(
+          () => test.elements["main-message"].textContent.startsWith(
+            "退出未确认",
+          ),
+          "logout failure message",
+        );
+        return true;
+        """,
+    )
+
+    assert result["snapshot"]["state"] == "authenticated"
+    assert result["snapshot"]["view"] == "main"
+    assert result["snapshot"]["currentUserHidden"] is False
+    assert result["snapshot"]["mainMessage"].startswith("退出未确认：")
+    assert result["snapshot"]["mainTone"] == "error"
+    assert result["snapshot"]["logoutDisabled"] is False
+
+
+def test_api_client_rejects_external_and_path_traversal_urls():
+    result = _run_frontend(
+        [_authenticated_me(), _projects_response([])],
+        """
+        const errors = [];
+        for (const path of [
+          "https://example.com/api/projects",
+          "/api/../health",
+        ]) {
+          try {
+            await window.RemoteAgentUI.api.request(path, { method: "GET" });
+          } catch (error) {
+            errors.push({
+              status: error.status,
+              code: error.code,
+            });
+          }
+        }
+        return errors;
+        """,
+    )
+
+    assert result["result"] == [
+        {"status": 0, "code": "invalid_api_path"},
+        {"status": 0, "code": "invalid_api_path"},
+    ]
+    assert len(result["calls"]) == 4
+
+
+def test_project_list_renders_real_data_and_selects_project_and_session():
+    project_one = _project(
+        "project-1",
+        "Research Project",
+        project_type="mapped",
+        root_path="D:/Research/Project One",
+        description="Existing research directory",
+    )
+    project_two = _project(
+        "project-2",
+        "Archived Project",
+        status="archived",
+    )
+    session_one = _session("session-1", "project-1", "Active Work")
+    session_two = _session(
+        "session-2",
+        "project-1",
+        "Closed Work",
+        status="closed",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([project_one, project_two]),
+            _sessions_response([session_one, session_two]),
+            _tasks_response([]),
+        ],
+        """
+        const e = test.elements;
+        e["project-list"].children[0].children[1].dispatch("click");
+        const sessionLoadingState = e["session-load-status"].dataset.state;
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "ready",
+          "session list",
+        );
+        e["session-list"].children[0].children[1].dispatch("click");
+        return {
+          projectButtons: e["project-list"].children.map(
+            (item) => item.children[1].disabled,
+          ),
+          sessionButtons: e["session-list"].children.map(
+            (item) => item.children[1].disabled,
+          ),
+          sessionLoadingState,
+        };
+        """,
+    )
+
+    assert result["snapshot"]["projectState"] == "ready"
+    assert result["snapshot"]["projectListCount"] == 2
+    project_text = result["snapshot"]["projectListText"]
+    assert "Research Project" in project_text
+    assert "已有路径映射" in project_text
+    assert "Existing research directory" in project_text
+    assert "D:/Research/Project One" in project_text
+    assert "Archived Project" in project_text
+    assert "已归档" in project_text
+    assert result["snapshot"]["selectedProject"] == "Research Project"
+    assert result["snapshot"]["selectedSession"] == "Active Work"
+    assert result["snapshot"]["sessionListCount"] == 2
+    assert "Active Work" in result["snapshot"]["sessionListText"]
+    assert "Closed Work" in result["snapshot"]["sessionListText"]
+    assert result["result"]["projectButtons"] == [True, False]
+    assert result["result"]["sessionButtons"] == [True, True]
+    assert result["result"]["sessionLoadingState"] == "loading"
+    assert len(result["calls"]) == 6
+    assert result["calls"][1]["url"] == "/api/projects?offset=0&limit=100"
+    assert (
+        result["calls"][4]["url"]
+        == "/api/sessions?offset=0&limit=100&project_id=project-1"
+    )
+    assert (
+        result["calls"][5]["url"]
+        == "/api/tasks?session_id=session-1&offset=0&limit=100"
+    )
+
+
+def test_project_load_failure_shows_error_and_retry_recovers():
+    recovered = _project("project-1", "Recovered Project")
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _json_response(503, {"detail": "temporarily unavailable"}),
+            {
+                "deferred": "project-retry",
+                "status": 200,
+                "body": [recovered],
+                "contentType": "application/json",
+            },
+        ],
+        """
+        const e = test.elements;
+        const failed = {
+          state: e["project-load-status"].dataset.state,
+          text: e["project-load-status"].textContent,
+          retryHidden: e["project-retry-button"].hidden,
+        };
+        e["project-retry-button"].dispatch("click");
+        const retryLoading = {
+          state: e["project-load-status"].dataset.state,
+          count: e["project-list"].children.length,
+        };
+        test.resolveDeferred("project-retry");
+        await test.waitFor(
+          () => e["project-load-status"].dataset.state === "ready",
+          "project retry",
+        );
+        return { failed, retryLoading };
+        """,
+    )
+
+    assert result["result"]["failed"]["state"] == "error"
+    assert "暂时不可用" in result["result"]["failed"]["text"]
+    assert result["result"]["failed"]["retryHidden"] is False
+    assert result["result"]["retryLoading"] == {
+        "state": "loading",
+        "count": 0,
+    }
+    assert result["snapshot"]["projectState"] == "ready"
+    assert "Recovered Project" in result["snapshot"]["projectListText"]
+    assert len(result["calls"]) == 5
+    assert result["calls"][1]["url"] == "/api/projects?offset=0&limit=100"
+    assert result["calls"][4]["url"] == "/api/projects?offset=0&limit=100"
+
+
+def test_managed_project_creation_guards_duplicates_and_preserves_post_success():
+    created = _project(
+        "project-created",
+        "Created Project",
+        description="Created description",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me("csrf-managed"),
+            _projects_response([]),
+            {
+                "deferred": "create-managed",
+                "status": 201,
+                "body": created,
+                "contentType": "application/json",
+            },
+            _sessions_response([]),
+            _text_response(500, "refresh failed"),
+        ],
+        """
+        const e = test.elements;
+        e["managed-project-name"].value = "Created Project";
+        e["managed-project-description"].value = "Created description";
+        e["managed-project-form"].dispatch("submit");
+        const during = {
+          disabled: e["managed-project-submit"].disabled,
+          text: e["managed-project-submit"].textContent,
+          calls: test.calls.length,
+        };
+        e["managed-project-form"].dispatch("submit");
+        test.resolveDeferred("create-managed");
+        await test.waitFor(
+          () => e["project-message"].textContent.includes("列表刷新失败"),
+          "refresh failure message",
+        );
+        return during;
+        """,
+    )
+
+    assert result["result"] == {
+        "disabled": True,
+        "text": "正在创建…",
+        "calls": 5,
+    }
+    assert result["snapshot"]["selectedProject"] == "Created Project"
+    assert result["snapshot"]["projectListCount"] == 1
+    assert result["snapshot"]["projectMessage"] == "项目已创建，但列表刷新失败。"
+    assert result["snapshot"]["projectMessageTone"] == "error"
+    assert result["snapshot"]["managedMessage"] == "项目已创建并选择。"
+    assert result["snapshot"]["sessionState"] == "empty"
+    project_posts = [
+        call
+        for call in result["calls"]
+        if call["url"] == "/api/projects" and call["method"] == "POST"
+    ]
+    assert len(project_posts) == 1
+    assert project_posts[0]["headers"]["X-CSRF-Token"] == "csrf-managed"
+    assert json.loads(project_posts[0]["body"]) == {
+        "name": "Created Project",
+        "project_type": "managed",
+        "description": "Created description",
+    }
+    assert "root_path" not in json.loads(project_posts[0]["body"])
+
+
+def test_existing_project_registration_sends_path_and_uses_mapped_response():
+    created = _project(
+        "project-existing",
+        "Existing Project",
+        project_type="mapped",
+        root_path="D:/Research/Existing",
+        description="Mapped project",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me("csrf-existing"),
+            _projects_response([]),
+            _json_response(201, created),
+            _sessions_response([]),
+            _projects_response([created]),
+        ],
+        """
+        const e = test.elements;
+        e["existing-project-name"].value = "Existing Project";
+        e["existing-project-path"].value = "D:/Research/Existing";
+        e["existing-project-description"].value = "Mapped project";
+        e["existing-project-form"].dispatch("submit");
+        await test.waitFor(
+          () => e["existing-project-message"].textContent.includes("项目已创建"),
+          "existing project creation",
+        );
+        return true;
+        """,
+    )
+
+    post = next(
+        call
+        for call in result["calls"]
+        if call["url"] == "/api/projects" and call["method"] == "POST"
+    )
+    assert json.loads(post["body"]) == {
+        "name": "Existing Project",
+        "project_type": "existing",
+        "root_path": "D:/Research/Existing",
+        "description": "Mapped project",
+    }
+    assert post["headers"]["X-CSRF-Token"] == "csrf-existing"
+    assert result["snapshot"]["selectedProject"] == "Existing Project"
+    assert "已有路径映射" in result["snapshot"]["projectListText"]
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        (_json_response(403, {"detail": "outside allowlist"}), "允许范围"),
+        (_json_response(409, {"detail": "conflict"}), "冲突"),
+        (_json_response(422, {"detail": "invalid"}), "不符合要求"),
+        (_json_response(429, {"detail": "rate limited"}), "过于频繁"),
+        (_network_error("offline"), "无法连接 RemoteAgent 服务"),
+    ],
+)
+def test_existing_project_registration_errors_are_safe_and_not_retried(
+    response: dict,
+    expected: str,
+):
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            response,
+        ],
+        """
+        const e = test.elements;
+        e["existing-project-name"].value = "Existing Project";
+        e["existing-project-path"].value = "D:/Research/Existing";
+        e["existing-project-form"].dispatch("submit");
+        await test.waitFor(
+          () => e["existing-project-message"].textContent.startsWith("创建失败"),
+          "existing project error",
+        );
+        return true;
+        """,
+    )
+
+    assert expected in result["snapshot"]["existingMessage"]
+    assert result["snapshot"]["managedSubmitDisabled"] is False
+    posts = [
+        call
+        for call in result["calls"]
+        if call["url"] == "/api/projects" and call["method"] == "POST"
+    ]
+    assert len(posts) == 1
+
+
+def test_archived_project_can_be_browsed_but_cannot_create_sessions():
+    archived = _project(
+        "project-archived",
+        "Archived Project",
+        status="archived",
+    )
+    closed = _session(
+        "session-closed",
+        "project-archived",
+        "Closed Session",
+        status="closed",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([archived]),
+            _sessions_response([closed]),
+        ],
+        """
+        const e = test.elements;
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "ready",
+          "archived project sessions",
+        );
+        e["session-list"].children[0].children[1].dispatch("click");
+        return {
+          sessionButtonDisabled:
+            e["session-list"].children[0].children[1].disabled,
+        };
+        """,
+    )
+
+    assert result["snapshot"]["selectedProject"] == "Archived Project"
+    assert result["snapshot"]["selectedSession"] == "未选择"
+    assert result["snapshot"]["sessionListCount"] == 1
+    assert result["snapshot"]["sessionCreateDisabled"] is True
+    assert result["snapshot"]["sessionSubmitDisabled"] is True
+    assert "已归档" in result["snapshot"]["sessionHelp"]
+    assert result["result"]["sessionButtonDisabled"] is True
+
+
+def test_session_creation_guards_duplicates_and_preserves_post_success():
+    project = _project("project-1", "Research Project")
+    created = _session("session-created", "project-1", "New Session")
+    result = _run_frontend(
+        [
+            _authenticated_me("csrf-session"),
+            _projects_response([project]),
+            _sessions_response([]),
+            {
+                "deferred": "create-session",
+                "status": 201,
+                "body": created,
+                "contentType": "application/json",
+            },
+            _tasks_response([]),
+            _text_response(500, "refresh failed"),
+        ],
+        """
+        const e = test.elements;
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "empty",
+          "empty session list",
+        );
+        e["session-title-input"].value = "New Session";
+        e["session-form"].dispatch("submit");
+        const during = {
+          disabled: e["session-submit"].disabled,
+          fieldsetDisabled: e["session-create-fieldset"].disabled,
+          text: e["session-submit"].textContent,
+          calls: test.calls.length,
+        };
+        e["session-form"].dispatch("submit");
+        test.resolveDeferred("create-session");
+        await test.waitFor(
+          () => e["session-message"].textContent.includes("列表刷新失败"),
+          "session refresh failure",
+        );
+        return during;
+        """,
+    )
+
+    assert result["result"] == {
+        "disabled": True,
+        "fieldsetDisabled": True,
+        "text": "正在创建…",
+        "calls": 6,
+    }
+    assert result["snapshot"]["selectedSession"] == "New Session"
+    assert result["snapshot"]["sessionListCount"] == 1
+    assert result["snapshot"]["sessionMessage"] == "会话已创建，但列表刷新失败。"
+    assert result["snapshot"]["sessionCreateMessage"] == "会话已创建并选择。"
+    posts = [
+        call
+        for call in result["calls"]
+        if call["url"] == "/api/sessions" and call["method"] == "POST"
+    ]
+    assert len(posts) == 1
+    assert posts[0]["headers"]["X-CSRF-Token"] == "csrf-session"
+    assert json.loads(posts[0]["body"]) == {
+        "project_id": "project-1",
+        "title": "New Session",
+    }
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        (_json_response(404, {"detail": "project not found"}), "不存在"),
+        (_json_response(409, {"detail": "project inactive"}), "状态冲突"),
+        (_json_response(422, {"detail": "invalid title"}), "无效"),
+        (_json_response(429, {"detail": "rate limited"}), "过于频繁"),
+        (_network_error("offline"), "无法连接 RemoteAgent 服务"),
+    ],
+)
+def test_session_creation_errors_are_safe_and_not_retried(
+    response: dict,
+    expected: str,
+):
+    project = _project("project-1", "Research Project")
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([project]),
+            _sessions_response([]),
+            response,
+        ],
+        """
+        const e = test.elements;
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "empty",
+          "empty session list",
+        );
+        e["session-title-input"].value = "Synthetic";
+        e["session-form"].dispatch("submit");
+        await test.waitFor(
+          () => e["session-create-message"].textContent.startsWith("创建失败"),
+          "session creation error",
+        );
+        return true;
+        """,
+    )
+
+    assert expected in result["snapshot"]["sessionCreateMessage"]
+    assert result["snapshot"]["sessionSubmitDisabled"] is False
+    posts = [
+        call
+        for call in result["calls"]
+        if call["url"] == "/api/sessions" and call["method"] == "POST"
+    ]
+    assert len(posts) == 1
+
+
+def test_project_load_more_appends_and_deduplicates_ids():
+    first_page = [
+        _project(f"project-{index}", f"Project {index}")
+        for index in range(100)
+    ]
+    second_page = [
+        first_page[-1],
+        _project("project-100", "Project 100"),
+    ]
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response(first_page),
+            _projects_response(second_page),
+        ],
+        """
+        const e = test.elements;
+        e["project-load-more-button"].dispatch("click");
+        await test.waitFor(
+          () => e["project-list"].children.length === 101,
+          "project pagination",
+        );
+        return true;
+        """,
+    )
+
+    assert result["snapshot"]["projectListCount"] == 101
+    assert "Project 100" in result["snapshot"]["projectListText"]
+    assert result["calls"][4]["url"] == "/api/projects?offset=100&limit=100"
+    assert result["snapshot"]["projectLoadMoreHidden"] is True
+
+
+def test_session_load_more_appends_and_deduplicates_ids():
+    project = _project("project-1", "Research Project")
+    first_page = [
+        _session(f"session-{index}", "project-1", f"Session {index}")
+        for index in range(100)
+    ]
+    second_page = [
+        first_page[-1],
+        _session("session-100", "project-1", "Session 100"),
+    ]
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([project]),
+            _sessions_response(first_page),
+            _sessions_response(second_page),
+        ],
+        """
+        const e = test.elements;
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "ready",
+          "first session page",
+        );
+        e["session-load-more-button"].dispatch("click");
+        await test.waitFor(
+          () => e["session-list"].children.length === 101,
+          "session pagination",
+        );
+        return true;
+        """,
+    )
+
+    assert result["snapshot"]["sessionListCount"] == 101
+    assert "Session 100" in result["snapshot"]["sessionListText"]
+    assert (
+        result["calls"][5]["url"]
+        == "/api/sessions?offset=100&limit=100&project_id=project-1"
+    )
+    assert result["snapshot"]["sessionLoadMoreHidden"] is True
+
+
+def test_fast_project_switch_discards_stale_session_response_and_old_selection():
+    project_one = _project("project-1", "Project One")
+    project_two = _project("project-2", "Project Two")
+    session_one = _session("session-1", "project-1", "Session One")
+    session_one_new = _session(
+        "session-1b",
+        "project-1",
+        "Latest Project One Session",
+    )
+    stale = _session("session-stale", "project-2", "Stale Project Two")
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([project_one, project_two]),
+            _sessions_response([session_one]),
+            _tasks_response([]),
+            {
+                "deferred": "sessions-project-two",
+                "status": 200,
+                "body": [stale],
+                "contentType": "application/json",
+            },
+            _sessions_response([session_one_new]),
+        ],
+        """
+        const e = test.elements;
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "ready",
+          "project one first load",
+        );
+        e["session-list"].children[0].children[1].dispatch("click");
+        const selectedBeforeSwitch = e["selected-session-summary"].textContent;
+        e["project-list"].children[1].children[1].dispatch("click");
+        const afterProjectSwitch = {
+          selected: e["selected-session-summary"].textContent,
+          count: e["session-list"].children.length,
+        };
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () =>
+            e["session-load-status"].dataset.state === "ready" &&
+            e["selected-project-summary"].textContent === "Project One",
+          "project one latest load",
+        );
+        test.resolveDeferred("sessions-project-two");
+        await test.sleep(0);
+        await test.sleep(0);
+        return {
+          selectedBeforeSwitch,
+          afterProjectSwitch,
+        };
+        """,
+    )
+
+    assert result["result"]["selectedBeforeSwitch"] == "Session One"
+    assert result["result"]["afterProjectSwitch"] == {
+        "selected": "未选择",
+        "count": 0,
+    }
+    assert result["snapshot"]["selectedProject"] == "Project One"
+    assert result["snapshot"]["selectedSession"] == "未选择"
+    assert result["snapshot"]["sessionListCount"] == 1
+    assert "Latest Project One Session" in result["snapshot"]["sessionListText"]
+    assert "Stale Project Two" not in result["snapshot"]["sessionListText"]
+
+
+def test_project_refresh_discards_stale_load_more_response():
+    first_page = [
+        _project(f"project-{index}", f"Project {index}")
+        for index in range(100)
+    ]
+    stale_more = [_project("project-stale", "Stale Extra Project")]
+    created = _project("project-created", "Created Project")
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response(first_page),
+            {
+                "deferred": "projects-more",
+                "status": 200,
+                "body": stale_more,
+                "contentType": "application/json",
+            },
+            _json_response(201, created),
+            _sessions_response([]),
+            _projects_response([created]),
+        ],
+        """
+        const e = test.elements;
+        e["project-load-more-button"].dispatch("click");
+        e["managed-project-name"].value = "Created Project";
+        e["managed-project-form"].dispatch("submit");
+        await test.waitFor(
+          () =>
+            e["project-message"].textContent.includes("项目已创建") &&
+            e["selected-project-summary"].textContent === "Created Project",
+          "created project refresh",
+        );
+        test.resolveDeferred("projects-more");
+        await test.sleep(0);
+        await test.sleep(0);
+        return true;
+        """,
+    )
+
+    assert result["snapshot"]["selectedProject"] == "Created Project"
+    assert result["snapshot"]["projectListCount"] == 1
+    assert "Created Project" in result["snapshot"]["projectListText"]
+    assert "Stale Extra Project" not in result["snapshot"]["projectListText"]
+    assert result["snapshot"]["projectLoadMoreHidden"] is True
+
+
+def test_logout_discards_inflight_session_response_and_business_state():
+    project = _project("project-1", "Research Project")
+    result = _run_frontend(
+        [
+            _authenticated_me("csrf-logout"),
+            _projects_response([project]),
+            {
+                "deferred": "sessions-during-logout",
+                "status": 200,
+                "body": [_session("session-late", "project-1", "Late Session")],
+                "contentType": "application/json",
+            },
+            _json_response(200, {"status": "logged_out"}),
+        ],
+        """
+        const e = test.elements;
+        e["project-list"].children[0].children[1].dispatch("click");
+        e["logout-button"].dispatch("click");
+        await test.waitFor(
+          () => document.body.dataset.authState === "unauthenticated",
+          "logout",
+        );
+        test.resolveDeferred("sessions-during-logout");
+        await test.sleep(0);
+        await test.sleep(0);
+        return true;
+        """,
+    )
+
+    assert result["snapshot"]["state"] == "unauthenticated"
+    assert result["snapshot"]["view"] == "login"
+    assert result["snapshot"]["selectedProject"] == "未选择"
+    assert result["snapshot"]["selectedSession"] == "未选择"
+    assert result["snapshot"]["projectListCount"] == 0
+    assert result["snapshot"]["sessionListCount"] == 0
+    assert result["snapshot"]["sessionState"] == "no-project"
+
+
+def test_project_load_401_clears_authentication_and_business_state():
+    result = _run_frontend(
+        [
+            _authenticated_me("csrf-expiring"),
+            _json_response(401, {"detail": "Authentication required"}),
+        ]
+    )
+
+    assert result["snapshot"]["state"] == "unauthenticated"
+    assert result["snapshot"]["view"] == "login"
+    assert result["snapshot"]["currentUserHidden"] is True
+    assert result["snapshot"]["selectedProject"] == "未选择"
+    assert result["snapshot"]["selectedSession"] == "未选择"
+    assert result["snapshot"]["projectListCount"] == 0
+    assert result["snapshot"]["sessionListCount"] == 0
+    assert len(result["calls"]) == 2
+
+
+def test_task_creation_requires_active_matching_project_and_session():
+    archived = _project("project-archived", "Archived", status="archived")
+    active = _project("project-active", "Active Project")
+    archived_session = _session(
+        "session-archived",
+        "project-archived",
+        "Archived Session",
+    )
+    active_session = _session(
+        "session-active",
+        "project-active",
+        "Active Session",
+    )
+    closed_session = _session(
+        "session-closed",
+        "project-active",
+        "Closed Session",
+        status="closed",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([archived, active]),
+            _approvals_response([]),
+            _sessions_response([archived_session]),
+            _sessions_response([active_session, closed_session]),
+            _tasks_response([]),
+        ],
+        """
+        const e = test.elements;
+        const initial = {
+          disabled: e["task-create-fieldset"].disabled,
+          hint: e["task-create-hint"].textContent,
+        };
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "ready",
+          "archived project sessions",
+        );
+        const archivedState = {
+          disabled: e["task-create-fieldset"].disabled,
+          hint: e["task-create-hint"].textContent,
+        };
+        e["project-list"].children[1].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "ready",
+          "active project sessions",
+        );
+        const closedDisabled =
+          e["session-list"].children[1].children[1].disabled;
+        e["session-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-load-status"].dataset.state === "empty",
+          "empty task list",
+        );
+        return {
+          initial,
+          archivedState,
+          closedDisabled,
+          finalDisabled: e["task-create-fieldset"].disabled,
+          finalHint: e["task-create-hint"].textContent,
+        };
+        """,
+    )
+
+    assert result["result"]["initial"]["disabled"] is True
+    assert "Project" in result["result"]["initial"]["hint"]
+    assert result["result"]["archivedState"]["disabled"] is True
+    assert "已归档" in result["result"]["archivedState"]["hint"]
+    assert result["result"]["closedDisabled"] is True
+    assert result["result"]["finalDisabled"] is False
+    assert "Generic Codex Task" in result["result"]["finalHint"]
+    assert not any(
+        call["url"] == "/api/tasks" and call["method"] == "POST"
+        for call in result["calls"]
+    )
+
+
+def test_task_creation_posts_exact_body_guards_duplicates_and_preserves_post_success():
+    project = _project("project-1", "Research Project")
+    session = _session("session-1", "project-1", "Research Session")
+    created = _task(
+        "task-created",
+        "project-1",
+        "session-1",
+        "Summarize the project",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me("csrf-task"),
+            _projects_response([project]),
+            _approvals_response([]),
+            _sessions_response([session]),
+            _tasks_response([]),
+            {
+                "deferred": "create-task",
+                "status": 201,
+                "body": created,
+                "contentType": "application/json",
+            },
+            _approvals_error_response(500, {"detail": "refresh failed"}),
+        ],
+        """
+        const e = test.elements;
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "ready",
+          "session list",
+        );
+        e["session-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-load-status"].dataset.state === "empty",
+          "task list",
+        );
+        e["task-description"].value = "  Summarize the project  ";
+        e["task-form"].dispatch("submit");
+        const during = {
+          disabled: e["task-submit"].disabled,
+          fieldsetDisabled: e["task-create-fieldset"].disabled,
+          text: e["task-submit"].textContent,
+        };
+        e["task-form"].dispatch("submit");
+        test.resolveDeferred("create-task");
+        await test.waitFor(
+          () => e["task-create-message"].textContent.includes("待审批列表刷新失败"),
+          "task creation with approvals refresh failure",
+        );
+        return during;
+        """,
+    )
+
+    assert result["result"] == {
+        "disabled": True,
+        "fieldsetDisabled": True,
+        "text": "正在创建…",
+    }
+    assert result["snapshot"]["taskListCount"] == 1
+    assert "Summarize the project" in result["snapshot"]["taskListText"]
+    assert "等待审批" in result["snapshot"]["taskListText"]
+    assert (
+        result["snapshot"]["taskCreateMessage"]
+        == "任务已创建，但待审批列表刷新失败。"
+    )
+    assert result["snapshot"]["taskDescriptionValue"] == ""
+    posts = [
+        call
+        for call in result["calls"]
+        if call["url"] == "/api/tasks" and call["method"] == "POST"
+    ]
+    assert len(posts) == 1
+    assert posts[0]["headers"]["X-CSRF-Token"] == "csrf-task"
+    assert json.loads(posts[0]["body"]) == {
+        "project_id": "project-1",
+        "session_id": "session-1",
+        "agent_type": "codex",
+        "task_type": "agent_task",
+        "description": "Summarize the project",
+    }
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        (409, "状态冲突"),
+        (422, "无效"),
+        (429, "过于频繁"),
+    ],
+)
+def test_task_creation_4xx_errors_are_confirmed_failures_without_retry(
+    status: int,
+    expected: str,
+):
+    project = _project("project-1", "Research Project")
+    session = _session("session-1", "project-1", "Research Session")
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([project]),
+            _approvals_response([]),
+            _sessions_response([session]),
+            _tasks_response([]),
+            _json_response(status, {"detail": f"synthetic-{status}"}),
+        ],
+        """
+        const e = test.elements;
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "ready",
+          "session list",
+        );
+        e["session-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-load-status"].dataset.state === "empty",
+          "task list",
+        );
+        e["task-description"].value = "Synthetic task";
+        e["task-form"].dispatch("submit");
+        await test.waitFor(
+          () => e["task-create-message"].textContent.startsWith("创建失败"),
+          "confirmed task failure",
+        );
+        return true;
+        """,
+    )
+
+    assert expected in result["snapshot"]["taskCreateMessage"]
+    assert result["snapshot"]["taskCreateDisabled"] is False
+    posts = [
+        call
+        for call in result["calls"]
+        if call["url"] == "/api/tasks" and call["method"] == "POST"
+    ]
+    assert len(posts) == 1
+    assert result["snapshot"]["taskListCount"] == 0
+
+
+@pytest.mark.parametrize(
+    "failure_response",
+    [
+        _network_error("connection dropped"),
+        _json_response(503, {"detail": "server unavailable"}),
+    ],
+)
+def test_task_creation_uncertain_result_blocks_repeat_until_manual_refresh(
+    failure_response: dict,
+):
+    project = _project("project-1", "Research Project")
+    session = _session("session-1", "project-1", "Research Session")
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([project]),
+            _approvals_response([]),
+            _sessions_response([session]),
+            _tasks_response([]),
+            failure_response,
+            _tasks_response([]),
+        ],
+        """
+        const e = test.elements;
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "ready",
+          "session list",
+        );
+        e["session-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-load-status"].dataset.state === "empty",
+          "task list",
+        );
+        e["task-description"].value = "Uncertain task";
+        e["task-form"].dispatch("submit");
+        await test.waitFor(
+          () => e["task-create-message"].textContent.includes("结果未确认"),
+          "uncertain task result",
+        );
+        const uncertain = {
+          disabled: e["task-create-fieldset"].disabled,
+          hint: e["task-create-hint"].textContent,
+        };
+        e["task-refresh-button"].dispatch("click");
+        await test.waitFor(
+          () => e["task-create-fieldset"].disabled === false,
+          "task refresh resolves uncertainty",
+        );
+        return uncertain;
+        """,
+    )
+
+    assert result["result"]["disabled"] is True
+    assert "结果未确认" in result["result"]["hint"]
+    assert result["snapshot"]["taskCreateDisabled"] is False
+    assert result["snapshot"]["taskSubmitDisabled"] is False
+    posts = [
+        call
+        for call in result["calls"]
+        if call["url"] == "/api/tasks" and call["method"] == "POST"
+    ]
+    assert len(posts) == 1
+
+
+def test_task_list_renders_basic_statuses_summary_and_safe_text():
+    project = _project("project-1", "Research Project")
+    session = _session("session-1", "project-1", "Research Session")
+    payload = "<img src=x onerror=window.__xss_test__=true>"
+    tasks = [
+        _task("task-1", "project-1", "session-1", payload),
+        _task(
+            "task-2",
+            "project-1",
+            "session-1",
+            "Queued task",
+            status="queued",
+        ),
+        _task(
+            "task-3",
+            "project-1",
+            "session-1",
+            "Completed task",
+            status="succeeded",
+            result_summary=payload,
+            exit_code=0,
+        ),
+        _task(
+            "task-4",
+            "project-1",
+            "session-1",
+            "Failed task",
+            status="failed",
+            error_message="safe redacted error",
+            exit_code=1,
+        ),
+        _task(
+            "task-5",
+            "project-1",
+            "session-1",
+            "Running task",
+            status="running",
+        ),
+        _task(
+            "task-6",
+            "project-1",
+            "session-1",
+            "Cancelled task",
+            status="cancelled",
+        ),
+        _task(
+            "task-7",
+            "project-1",
+            "session-1",
+            "Timed out task",
+            status="timed_out",
+        ),
+        _task(
+            "task-8",
+            "project-1",
+            "session-1",
+            "Interrupted task",
+            status="interrupted",
+        ),
+    ]
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([project]),
+            _approvals_response([]),
+            _sessions_response([session]),
+            _tasks_response(tasks),
+        ],
+        """
+        const e = test.elements;
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "ready",
+          "session list",
+        );
+        e["session-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-load-status"].dataset.state === "ready",
+          "task list",
+        );
+        return true;
+        """,
+    )
+
+    text = result["snapshot"]["taskListText"]
+    for expected in (
+        payload,
+        "等待审批",
+        "已进入队列",
+        "执行成功",
+        "执行失败",
+        "正在执行",
+        "已取消",
+        "执行超时",
+        "执行中断",
+        "结果摘要：",
+        "错误：safe redacted error",
+        "退出码：0",
+        "退出码：1",
+        "Policy 风险：高风险",
+    ):
+        assert expected in text
+    assert not any("/events" in call["url"] for call in result["calls"])
+    assert not any("/cancel" in call["url"] for call in result["calls"])
+
+
+def test_mismatched_project_session_response_cannot_enable_task_creation():
+    project = _project("project-1", "Project One")
+    mismatched = _session("session-2", "project-2", "Mismatched Session")
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([project]),
+            _approvals_response([]),
+            _sessions_response([mismatched]),
+        ],
+        """
+        const e = test.elements;
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "error",
+          "mismatched session rejection",
+        );
+        return {
+          selectedSession: e["selected-session-summary"].textContent,
+          disabled: e["task-create-fieldset"].disabled,
+          hint: e["task-create-hint"].textContent,
+        };
+        """,
+    )
+
+    assert result["result"]["selectedSession"] == "未选择"
+    assert result["result"]["disabled"] is True
+    assert "Session" in result["result"]["hint"]
+    assert result["snapshot"]["sessionListCount"] == 0
+
+
+def test_task_list_error_retry_and_pagination_deduplicate_ids():
+    project = _project("project-1", "Research Project")
+    session = _session("session-1", "project-1", "Research Session")
+    first_page = [
+        _task(f"task-{index}", "project-1", "session-1", f"Task {index}")
+        for index in range(100)
+    ]
+    second_page = [
+        first_page[-1],
+        _task("task-100", "project-1", "session-1", "Task 100"),
+    ]
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([project]),
+            _approvals_response([]),
+            _sessions_response([session]),
+            _json_response(503, {"detail": "temporarily unavailable"}),
+            _tasks_response(first_page),
+            _tasks_response(second_page),
+        ],
+        """
+        const e = test.elements;
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "ready",
+          "session list",
+        );
+        e["session-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-load-status"].dataset.state === "error",
+          "task load error",
+        );
+        const failed = {
+          state: e["task-load-status"].dataset.state,
+          retryHidden: e["task-refresh-button"].hidden,
+        };
+        e["task-refresh-button"].dispatch("click");
+        await test.waitFor(
+          () => e["task-list"].children.length === 100,
+          "task retry",
+        );
+        e["task-load-more-button"].dispatch("click");
+        await test.waitFor(
+          () => e["task-list"].children.length === 101,
+          "task pagination",
+        );
+        return failed;
+        """,
+    )
+
+    assert result["result"]["state"] == "error"
+    assert result["result"]["retryHidden"] is False
+    assert result["snapshot"]["taskListCount"] == 101
+    assert "Task 100" in result["snapshot"]["taskListText"]
+    task_calls = [call["url"] for call in result["calls"] if "/api/tasks?" in call["url"]]
+    assert task_calls[-1] == (
+        "/api/tasks?session_id=session-1&offset=100&limit=100"
+    )
+
+
+def test_session_switch_discards_stale_task_response():
+    project = _project("project-1", "Research Project")
+    session_a = _session("session-a", "project-1", "Session A")
+    session_b = _session("session-b", "project-1", "Session B")
+    stale_task = _task("task-stale", "project-1", "session-a", "Stale Task")
+    current_task = _task("task-current", "project-1", "session-b", "Current Task")
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([project]),
+            _approvals_response([]),
+            _sessions_response([session_a, session_b]),
+            {
+                "deferred": "tasks-a",
+                "status": 200,
+                "body": [stale_task],
+                "contentType": "application/json",
+            },
+            _tasks_response([current_task]),
+        ],
+        """
+        const e = test.elements;
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "ready",
+          "session list",
+        );
+        e["session-list"].children[0].children[1].dispatch("click");
+        e["session-list"].children[1].children[1].dispatch("click");
+        await test.waitFor(
+          () =>
+            e["task-load-status"].dataset.state === "ready" &&
+            e["selected-session-summary"].textContent === "Session B",
+          "session b tasks",
+        );
+        test.resolveDeferred("tasks-a");
+        await test.sleep(0);
+        await test.sleep(0);
+        return true;
+        """,
+    )
+
+    assert result["snapshot"]["selectedSession"] == "Session B"
+    assert result["snapshot"]["taskListCount"] == 1
+    assert "Current Task" in result["snapshot"]["taskListText"]
+    assert "Stale Task" not in result["snapshot"]["taskListText"]
+
+
+def test_logout_discards_inflight_task_response():
+    project = _project("project-1", "Research Project")
+    session = _session("session-1", "project-1", "Research Session")
+    result = _run_frontend(
+        [
+            _authenticated_me("csrf-logout"),
+            _projects_response([project]),
+            _approvals_response([]),
+            _sessions_response([session]),
+            {
+                "deferred": "tasks-during-logout",
+                "status": 200,
+                "body": [_task("task-late", "project-1", "session-1", "Late Task")],
+                "contentType": "application/json",
+            },
+            _json_response(200, {"status": "logged_out"}),
+        ],
+        """
+        const e = test.elements;
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "ready",
+          "session list",
+        );
+        e["session-list"].children[0].children[1].dispatch("click");
+        e["logout-button"].dispatch("click");
+        await test.waitFor(
+          () => document.body.dataset.authState === "unauthenticated",
+          "logout",
+        );
+        test.resolveDeferred("tasks-during-logout");
+        await test.sleep(0);
+        await test.sleep(0);
+        return true;
+        """,
+    )
+
+    assert result["snapshot"]["state"] == "unauthenticated"
+    assert result["snapshot"]["taskListCount"] == 0
+    assert result["snapshot"]["taskState"] == "idle"
+
+
+def test_pending_approvals_render_policy_and_missing_policy_safely():
+    payload = "<script>window.__xss_test__=true</script>"
+    approvals = [
+        _approval("approval-1", "task-1", payload),
+        _approval("approval-2", "task-2", "Missing policy", risk=None),
+    ]
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _approvals_response(approvals),
+        ]
+    )
+
+    assert result["snapshot"]["approvalState"] == "ready"
+    assert result["snapshot"]["approvalListCount"] == 2
+    text = result["snapshot"]["approvalListText"]
+    assert payload in text
+    assert "风险等级：高风险" in text
+    assert "审批范围：owner" in text
+    assert "规则：generic_agent_prompt (policy-rules-1)" in text
+    assert "审批信息不可用" in text
+    approval_url = result["calls"][2]["url"]
+    assert approval_url == "/api/approvals?status=pending&offset=0&limit=100"
+    assert "task_id=" not in approval_url
+
+
+def test_approval_list_error_retry_and_pagination_deduplicate_ids():
+    first_page = [
+        _approval(f"approval-{index}", f"task-{index}", f"Task {index}")
+        for index in range(100)
+    ]
+    second_page = [
+        first_page[-1],
+        _approval("approval-100", "task-100", "Task 100"),
+    ]
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _approvals_error_response(503, {"detail": "unavailable"}),
+            _approvals_response(first_page),
+            _approvals_response(second_page),
+        ],
+        """
+        const e = test.elements;
+        await test.waitFor(
+          () => e["approval-load-status"].dataset.state === "error",
+          "approval error",
+        );
+        e["approval-refresh-button"].dispatch("click");
+        await test.waitFor(
+          () => e["approval-list"].children.length === 100,
+          "approval retry",
+        );
+        e["approval-load-more-button"].dispatch("click");
+        await test.waitFor(
+          () => e["approval-list"].children.length === 101,
+          "approval pagination",
+        );
+        return true;
+        """,
+    )
+
+    assert result["snapshot"]["approvalListCount"] == 101
+    assert "Task 100" in result["snapshot"]["approvalListText"]
+    approval_calls = [
+        call["url"]
+        for call in result["calls"]
+        if "/api/approvals?" in call["url"]
+    ]
+    assert approval_calls[-1] == (
+        "/api/approvals?status=pending&offset=100&limit=100"
+    )
+
+
+def test_approve_posts_reason_locks_only_selected_approval_and_refreshes_task():
+    task = _task("task-1", "project-1", "session-1", "Approve me", status="queued")
+    approvals = [
+        _approval("approval-1", "task-1", "Approve me"),
+        _approval("approval-2", "task-2", "Other approval"),
+    ]
+    result = _run_frontend(
+        [
+            _authenticated_me("csrf-approve"),
+            _projects_response([]),
+            _approvals_response(approvals),
+            {
+                "deferred": "approve-1",
+                "status": 200,
+                "body": {
+                    **approvals[0],
+                    "status": "approved",
+                    "reviewed_by": "user-1",
+                },
+                "contentType": "application/json",
+            },
+            _json_response(200, task),
+            _approvals_response([approvals[1]]),
+        ],
+        """
+        const e = test.elements;
+        const findApproval = (id) =>
+          e["approval-list"].children.find(
+            (item) => item.dataset.approvalId === id,
+          );
+        const first = findApproval("approval-1");
+        const actions = first.children[1];
+        const reason = actions.children[1];
+        const reasonMaxLength = reason.maxLength;
+        reason.value = "Looks good";
+        reason.dispatch("input");
+        actions.children[2].children[0].dispatch("click");
+        const during = {
+          firstButtons: Array.from(
+            findApproval("approval-1").children[1].children[2].children,
+          ).map((button) => ({
+            disabled: button.disabled,
+            text: button.textContent,
+          })),
+          otherButtons: Array.from(
+            findApproval("approval-2").children[1].children[2].children,
+          ).map((button) => ({
+            disabled: button.disabled,
+            text: button.textContent,
+          })),
+        };
+        findApproval("approval-1").children[1].children[2].children[0].dispatch(
+          "click",
+        );
+        test.resolveDeferred("approve-1");
+        await test.waitFor(
+          () => e["approval-message"].textContent.includes("等待 Worker"),
+          "approval completion",
+        );
+        return { ...during, reasonMaxLength };
+        """,
+    )
+
+    assert result["result"]["firstButtons"] == [
+        {"disabled": True, "text": "处理中…"},
+        {"disabled": True, "text": "处理中…"},
+    ]
+    assert result["result"]["otherButtons"] == [
+        {"disabled": False, "text": "批准"},
+        {"disabled": False, "text": "拒绝"},
+    ]
+    assert result["result"]["reasonMaxLength"] == 2000
+    approval_posts = [
+        call
+        for call in result["calls"]
+        if call["url"] == "/api/approvals/approval-1/approve"
+    ]
+    assert len(approval_posts) == 1
+    assert approval_posts[0]["headers"]["X-CSRF-Token"] == "csrf-approve"
+    assert json.loads(approval_posts[0]["body"]) == {"reason": "Looks good"}
+    assert any(call["url"] == "/api/tasks/task-1" for call in result["calls"])
+    assert result["snapshot"]["approvalListCount"] == 1
+    assert (
+        result["snapshot"]["approvalMessage"]
+        == "已批准，任务已进入队列，等待 Worker 执行。"
+    )
+
+
+def test_reject_without_reason_uses_task_read_state():
+    task = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        "Reject me",
+        status="cancelled",
+    )
+    approval = _approval("approval-1", "task-1", "Reject me")
+    result = _run_frontend(
+        [
+            _authenticated_me("csrf-reject"),
+            _projects_response([]),
+            _approvals_response([approval]),
+            _json_response(200, {**approval, "status": "rejected"}),
+            _json_response(200, task),
+            _approvals_response([]),
+        ],
+        """
+        const e = test.elements;
+        const item = e["approval-list"].children[0];
+        item.children[1].children[2].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["approval-message"].textContent === "已拒绝，任务已取消。",
+          "reject completion",
+        );
+        return true;
+        """,
+    )
+
+    post = next(
+        call
+        for call in result["calls"]
+        if call["url"] == "/api/approvals/approval-1/reject"
+    )
+    assert json.loads(post["body"]) == {}
+    assert post["headers"]["X-CSRF-Token"] == "csrf-reject"
+    assert result["snapshot"]["approvalListCount"] == 0
+    assert result["snapshot"]["approvalMessage"] == "已拒绝，任务已取消。"
+
+
+@pytest.mark.parametrize(
+    ("task_status", "expected_label"),
+    [
+        ("running", "正在执行"),
+        ("succeeded", "执行成功"),
+    ],
+)
+def test_approve_uses_latest_real_task_state_instead_of_hardcoding_queued(
+    task_status: str,
+    expected_label: str,
+):
+    task = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        "Already advanced",
+        status=task_status,
+    )
+    approval = _approval("approval-1", "task-1", "Already running")
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _approvals_response([approval]),
+            _json_response(200, {**approval, "status": "approved"}),
+            _json_response(200, task),
+            _approvals_response([]),
+        ],
+        """
+        const e = test.elements;
+        e["approval-list"].children[0].children[1].children[2].children[0].dispatch(
+          "click",
+        );
+        await test.waitFor(
+          () => e["approval-message"].textContent.includes("当前任务状态"),
+          "latest task state",
+        );
+        return true;
+        """,
+    )
+
+    assert result["snapshot"]["approvalMessage"] == (
+        f"审批已提交，当前任务状态：{expected_label}。"
+    )
+    assert "等待 Worker" not in result["snapshot"]["approvalMessage"]
+
+
+def test_approval_post_success_but_task_refresh_failure_keeps_success():
+    approval = _approval("approval-1", "task-1", "Refresh fails")
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _approvals_response([approval]),
+            _json_response(200, {**approval, "status": "approved"}),
+            _text_response(500, "task refresh failed"),
+            _approvals_response([]),
+        ],
+        """
+        const e = test.elements;
+        e["approval-list"].children[0].children[1].children[2].children[0].dispatch(
+          "click",
+        );
+        await test.waitFor(
+          () => e["approval-message"].textContent.includes("任务状态刷新失败"),
+          "task refresh failure",
+        );
+        return true;
+        """,
+    )
+
+    assert (
+        result["snapshot"]["approvalMessage"]
+        == "审批已提交，但任务状态刷新失败。"
+    )
+    assert result["snapshot"]["approvalListCount"] == 0
+    assert (
+        len(
+            [
+                call
+                for call in result["calls"]
+                if call["url"] == "/api/approvals/approval-1/approve"
+            ]
+        )
+        == 1
+    )
+
+
+def test_approval_post_success_but_list_refresh_failure_keeps_success():
+    task = _task("task-1", "project-1", "session-1", "List refresh", status="queued")
+    approval = _approval("approval-1", "task-1", "List refresh")
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _approvals_response([approval]),
+            _json_response(200, {**approval, "status": "approved"}),
+            _json_response(200, task),
+            _approvals_error_response(500, {"detail": "list refresh failed"}),
+        ],
+        """
+        const e = test.elements;
+        e["approval-list"].children[0].children[1].children[2].children[0].dispatch(
+          "click",
+        );
+        await test.waitFor(
+          () => e["approval-message"].textContent.includes("待审批列表刷新失败"),
+          "approval list refresh failure",
+        );
+        return true;
+        """,
+    )
+
+    assert (
+        result["snapshot"]["approvalMessage"]
+        == "审批已提交，但待审批列表刷新失败。"
+    )
+    assert result["snapshot"]["approvalListCount"] == 0
+
+
+def test_approval_409_refreshes_without_reporting_success():
+    updated_task = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        "Handled elsewhere",
+        status="cancelled",
+    )
+    approval = _approval("approval-1", "task-1", "Handled elsewhere")
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _approvals_response([approval]),
+            _json_response(409, {"detail": "already processed"}),
+            _json_response(200, updated_task),
+            _approvals_response([]),
+        ],
+        """
+        const e = test.elements;
+        e["approval-list"].children[0].children[1].children[2].children[0].dispatch(
+          "click",
+        );
+        await test.waitFor(
+          () =>
+            e["approval-message"].textContent.includes("审批已处理") &&
+            e["approval-list"].children.length === 0,
+          "conflict refresh",
+        );
+        return true;
+        """,
+    )
+
+    assert (
+        result["snapshot"]["approvalMessage"]
+        == "审批已处理或任务状态已变化，正在刷新。"
+    )
+    assert not any(
+        "已批准" in result["snapshot"]["approvalMessage"]
+        or "已拒绝" in result["snapshot"]["approvalMessage"]
+        for _ in [0]
+    )
+    assert result["snapshot"]["approvalListCount"] == 0
+
+
+@pytest.mark.parametrize(
+    "failure_response",
+    [
+        _network_error("connection dropped"),
+        _json_response(503, {"detail": "service unavailable"}),
+    ],
+)
+def test_approval_uncertainty_only_locks_that_approval(
+    failure_response: dict,
+):
+    approvals = [
+        _approval("approval-1", "task-1", "Uncertain"),
+        _approval("approval-2", "task-2", "Other"),
+    ]
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _approvals_response(approvals),
+            failure_response,
+        ],
+        """
+        const e = test.elements;
+        const find = (id) =>
+          e["approval-list"].children.find(
+            (item) => item.dataset.approvalId === id,
+          );
+        find("approval-1").children[1].children[2].children[0].dispatch("click");
+        await test.waitFor(
+          () => e["approval-message"].textContent.includes("结果未确认"),
+          "uncertain approval",
+        );
+        find("approval-1").children[1].children[2].children[0].dispatch("click");
+        return {
+          first: Array.from(
+            find("approval-1").children[1].children[2].children,
+          ).map((button) => ({
+            disabled: button.disabled,
+            text: button.textContent,
+          })),
+          other: Array.from(
+            find("approval-2").children[1].children[2].children,
+          ).map((button) => button.disabled),
+        };
+        """,
+    )
+
+    assert result["result"]["first"] == [
+        {"disabled": True, "text": "结果未确认"},
+        {"disabled": True, "text": "结果未确认"},
+    ]
+    assert result["result"]["other"] == [False, False]
+    posts = [
+        call
+        for call in result["calls"]
+        if call["url"] == "/api/approvals/approval-1/approve"
+    ]
+    assert len(posts) == 1
+
+
+def test_newer_approval_refresh_wins_over_stale_response():
+    stale = _approval("approval-stale", "task-stale", "Stale Approval")
+    current = _approval("approval-current", "task-current", "Current Approval")
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _approvals_response([]),
+            {
+                "deferred": "approvals-stale",
+                "status": 200,
+                "body": [stale],
+                "contentType": "application/json",
+            },
+            _approvals_response([current]),
+        ],
+        """
+        const e = test.elements;
+        e["approval-refresh-button"].dispatch("click");
+        e["approval-refresh-button"].dispatch("click");
+        await test.waitFor(
+          () => e["approval-list"].textContent.includes("Current Approval"),
+          "newer approval refresh",
+        );
+        test.resolveDeferred("approvals-stale");
+        await test.sleep(0);
+        await test.sleep(0);
+        return true;
+        """,
+    )
+
+    assert result["snapshot"]["approvalListCount"] == 1
+    assert "Current Approval" in result["snapshot"]["approvalListText"]
+    assert "Stale Approval" not in result["snapshot"]["approvalListText"]
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        (_json_response(403, {"detail": "forbidden"}), "没有权限"),
+        (_json_response(404, {"detail": "not found"}), "不存在"),
+        (_json_response(429, {"detail": "rate limited"}), "过于频繁"),
+    ],
+)
+def test_approval_known_errors_do_not_fake_success(
+    response: dict,
+    expected: str,
+):
+    approval = _approval("approval-1", "task-1", "Known error")
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _approvals_response([approval]),
+            response,
+        ],
+        """
+        const e = test.elements;
+        e["approval-list"].children[0].children[1].children[2].children[0].dispatch(
+          "click",
+        );
+        await test.waitFor(
+          () => e["approval-list"].children[0].children[1].children[2].children[0].disabled === false,
+          "approval retryable after known error",
+        );
+        return true;
+        """,
+    )
+
+    assert expected in result["snapshot"]["approvalMessage"]
+    assert "已批准" not in result["snapshot"]["approvalMessage"]
+    assert result["snapshot"]["approvalListCount"] == 1
+
+
+def test_logout_discards_inflight_approval_response():
+    result = _run_frontend(
+        [
+            _authenticated_me("csrf-logout"),
+            _projects_response([]),
+            _approvals_response([]),
+            {
+                "deferred": "approvals-during-logout",
+                "status": 200,
+                "body": [_approval("approval-late", "task-late", "Late")],
+                "contentType": "application/json",
+            },
+            _json_response(200, {"status": "logged_out"}),
+        ],
+        """
+        const e = test.elements;
+        e["approval-refresh-button"].dispatch("click");
+        e["logout-button"].dispatch("click");
+        await test.waitFor(
+          () => document.body.dataset.authState === "unauthenticated",
+          "logout",
+        );
+        test.resolveDeferred("approvals-during-logout");
+        await test.sleep(0);
+        await test.sleep(0);
+        return true;
+        """,
+    )
+
+    assert result["snapshot"]["state"] == "unauthenticated"
+    assert result["snapshot"]["approvalListCount"] == 0
+    assert result["snapshot"]["approvalState"] == "idle"
+
+
+def test_approval_completion_refreshes_selected_session_task_area():
+    project = _project("project-1", "Research Project")
+    session = _session("session-1", "project-1", "Research Session")
+    pending_task = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        "Needs approval",
+        status="pending_approval",
+    )
+    queued_task = {
+        **pending_task,
+        "status": "queued",
+        "queued_at": "2026-12-19T12:01:00Z",
+    }
+    approval = _approval("approval-1", "task-1", "Needs approval")
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([project]),
+            _approvals_response([approval]),
+            _sessions_response([session]),
+            _tasks_response([pending_task]),
+            _json_response(200, {**approval, "status": "approved"}),
+            _json_response(200, queued_task),
+            _approvals_response([]),
+        ],
+        """
+        const e = test.elements;
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "ready",
+          "session list",
+        );
+        e["session-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () =>
+            e["task-load-status"].dataset.state === "ready" &&
+            e["task-list"].textContent.includes("等待审批"),
+          "pending task",
+        );
+        e["approval-list"].children[0].children[1].children[2].children[0].dispatch(
+          "click",
+        );
+        await test.waitFor(
+          () =>
+            e["approval-message"].textContent.includes("等待 Worker") &&
+            e["task-list"].textContent.includes("已进入队列"),
+          "task area refresh",
+        );
+        return true;
+        """,
+    )
+
+    assert result["snapshot"]["selectedSession"] == "Research Session"
+    assert result["snapshot"]["taskListCount"] == 1
+    assert "已进入队列" in result["snapshot"]["taskListText"]
+    assert "等待审批" not in result["snapshot"]["taskListText"]
+
+
+def test_task_detail_loads_latest_taskread_and_initial_events():
+    project = _project("project-1", "Research Project")
+    session = _session("session-1", "project-1", "Research Session")
+    stale_task = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        "Original Description",
+        status="pending_approval",
+    )
+    latest_task = {
+        **stale_task,
+        "status": "running",
+        "started_at": "2026-12-19T12:02:00Z",
+    }
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([project]),
+            _approvals_response([]),
+            _sessions_response([session]),
+            _tasks_response([stale_task]),
+            _json_response(200, latest_task),
+            _json_response(200, []),
+        ],
+        """
+        const e = test.elements;
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "ready",
+          "session list",
+        );
+        e["session-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-load-status"].dataset.state === "ready",
+          "task list",
+        );
+        e["task-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () =>
+            e["task-detail-load-status"].dataset.state === "ready" &&
+            e["task-events-status"].dataset.state === "empty",
+          "task detail and events",
+        );
+        return true;
+        """,
+    )
+
+    assert result["snapshot"]["taskDetailHidden"] is False
+    assert result["snapshot"]["taskDetailState"] == "ready"
+    detail = result["snapshot"]["taskDetailBodyText"]
+    assert "Running" not in detail
+    assert "正在执行" in detail
+    assert "Original Description" in detail
+    assert "Project：Research Project" in detail
+    assert "Session：Research Session" in detail
+    assert "Policy 风险：高风险" in detail
+    assert "正在执行" in result["snapshot"]["taskListText"]
+    detail_call = next(
+        call for call in result["calls"] if call["url"] == "/api/tasks/task-1"
+    )
+    event_call = next(
+        call
+        for call in result["calls"]
+        if call["url"].startswith("/api/tasks/task-1/events?")
+    )
+    assert detail_call["method"] == "GET"
+    assert event_call["url"] == (
+        "/api/tasks/task-1/events?after_sequence=0&limit=200"
+    )
+
+
+def test_task_detail_and_events_fail_independently_and_refresh_incrementally():
+    project = _project("project-1", "Research Project")
+    session = _session("session-1", "project-1", "Research Session")
+    task = _task("task-1", "project-1", "session-1", "Independent GET")
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([project]),
+            _approvals_response([]),
+            _sessions_response([session]),
+            _tasks_response([task]),
+            _json_response(404, {"detail": "task not found"}),
+            _json_response(200, [_event(1, "task.created", task_id="task-1")]),
+            _json_response(200, {**task, "status": "running"}),
+            _json_response(200, [_event(2, "task.started", task_id="task-1")]),
+        ],
+        """
+        const e = test.elements;
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "ready",
+          "session list",
+        );
+        e["session-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-load-status"].dataset.state === "ready",
+          "task list",
+        );
+        e["task-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () =>
+            e["task-detail-load-status"].dataset.state === "error" &&
+            e["task-events-status"].dataset.state === "ready",
+          "independent initial failures",
+        );
+        const initial = {
+          detail: e["task-detail-load-status"].dataset.state,
+          events: e["task-events-status"].dataset.state,
+          eventCount: e["task-events-list"].children.length,
+        };
+        e["task-detail-refresh-button"].dispatch("click");
+        await test.waitFor(
+          () =>
+            e["task-detail-load-status"].dataset.state === "ready" &&
+            e["task-events-list"].children.length === 2,
+          "detail retry and incremental events",
+        );
+        return initial;
+        """,
+    )
+
+    assert result["result"] == {
+        "detail": "error",
+        "events": "ready",
+        "eventCount": 1,
+    }
+    assert "正在执行" in result["snapshot"]["taskDetailBodyText"]
+    assert result["snapshot"]["taskEventsCount"] == 2
+    event_calls = [
+        call["url"]
+        for call in result["calls"]
+        if "/api/tasks/task-1/events?" in call["url"]
+    ]
+    assert event_calls == [
+        "/api/tasks/task-1/events?after_sequence=0&limit=200",
+        "/api/tasks/task-1/events?after_sequence=1&limit=200",
+    ]
+
+
+def test_events_sort_dedupe_and_display_whitelist_hides_raw_content_and_metadata():
+    project = _project("project-1", "Research Project")
+    session = _session("session-1", "project-1", "Research Session")
+    task = _task("task-1", "project-1", "session-1", "Events")
+    secret_text = "SYNTHETIC-SECRET-CONTENT"
+    race_events = [
+        _event(
+            3,
+            "task.log",
+            task_id="task-1",
+            content=secret_text,
+            metadata={
+                "pid": 4242,
+                "worker_id": "worker-secret",
+                "native_session_id": "native-secret",
+            },
+        ),
+        _event(1, "task.created", task_id="task-1"),
+        _event(2, "turn.completed", task_id="task-1"),
+        _event(4, "process.stop_confirmed", task_id="task-1"),
+        _event(4, "agent.output", task_id="task-1", content="duplicate-seq"),
+        _event(5, "process.stop_confirmed", task_id="task-1"),
+        _event(6, "unknown.future.event", task_id="task-1"),
+    ]
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([project]),
+            _approvals_response([]),
+            _sessions_response([session]),
+            _tasks_response([task]),
+            _json_response(
+                200,
+                {
+                    **task,
+                    "status": "succeeded",
+                    "result_summary": "stored summary",
+                    "exit_code": 0,
+                },
+            ),
+            _json_response(200, race_events),
+        ],
+        """
+        const e = test.elements;
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "ready",
+          "session list",
+        );
+        e["session-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-load-status"].dataset.state === "ready",
+          "task list",
+        );
+        e["task-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () =>
+            e["task-detail-load-status"].dataset.state === "ready" &&
+            e["task-events-status"].dataset.state === "ready",
+          "events loaded",
+        );
+        return Array.from(e["task-events-list"].children).map(
+          (item) => item.children[0].children[0].textContent,
+        );
+        """,
+    )
+
+    assert result["result"] == ["#1", "#2", "#3", "#4", "#5", "#6"]
+    text = result["snapshot"]["taskEventsText"]
+    assert "任务已创建" in text
+    assert "模型回合结束（不代表 Task 成功）" in text
+    assert "运行时输出事件（内容暂不展示）" in text
+    assert "模型输出事件（内容暂不展示）" in text
+    assert "执行进程停止已确认" in text
+    assert "未知运行时事件" in text
+    for hidden in (
+        secret_text,
+        "duplicate-seq",
+        "4242",
+        "worker-secret",
+        "native-secret",
+        "metadata",
+    ):
+        assert hidden not in text
+    assert "任务已取消" not in text
+    assert "正在执行" not in text
+
+
+def test_event_initial_catchup_is_capped_and_load_more_continues_from_last_sequence():
+    project = _project("project-1", "Research Project")
+    session = _session("session-1", "project-1", "Research Session")
+    task = _task("task-1", "project-1", "session-1", "Many events")
+    pages = []
+    for page_index in range(5):
+        start = page_index * 200 + 1
+        pages.append(
+            _json_response(
+                200,
+                [
+                    _event(
+                        sequence,
+                        "task.progress",
+                        task_id="task-1",
+                    )
+                    for sequence in range(start, start + 200)
+                ],
+            )
+        )
+    pages.append(
+        _json_response(
+            200,
+            [_event(1001, "task.cancelled", task_id="task-1")],
+        )
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([project]),
+            _approvals_response([]),
+            _sessions_response([session]),
+            _tasks_response([task]),
+            _json_response(200, task),
+            *pages,
+        ],
+        """
+        const e = test.elements;
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "ready",
+          "session list",
+        );
+        e["session-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-load-status"].dataset.state === "ready",
+          "task list",
+        );
+        e["task-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-events-list"].children.length === 1000,
+          "capped event catchup",
+        );
+        const capped = {
+          count: e["task-events-list"].children.length,
+          loadMoreHidden: e["task-events-load-more-button"].hidden,
+        };
+        e["task-events-load-more-button"].dispatch("click");
+        await test.waitFor(
+          () => e["task-events-list"].children.length === 1001,
+          "load more event",
+        );
+        return capped;
+        """,
+    )
+
+    assert result["result"] == {"count": 1000, "loadMoreHidden": False}
+    assert result["snapshot"]["taskEventsCount"] == 1001
+    event_calls = [
+        call["url"]
+        for call in result["calls"]
+        if "/api/tasks/task-1/events?" in call["url"]
+    ]
+    assert event_calls == [
+        "/api/tasks/task-1/events?after_sequence=0&limit=200",
+        "/api/tasks/task-1/events?after_sequence=200&limit=200",
+        "/api/tasks/task-1/events?after_sequence=400&limit=200",
+        "/api/tasks/task-1/events?after_sequence=600&limit=200",
+        "/api/tasks/task-1/events?after_sequence=800&limit=200",
+        "/api/tasks/task-1/events?after_sequence=1000&limit=200",
+    ]
+
+
+def test_pending_task_cancel_requires_confirmation_then_shows_cancelled():
+    project = _project("project-1", "Research Project")
+    session = _session("session-1", "project-1", "Research Session")
+    pending_task = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        "Cancel pending",
+        status="pending_approval",
+    )
+    cancelled_task = {**pending_task, "status": "cancelled"}
+    approval = _approval("approval-1", "task-1", "Cancel pending")
+    result = _run_frontend(
+        [
+            _authenticated_me("csrf-cancel"),
+            _projects_response([project]),
+            _approvals_response([approval]),
+            _sessions_response([session]),
+            _tasks_response([pending_task]),
+            _json_response(200, pending_task),
+            _json_response(
+                200,
+                [
+                    _event(1, "task.created", task_id="task-1"),
+                    _event(2, "task.approval_requested", task_id="task-1"),
+                ],
+            ),
+            _json_response(200, cancelled_task),
+            _json_response(200, cancelled_task),
+            _json_response(
+                200,
+                [_event(3, "task.cancelled", task_id="task-1")],
+            ),
+            _approvals_response([]),
+        ],
+        """
+        const e = test.elements;
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "ready",
+          "session list",
+        );
+        e["session-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-load-status"].dataset.state === "ready",
+          "task list",
+        );
+        e["task-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-detail-load-status"].dataset.state === "ready",
+          "task detail",
+        );
+        const beforeCancelCalls = test.calls.length;
+        e["task-cancel-button"].dispatch("click");
+        const confirmation = {
+          hidden: e["task-cancel-confirmation"].hidden,
+          noPost: !test.calls.some((call) => call.url.endsWith("/cancel")),
+          callsDelta: test.calls.length - beforeCancelCalls,
+        };
+        e["task-cancel-confirm-button"].dispatch("click");
+        await test.waitFor(
+          () => e["task-cancel-message"].textContent === "任务已取消。",
+          "pending cancel completion",
+        );
+        return confirmation;
+        """,
+    )
+
+    assert result["result"] == {
+        "hidden": False,
+        "noPost": True,
+        "callsDelta": 0,
+    }
+    posts = [
+        call
+        for call in result["calls"]
+        if call["url"] == "/api/tasks/task-1/cancel"
+    ]
+    assert len(posts) == 1
+    assert posts[0]["method"] == "POST"
+    assert posts[0]["body"] is None
+    assert posts[0]["headers"]["X-CSRF-Token"] == "csrf-cancel"
+    assert result["snapshot"]["taskCancelMessage"] == "任务已取消。"
+    assert result["snapshot"]["taskCancelHidden"] is True
+    assert "已取消" in result["snapshot"]["taskDetailBodyText"]
+    assert result["snapshot"]["approvalListCount"] == 0
+
+
+def test_running_cancel_waits_for_worker_and_process_stop_confirmed():
+    project = _project("project-1", "Research Project")
+    session = _session("session-1", "project-1", "Research Session")
+    running = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        "Running task",
+        status="running",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([project]),
+            _approvals_response([]),
+            _sessions_response([session]),
+            _tasks_response([running]),
+            _json_response(200, running),
+            _json_response(
+                200,
+                [_event(1, "task.started", task_id="task-1")],
+            ),
+            _json_response(200, running),
+            _json_response(200, running),
+            _json_response(
+                200,
+                [_event(2, "task.cancel_requested", task_id="task-1")],
+            ),
+            _json_response(200, running),
+            _json_response(
+                200,
+                [_event(3, "process.stop_confirmed", task_id="task-1")],
+            ),
+            _json_response(200, {**running, "status": "cancelled"}),
+            _json_response(
+                200,
+                [_event(4, "task.cancelled", task_id="task-1")],
+            ),
+        ],
+        """
+        const e = test.elements;
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "ready",
+          "session list",
+        );
+        e["session-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-load-status"].dataset.state === "ready",
+          "task list",
+        );
+        e["task-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-detail-load-status"].dataset.state === "ready",
+          "task detail",
+        );
+        e["task-cancel-button"].dispatch("click");
+        e["task-cancel-confirm-button"].dispatch("click");
+        await test.waitFor(
+          () => e["task-cancel-message"].textContent.includes("等待 Worker"),
+          "waiting worker",
+        );
+        const waiting = {
+          taskStatus: e["task-detail-body"].textContent,
+          cancelMessage: e["task-cancel-message"].textContent,
+          cancelHidden: e["task-cancel-button"].hidden,
+        };
+        e["task-detail-refresh-button"].dispatch("click");
+        await test.waitFor(
+          () => e["task-cancel-message"].textContent.includes("进程停止已确认"),
+          "waiting finalization",
+        );
+        const stopped = e["task-cancel-message"].textContent;
+        e["task-detail-refresh-button"].dispatch("click");
+        await test.waitFor(
+          () => e["task-cancel-message"].textContent === "任务已取消。",
+          "final cancelled",
+        );
+        return { waiting, stopped };
+        """,
+    )
+
+    assert "正在执行" in result["result"]["waiting"]["taskStatus"]
+    assert "已取消" not in result["result"]["waiting"]["taskStatus"]
+    assert result["result"]["waiting"]["cancelMessage"].startswith(
+        "取消请求已提交"
+    )
+    assert result["result"]["waiting"]["cancelHidden"] is True
+    assert result["result"]["stopped"] == (
+        "进程停止已确认，正在等待 Task 最终状态写入。"
+    )
+    assert result["snapshot"]["taskCancelMessage"] == "任务已取消。"
+    assert "已取消" in result["snapshot"]["taskDetailBodyText"]
+    assert (
+        len(
+            [
+                call
+                for call in result["calls"]
+                if call["url"] == "/api/tasks/task-1/cancel"
+            ]
+        )
+        == 1
+    )
+
+
+@pytest.mark.parametrize(
+    "failure_response",
+    [
+        _network_error("connection dropped"),
+        _json_response(503, {"detail": "unavailable"}),
+    ],
+)
+def test_cancel_uncertain_result_requires_manual_refresh_and_never_auto_retries(
+    failure_response: dict,
+):
+    project = _project("project-1", "Research Project")
+    session = _session("session-1", "project-1", "Research Session")
+    task = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        "Cancel uncertain",
+        status="queued",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([project]),
+            _approvals_response([]),
+            _sessions_response([session]),
+            _tasks_response([task]),
+            _json_response(200, task),
+            _json_response(
+                200,
+                [_event(1, "task.created", task_id="task-1")],
+            ),
+            failure_response,
+            _json_response(200, task),
+            _json_response(200, []),
+        ],
+        """
+        const e = test.elements;
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "ready",
+          "session list",
+        );
+        e["session-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-load-status"].dataset.state === "ready",
+          "task list",
+        );
+        e["task-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-detail-load-status"].dataset.state === "ready",
+          "task detail",
+        );
+        e["task-cancel-button"].dispatch("click");
+        e["task-cancel-confirm-button"].dispatch("click");
+        await test.waitFor(
+          () => e["task-cancel-message"].textContent.includes("结果未确认"),
+          "uncertain cancel",
+        );
+        const uncertain = {
+          message: e["task-cancel-message"].textContent,
+          hidden: e["task-cancel-button"].hidden,
+        };
+        e["task-detail-refresh-button"].dispatch("click");
+        await test.waitFor(
+          () => e["task-cancel-message"].textContent.includes("可重新明确确认"),
+          "manual cancel verification",
+        );
+        return uncertain;
+        """,
+    )
+
+    assert result["result"]["message"] == (
+        "取消结果未确认，请刷新详情和事件核对，不要立即重复提交。"
+    )
+    assert result["result"]["hidden"] is True
+    assert result["snapshot"]["taskCancelHidden"] is False
+    assert result["snapshot"]["taskCancelConfirmationHidden"] is True
+    posts = [
+        call
+        for call in result["calls"]
+        if call["url"] == "/api/tasks/task-1/cancel"
+    ]
+    assert len(posts) == 1
+
+
+@pytest.mark.parametrize(
+    ("terminal_status", "expected_label"),
+    [
+        ("succeeded", "执行成功"),
+        ("timed_out", "执行超时"),
+    ],
+)
+def test_cancel_409_refreshes_real_terminal_state_without_fake_cancel(
+    terminal_status: str,
+    expected_label: str,
+):
+    project = _project("project-1", "Research Project")
+    session = _session("session-1", "project-1", "Research Session")
+    running = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        "Race task",
+        status="running",
+    )
+    succeeded = {
+        **running,
+        "status": terminal_status,
+        "result_summary": (
+            "finished first" if terminal_status == "succeeded" else None
+        ),
+        "error_message": (
+            "execution timed out" if terminal_status == "timed_out" else None
+        ),
+        "exit_code": 0 if terminal_status == "succeeded" else None,
+    }
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([project]),
+            _approvals_response([]),
+            _sessions_response([session]),
+            _tasks_response([running]),
+            _json_response(200, running),
+            _json_response(
+                200,
+                [_event(1, "task.started", task_id="task-1")],
+            ),
+            _json_response(409, {"detail": "already terminal"}),
+            _json_response(200, succeeded),
+            _json_response(
+                200,
+                [_event(2, "task.succeeded", task_id="task-1")],
+            ),
+        ],
+        """
+        const e = test.elements;
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "ready",
+          "session list",
+        );
+        e["session-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-load-status"].dataset.state === "ready",
+          "task list",
+        );
+        e["task-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-detail-load-status"].dataset.state === "ready",
+          "task detail",
+        );
+        e["task-cancel-button"].dispatch("click");
+        e["task-cancel-confirm-button"].dispatch("click");
+        await test.waitFor(
+          () => !e["task-detail-body"].textContent.includes("正在执行"),
+          "409 refresh",
+        );
+        return true;
+        """,
+    )
+
+    assert "任务状态已发生变化" in result["snapshot"]["taskCancelMessage"]
+    assert "任务已取消" not in result["snapshot"]["taskCancelMessage"]
+    assert expected_label in result["snapshot"]["taskDetailBodyText"]
+    assert result["snapshot"]["taskCancelHidden"] is True
+
+
+def test_terminal_task_does_not_offer_cancel():
+    project = _project("project-1", "Research Project")
+    session = _session("session-1", "project-1", "Research Session")
+    task = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        "Done",
+        status="succeeded",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([project]),
+            _approvals_response([]),
+            _sessions_response([session]),
+            _tasks_response([task]),
+            _json_response(200, task),
+            _json_response(200, [_event(1, "task.succeeded", task_id="task-1")]),
+        ],
+        """
+        const e = test.elements;
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "ready",
+          "session list",
+        );
+        e["session-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-load-status"].dataset.state === "ready",
+          "task list",
+        );
+        e["task-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-detail-load-status"].dataset.state === "ready",
+          "task detail",
+        );
+        return e["task-cancel-button"].hidden;
+        """,
+    )
+
+    assert result["result"] is True
+    assert result["snapshot"]["taskCancelHidden"] is True
+
+
+def test_task_detail_switch_discards_stale_response():
+    project = _project("project-1", "Research Project")
+    session = _session("session-1", "project-1", "Research Session")
+    task_a = _task("task-a", "project-1", "session-1", "Task A")
+    task_b = _task(
+        "task-b",
+        "project-1",
+        "session-1",
+        "Task B",
+        status="running",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([project]),
+            _approvals_response([]),
+            _sessions_response([session]),
+            _tasks_response([task_a, task_b]),
+            {
+                "deferred": "detail-a",
+                "status": 200,
+                "body": task_a,
+                "contentType": "application/json",
+            },
+            _json_response(200, task_b),
+            _json_response(200, [_event(1, "task.started", task_id="task-b")]),
+        ],
+        """
+        const e = test.elements;
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "ready",
+          "session list",
+        );
+        e["session-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-load-status"].dataset.state === "ready",
+          "task list",
+        );
+        e["task-list"].children[0].children[1].dispatch("click");
+        e["task-list"].children[1].children[1].dispatch("click");
+        await test.waitFor(
+          () =>
+            e["task-detail-load-status"].dataset.state === "ready" &&
+            e["task-detail-body"].textContent.includes("Task B"),
+          "task b detail",
+        );
+        test.resolveDeferred("detail-a");
+        await test.sleep(0);
+        await test.sleep(0);
+        return true;
+        """,
+    )
+
+    assert "Task B" in result["snapshot"]["taskDetailBodyText"]
+    assert "Task A" not in result["snapshot"]["taskDetailBodyText"]
+
+
+def test_approval_opens_cross_session_task_without_inserting_current_task_list():
+    current_project = _project("project-1", "Current Project")
+    current_session = _session(
+        "session-1",
+        "project-1",
+        "Current Session",
+    )
+    current_task = _task(
+        "task-current",
+        "project-1",
+        "session-1",
+        "Current Task",
+    )
+    other_task = _task(
+        "task-other",
+        "project-2",
+        "session-2",
+        "Other Session Task",
+        status="running",
+    )
+    approval = _approval(
+        "approval-other",
+        "task-other",
+        "Other Session Task",
+        project_id="project-2",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([current_project]),
+            _approvals_response([approval]),
+            _sessions_response([current_session]),
+            _tasks_response([current_task]),
+            _json_response(200, other_task),
+            _json_response(
+                200,
+                [_event(1, "task.started", task_id="task-other")],
+            ),
+        ],
+        """
+        const e = test.elements;
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "ready",
+          "session list",
+        );
+        e["session-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-load-status"].dataset.state === "ready",
+          "task list",
+        );
+        const approval = e["approval-list"].children[0];
+        approval.children[1].children[3].dispatch("click");
+        await test.waitFor(
+          () =>
+            e["task-detail-load-status"].dataset.state === "ready" &&
+            e["task-events-status"].dataset.state === "ready",
+          "cross session detail",
+        );
+        return true;
+        """,
+    )
+
+    assert "Other Session Task" in result["snapshot"]["taskDetailBodyText"]
+    assert "task-other" in result["snapshot"]["taskDetailBodyText"]
+    assert result["snapshot"]["taskListCount"] == 1
+    assert "Current Task" in result["snapshot"]["taskListText"]
+    assert "Other Session Task" not in result["snapshot"]["taskListText"]
+    assert result["snapshot"]["historyListCount"] == 0
+    assert any(
+        call["url"] == "/api/tasks/task-other" for call in result["calls"]
+    )
+
+
+def test_logout_discards_late_task_detail_and_event_responses():
+    project = _project("project-1", "Research Project")
+    session = _session("session-1", "project-1", "Research Session")
+    task = _task("task-1", "project-1", "session-1", "Late detail")
+    result = _run_frontend(
+        [
+            _authenticated_me("csrf-logout"),
+            _projects_response([project]),
+            _approvals_response([]),
+            _sessions_response([session]),
+            _tasks_response([task]),
+            {
+                "deferred": "detail-during-logout",
+                "status": 200,
+                "body": task,
+                "contentType": "application/json",
+            },
+            _json_response(200, {"status": "logged_out"}),
+        ],
+        """
+        const e = test.elements;
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "ready",
+          "session list",
+        );
+        e["session-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-load-status"].dataset.state === "ready",
+          "task list",
+        );
+        e["task-list"].children[0].children[1].dispatch("click");
+        e["logout-button"].dispatch("click");
+        await test.waitFor(
+          () => document.body.dataset.authState === "unauthenticated",
+          "logout",
+        );
+        test.resolveDeferred("detail-during-logout");
+        await test.sleep(0);
+        await test.sleep(0);
+        return true;
+        """,
+    )
+
+    assert result["snapshot"]["state"] == "unauthenticated"
+    assert result["snapshot"]["taskDetailHidden"] is True
+    assert result["snapshot"]["taskDetailState"] == "closed"
+    assert result["snapshot"]["taskEventsCount"] == 0
+    assert result["snapshot"]["taskDetailBodyText"] == ""
+
+
+def test_approval_uncertain_recovery_pending_gets_exact_detail_and_unlocks():
+    approval = _approval("approval-1", "task-1", "Still pending")
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _approvals_response([approval]),
+            _network_error("connection dropped"),
+            _json_response(200, approval),
+        ],
+        """
+        const e = test.elements;
+        const item = () => e["approval-list"].children[0];
+        item().children[1].children[2].children[0].dispatch("click");
+        await test.waitFor(
+          () => e["approval-message"].textContent.includes("结果未确认"),
+          "uncertain approval",
+        );
+        const locked = Array.from(
+          item().children[1].children[2].children,
+        ).map((button) => button.disabled);
+        item().children[1].children[3].dispatch("click");
+        await test.waitFor(
+          () => e["approval-message"].textContent.includes("仍待处理"),
+          "recovery pending",
+        );
+        const recovered = Array.from(
+          item().children[1].children[2].children,
+        ).map((button) => button.disabled);
+        return { locked, recovered };
+        """,
+    )
+
+    assert result["result"] == {
+        "locked": [True, True],
+        "recovered": [False, False],
+    }
+    assert result["snapshot"]["approvalMessage"] == (
+        "已重新核对，审批仍待处理，请重新确认操作。"
+    )
+    assert any(
+        call["url"] == "/api/approvals/approval-1"
+        and call["method"] == "GET"
+        for call in result["calls"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("approval_status", "task_status", "expected_message"),
+    [
+        (
+            "approved",
+            "queued",
+            "已重新核对：审批已通过，任务已进入队列。",
+        ),
+        (
+            "rejected",
+            "cancelled",
+            "已重新核对：审批已拒绝，任务已取消。",
+        ),
+        (
+            "expired",
+            "cancelled",
+            "已重新核对：审批状态为 expired，当前任务状态：已取消。",
+        ),
+    ],
+)
+def test_approval_uncertain_recovery_processed_updates_task_and_clears_lock(
+    approval_status: str,
+    task_status: str,
+    expected_message: str,
+):
+    project = _project("project-1", "Research Project")
+    session = _session("session-1", "project-1", "Research Session")
+    pending_task = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        "Recovery task",
+        status="pending_approval",
+    )
+    updated_task = {**pending_task, "status": task_status}
+    approval = _approval("approval-1", "task-1", "Recovery task")
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([project]),
+            _approvals_response([approval]),
+            _sessions_response([session]),
+            _tasks_response([pending_task]),
+            _network_error("connection dropped"),
+            _json_response(200, {**approval, "status": approval_status}),
+            _json_response(200, updated_task),
+        ],
+        """
+        const e = test.elements;
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "ready",
+          "session list",
+        );
+        e["session-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-load-status"].dataset.state === "ready",
+          "task list",
+        );
+        const item = e["approval-list"].children[0];
+        item.children[1].children[2].children[0].dispatch("click");
+        await test.waitFor(
+          () => e["approval-message"].textContent.includes("结果未确认"),
+          "uncertain approval",
+        );
+        e["approval-list"].children[0].children[1].children[3].dispatch(
+          "click",
+        );
+        await test.waitFor(
+          () => e["approval-message"].textContent.includes("已重新核对"),
+          "processed recovery",
+        );
+        return true;
+        """,
+    )
+
+    assert result["snapshot"]["approvalMessage"] == expected_message
+    assert result["snapshot"]["approvalListCount"] == 0
+    assert result["snapshot"]["taskListCount"] == 1
+    assert result["snapshot"]["taskListText"].find(
+        {
+            "queued": "已进入队列",
+            "cancelled": "已取消",
+        }[task_status]
+    ) >= 0
+    assert any(
+        call["url"] == "/api/tasks/task-1" and call["method"] == "GET"
+        for call in result["calls"]
+    )
+
+
+def test_approval_recovery_failure_keeps_uncertain_lock_and_message():
+    approval = _approval("approval-1", "task-1", "Recovery fails")
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _approvals_response([approval]),
+            _json_response(503, {"detail": "unavailable"}),
+            _json_response(404, {"detail": "not found"}),
+        ],
+        """
+        const e = test.elements;
+        const item = () => e["approval-list"].children[0];
+        item().children[1].children[2].children[0].dispatch("click");
+        await test.waitFor(
+          () => e["approval-message"].textContent.includes("结果未确认"),
+          "uncertain",
+        );
+        item().children[1].children[3].dispatch("click");
+        await test.waitFor(
+          () => e["approval-message"].textContent.includes("无法确认"),
+          "recovery failure",
+        );
+        return Array.from(
+          item().children[1].children[2].children,
+        ).map((button) => button.disabled);
+        """,
+    )
+
+    assert result["result"] == [True, True]
+    assert "不要立即重复提交审批" in result["snapshot"]["approvalMessage"]
+    assert result["snapshot"]["approvalListCount"] == 1
+
+
+def test_task_detail_401_clears_authentication_and_closes_detail():
+    project = _project("project-1", "Research Project")
+    session = _session("session-1", "project-1", "Research Session")
+    task = _task("task-1", "project-1", "session-1", "Expired detail")
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([project]),
+            _approvals_response([]),
+            _sessions_response([session]),
+            _tasks_response([task]),
+            _json_response(401, {"detail": "Authentication required"}),
+        ],
+        """
+        const e = test.elements;
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "ready",
+          "session list",
+        );
+        e["session-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-load-status"].dataset.state === "ready",
+          "task list",
+        );
+        e["session-list"].children[0].children[1].dispatch("click");
+        e["task-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => document.body.dataset.authState === "unauthenticated",
+          "detail 401",
+        );
+        return true;
+        """,
+    )
+
+    assert result["snapshot"]["state"] == "unauthenticated"
+    assert result["snapshot"]["view"] == "login"
+    assert result["snapshot"]["taskDetailHidden"] is True
+    assert result["snapshot"]["taskDetailState"] == "closed"
+    assert result["snapshot"]["taskEventsCount"] == 0
+
+
+def test_logout_discards_inflight_event_response():
+    project = _project("project-1", "Research Project")
+    session = _session("session-1", "project-1", "Research Session")
+    task = _task("task-1", "project-1", "session-1", "Late events")
+    result = _run_frontend(
+        [
+            _authenticated_me("csrf-logout"),
+            _projects_response([project]),
+            _approvals_response([]),
+            _sessions_response([session]),
+            _tasks_response([task]),
+            _json_response(200, task),
+            {
+                "deferred": "events-during-logout",
+                "status": 200,
+                "body": [_event(1, "task.created", task_id="task-1")],
+                "contentType": "application/json",
+            },
+            _json_response(200, {"status": "logged_out"}),
+        ],
+        """
+        const e = test.elements;
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "ready",
+          "session list",
+        );
+        e["session-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-load-status"].dataset.state === "ready",
+          "task list",
+        );
+        e["task-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => test.calls.some((call) => call.url.includes("/events?")),
+          "event request started",
+        );
+        e["logout-button"].dispatch("click");
+        await test.waitFor(
+          () => document.body.dataset.authState === "unauthenticated",
+          "logout",
+        );
+        test.resolveDeferred("events-during-logout");
+        await test.sleep(0);
+        await test.sleep(0);
+        return true;
+        """,
+    )
+
+    assert result["snapshot"]["state"] == "unauthenticated"
+    assert result["snapshot"]["taskDetailHidden"] is True
+    assert result["snapshot"]["taskEventsCount"] == 0
+    assert result["snapshot"]["taskEventsText"] == ""
+
+
+def test_history_initial_load_uses_cross_session_scope_and_cache_fallbacks():
+    project = _project("project-1", "Research Project")
+    session = _session("session-1", "project-1", "Research Session")
+    task_known = _task(
+        "task-known",
+        "project-1",
+        "session-1",
+        "Known context task",
+        status="succeeded",
+    )
+    task_unknown = _task(
+        "task-unknown",
+        "project-9",
+        "session-9",
+        "Unknown context task",
+        status="failed",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([project]),
+            _approvals_response([]),
+            _history_response([task_known, task_unknown]),
+            _sessions_response([session]),
+        ],
+        """
+        const e = test.elements;
+        const initial = {
+          state: e["history-load-status"].dataset.state,
+          count: e["history-list"].children.length,
+          text: e["history-list"].textContent,
+        };
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "ready",
+          "session cache update",
+        );
+        return initial;
+        """,
+    )
+
+    assert result["result"]["state"] == "ready"
+    assert result["result"]["count"] == 2
+    assert "Known context task" in result["result"]["text"]
+    assert "Project：Research Project" in result["result"]["text"]
+    assert "Session：session-1" in result["result"]["text"]
+    assert "Project：project-9" in result["snapshot"]["historyListText"]
+    assert "Session：session-9" in result["snapshot"]["historyListText"]
+    assert "Project：Research Project" in result["snapshot"]["historyListText"]
+    assert "Session：Research Session" in result["snapshot"]["historyListText"]
+    history_call = next(
+        call
+        for call in result["calls"]
+        if call["url"].startswith("/api/tasks?offset=0&limit=100")
+    )
+    assert history_call["url"] == "/api/tasks?offset=0&limit=100"
+    assert "project_id" not in history_call["url"]
+    assert "session_id" not in history_call["url"]
+    assert "user_id" not in history_call["url"]
+    assert result["snapshot"]["taskListCount"] == 0
+
+
+def test_history_empty_state_is_explicit():
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _approvals_response([]),
+            _history_response([]),
+        ]
+    )
+
+    assert result["snapshot"]["historyState"] == "empty"
+    assert result["snapshot"]["historyListCount"] == 0
+    assert "没有历史任务" in result["snapshot"]["historyStatusText"]
+
+
+def test_history_error_retry_uses_current_filter():
+    running_task = _task(
+        "task-running",
+        "project-1",
+        "session-1",
+        "Running history item",
+        status="running",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _approvals_response([]),
+            _history_response([]),
+            _history_error_response(503, {"detail": "unavailable"}),
+            _history_response([running_task]),
+        ],
+        """
+        const e = test.elements;
+        e["history-status-filter"].value = "running";
+        e["history-status-filter"].dispatch("change");
+        await test.waitFor(
+          () => e["history-load-status"].dataset.state === "error",
+          "history error",
+        );
+        const failed = {
+          filter: e["history-status-filter"].value,
+          state: e["history-load-status"].dataset.state,
+          refreshHidden: e["history-refresh-button"].hidden,
+        };
+        e["history-refresh-button"].dispatch("click");
+        await test.waitFor(
+          () => e["history-list"].children.length === 1,
+          "history retry",
+        );
+        return failed;
+        """,
+    )
+
+    assert result["result"] == {
+        "filter": "running",
+        "state": "error",
+        "refreshHidden": False,
+    }
+    assert result["snapshot"]["historyFilterValue"] == "running"
+    assert result["snapshot"]["historyListCount"] == 1
+    assert "Running history item" in result["snapshot"]["historyListText"]
+    history_calls = [
+        call["url"]
+        for call in result["calls"]
+        if call["url"].startswith("/api/tasks?offset=")
+    ]
+    assert history_calls[-2:] == [
+        "/api/tasks?offset=0&limit=100&status=running",
+        "/api/tasks?offset=0&limit=100&status=running",
+    ]
+
+
+def test_history_filter_change_clears_list_and_discards_stale_response():
+    failed_task = _task(
+        "task-failed",
+        "project-1",
+        "session-1",
+        "Failed latest",
+        status="failed",
+    )
+    stale_task = _task(
+        "task-stale",
+        "project-1",
+        "session-1",
+        "Stale succeeded",
+        status="succeeded",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _approvals_response([]),
+            _history_response([]),
+            {
+                "deferred": "history-succeeded",
+                "status": 200,
+                "body": [stale_task],
+                "contentType": "application/json",
+            },
+            _history_response([failed_task]),
+        ],
+        """
+        const e = test.elements;
+        e["history-status-filter"].value = "succeeded";
+        e["history-status-filter"].dispatch("change");
+        const loading = {
+          state: e["history-load-status"].dataset.state,
+          count: e["history-list"].children.length,
+          filter: e["history-status-filter"].value,
+        };
+        e["history-status-filter"].value = "failed";
+        e["history-status-filter"].dispatch("change");
+        await test.waitFor(
+          () =>
+            e["history-load-status"].dataset.state === "ready" &&
+            e["history-list"].textContent.includes("Failed latest"),
+          "failed filter response",
+        );
+        test.resolveDeferred("history-succeeded");
+        await test.sleep(0);
+        await test.sleep(0);
+        return loading;
+        """,
+    )
+
+    assert result["result"] == {
+        "state": "loading",
+        "count": 0,
+        "filter": "succeeded",
+    }
+    assert result["snapshot"]["historyFilterValue"] == "failed"
+    assert result["snapshot"]["historyListCount"] == 1
+    assert "Failed latest" in result["snapshot"]["historyListText"]
+    assert "Stale succeeded" not in result["snapshot"]["historyListText"]
+    history_calls = [
+        call["url"]
+        for call in result["calls"]
+        if call["url"].startswith("/api/tasks?offset=")
+    ]
+    assert "/api/tasks?offset=0&limit=100&status=succeeded" in history_calls
+    assert "/api/tasks?offset=0&limit=100&status=failed" in history_calls
+
+
+def test_history_pagination_uses_fetched_count_not_deduplicated_length():
+    first_page = [
+        _task(
+            f"task-{index}",
+            "project-1",
+            "session-1",
+            f"History {index}",
+        )
+        for index in range(100)
+    ]
+    second_page = [
+        *first_page[:2],
+        *[
+            _task(
+                f"task-{index}",
+                "project-1",
+                "session-1",
+                f"History {index}",
+            )
+            for index in range(100, 198)
+        ],
+    ]
+    third_page = [
+        _task("task-198", "project-1", "session-1", "History 198")
+    ]
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _approvals_response([]),
+            _history_response(first_page),
+            _history_response(second_page),
+            _history_response(third_page),
+        ],
+        """
+        const e = test.elements;
+        e["history-load-more-button"].dispatch("click");
+        const loadingMoreDisabled = e["history-load-more-button"].disabled;
+        await test.waitFor(
+          () => e["history-list"].children.length === 198,
+          "second history page",
+        );
+        const afterSecond = {
+          count: e["history-list"].children.length,
+          loadMoreHidden: e["history-load-more-button"].hidden,
+          status: e["history-load-status"].textContent,
+          loadingMoreDisabled,
+        };
+        e["history-load-more-button"].dispatch("click");
+        await test.waitFor(
+          () => e["history-list"].children.length === 199,
+          "third history page",
+        );
+        return afterSecond;
+        """,
+    )
+
+    assert result["result"]["count"] == 198
+    assert result["result"]["loadMoreHidden"] is False
+    assert result["result"]["loadingMoreDisabled"] is True
+    assert "已加载 198 条历史任务" in result["result"]["status"]
+    assert "共" not in result["result"]["status"]
+    assert result["snapshot"]["historyListCount"] == 199
+    history_calls = [
+        call["url"]
+        for call in result["calls"]
+        if call["url"].startswith("/api/tasks?offset=")
+    ]
+    assert history_calls == [
+        "/api/tasks?offset=0&limit=100",
+        "/api/tasks?offset=100&limit=100",
+        "/api/tasks?offset=200&limit=100",
+    ]
+
+
+def test_history_refresh_replaces_from_offset_zero():
+    old_task = _task("task-old", "project-1", "session-1", "Old history")
+    new_task = _task(
+        "task-new",
+        "project-1",
+        "session-1",
+        "New history",
+        status="succeeded",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _approvals_response([]),
+            _history_response([old_task]),
+            _history_response([new_task]),
+        ],
+        """
+        const e = test.elements;
+        e["history-refresh-button"].dispatch("click");
+        await test.waitFor(
+          () =>
+            e["history-list"].children.length === 1 &&
+            e["history-list"].textContent.includes("New history"),
+          "history refresh",
+        );
+        return true;
+        """,
+    )
+
+    assert "New history" in result["snapshot"]["historyListText"]
+    assert "Old history" not in result["snapshot"]["historyListText"]
+    history_calls = [
+        call["url"]
+        for call in result["calls"]
+        if call["url"].startswith("/api/tasks?offset=")
+    ]
+    assert history_calls[-1] == "/api/tasks?offset=0&limit=100"
+
+
+def test_history_detail_keeps_history_and_current_selection_isolated():
+    current_project = _project("project-1", "Current Project")
+    current_session = _session(
+        "session-1",
+        "project-1",
+        "Current Session",
+    )
+    current_task = _task(
+        "task-current",
+        "project-1",
+        "session-1",
+        "Current Session Task",
+    )
+    historical = _task(
+        "task-history",
+        "project-9",
+        "session-9",
+        "Historical Task",
+        status="succeeded",
+        result_summary="historical summary",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([current_project]),
+            _approvals_response([]),
+            _history_response([historical]),
+            _sessions_response([current_session]),
+            _tasks_response([current_task]),
+            _json_response(200, historical),
+            _json_response(
+                200,
+                [_event(1, "task.succeeded", task_id="task-history")],
+            ),
+        ],
+        """
+        const e = test.elements;
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "ready",
+          "session list",
+        );
+        e["session-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-load-status"].dataset.state === "ready",
+          "current session task",
+        );
+        e["history-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () =>
+            e["task-detail-load-status"].dataset.state === "ready" &&
+            e["task-events-status"].dataset.state === "ready",
+          "history detail",
+        );
+        const openState = {
+          project: e["selected-project-summary"].textContent,
+          session: e["selected-session-summary"].textContent,
+          historyCount: e["history-list"].children.length,
+          historyText: e["history-list"].textContent,
+          detailText: e["task-detail-body"].textContent,
+        };
+        e["task-detail-close-button"].dispatch("click");
+        await test.sleep(0);
+        return openState;
+        """,
+    )
+
+    assert result["result"]["project"] == "Current Project"
+    assert result["result"]["session"] == "Current Session"
+    assert result["result"]["historyCount"] == 1
+    assert "Historical Task" in result["result"]["historyText"]
+    assert "Historical Task" in result["result"]["detailText"]
+    assert result["snapshot"]["taskDetailHidden"] is True
+    assert result["snapshot"]["historyListCount"] == 1
+    assert "Historical Task" in result["snapshot"]["historyListText"]
+    assert result["snapshot"]["taskListCount"] == 1
+    assert "Current Session Task" in result["snapshot"]["taskListText"]
+    assert "Historical Task" not in result["snapshot"]["taskListText"]
+    assert result["snapshot"]["historyFilterValue"] == ""
+
+
+def test_detail_update_removes_existing_history_item_when_filter_no_longer_matches():
+    succeeded = _task(
+        "task-0",
+        "project-1",
+        "session-1",
+        "Initially succeeded",
+        status="succeeded",
+    )
+    cancelled = {**succeeded, "status": "cancelled"}
+    history_page = [
+        succeeded,
+        *[
+            _task(
+                f"task-{index}",
+                "project-1",
+                "session-1",
+                f"Succeeded {index}",
+                status="succeeded",
+            )
+            for index in range(1, 100)
+        ],
+    ]
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _approvals_response([]),
+            _history_response([]),
+            _history_response(history_page),
+            _json_response(200, cancelled),
+            _json_response(200, []),
+            _history_response([
+                _task(
+                    "task-next",
+                    "project-1",
+                    "session-1",
+                    "Next page item",
+                    status="succeeded",
+                )
+            ]),
+        ],
+        """
+        const e = test.elements;
+        e["history-status-filter"].value = "succeeded";
+        e["history-status-filter"].dispatch("change");
+        await test.waitFor(
+          () => e["history-list"].children.length === 100,
+          "filtered history page",
+        );
+        e["history-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () =>
+            e["task-detail-load-status"].dataset.state === "ready" &&
+            e["history-list"].children.length === 99,
+          "history item removed",
+        );
+        const removedState = {
+          count: e["history-list"].children.length,
+          loadMoreHidden: e["history-load-more-button"].hidden,
+          text: e["history-list"].textContent,
+        };
+        e["history-load-more-button"].dispatch("click");
+        await test.waitFor(
+          () => e["history-list"].textContent.includes("Next page item"),
+          "next offset after local removal",
+        );
+        return removedState;
+        """,
+    )
+
+    assert result["result"]["count"] == 99
+    assert result["result"]["loadMoreHidden"] is False
+    assert "Initially succeeded" not in result["result"]["text"]
+    history_calls = [
+        call["url"]
+        for call in result["calls"]
+        if call["url"].startswith("/api/tasks?offset=")
+    ]
+    assert history_calls[-1] == (
+        "/api/tasks?offset=100&limit=100&status=succeeded"
+    )
+
+
+def test_history_navigation_does_not_reload_and_logout_discards_late_response():
+    late_task = _task(
+        "task-late",
+        "project-1",
+        "session-1",
+        "Late history",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me("csrf-logout"),
+            _projects_response([]),
+            _approvals_response([]),
+            _history_response([]),
+            {
+                "deferred": "history-refresh-during-logout",
+                "status": 200,
+                "body": [late_task],
+                "contentType": "application/json",
+            },
+            _json_response(200, {"status": "logged_out"}),
+        ],
+        """
+        const e = test.elements;
+        const callsBeforeNavigation = test.calls.length;
+        test.sectionTargets
+          .find((item) => item.dataset.sectionTarget === "history-section")
+          .dispatch("click");
+        await test.sleep(0);
+        const callsAfterNavigation = test.calls.length;
+        e["history-refresh-button"].dispatch("click");
+        e["logout-button"].dispatch("click");
+        await test.waitFor(
+          () => document.body.dataset.authState === "unauthenticated",
+          "logout",
+        );
+        test.resolveDeferred("history-refresh-during-logout");
+        await test.sleep(0);
+        await test.sleep(0);
+        return { callsBeforeNavigation, callsAfterNavigation };
+        """,
+    )
+
+    assert result["result"]["callsAfterNavigation"] == (
+        result["result"]["callsBeforeNavigation"]
+    )
+    assert result["snapshot"]["state"] == "unauthenticated"
+    assert result["snapshot"]["historyListCount"] == 0
+    assert result["snapshot"]["historyState"] == "idle"
+    assert result["snapshot"]["historyFilterValue"] == ""
+
+
+def test_history_and_current_session_tasks_keep_independent_states():
+    project = _project("project-1", "Research Project")
+    session = _session("session-1", "project-1", "Research Session")
+    current_task = _task(
+        "task-current",
+        "project-1",
+        "session-1",
+        "Current task",
+        status="running",
+    )
+    historical = _task(
+        "task-history",
+        "project-9",
+        "session-9",
+        "Historical task",
+        status="succeeded",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([project]),
+            _approvals_response([]),
+            _history_response([historical]),
+            _sessions_response([session]),
+            _tasks_response([current_task]),
+            _history_error_response(503, {"detail": "history failed"}),
+        ],
+        """
+        const e = test.elements;
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "ready",
+          "session list",
+        );
+        e["session-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-load-status"].dataset.state === "ready",
+          "session tasks",
+        );
+        e["history-refresh-button"].dispatch("click");
+        await test.waitFor(
+          () => e["history-message"].textContent.includes("刷新失败"),
+          "history failure",
+        );
+        return true;
+        """,
+    )
+
+    assert result["snapshot"]["taskState"] == "ready"
+    assert result["snapshot"]["taskListCount"] == 1
+    assert "Current task" in result["snapshot"]["taskListText"]
+    assert result["snapshot"]["historyState"] == "ready"
+    assert "刷新失败" in result["snapshot"]["historyMessage"]
+    assert "History" not in result["snapshot"]["taskListText"]
+    assert "Historical task" in result["snapshot"]["historyListText"]
+    assert not any(
+        call["method"] != "GET"
+        and (
+            call["url"] == "/api/tasks"
+            or "/approvals/" in call["url"]
+            or call["url"].endswith("/cancel")
+        )
+        for call in result["calls"]
+    )
+
+
+def test_cancel_pending_is_tracked_per_task_across_detail_switches():
+    project = _project("project-1", "Project")
+    session = _session("session-1", "project-1", "Session")
+    task_a = _task(
+        "task-a",
+        "project-1",
+        "session-1",
+        "Task A",
+        status="running",
+    )
+    task_b = _task(
+        "task-b",
+        "project-1",
+        "session-1",
+        "Task B",
+        status="queued",
+    )
+    cancelled_a = {
+        **task_a,
+        "status": "cancelled",
+    }
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([project]),
+            _approvals_response([]),
+            _history_response([]),
+            _sessions_response([session]),
+            _tasks_response([task_a, task_b]),
+            _json_response(200, task_a),
+            _json_response(200, []),
+            _deferred_json_response("cancel-task-a", 200, cancelled_a),
+            _json_response(200, task_b),
+            _json_response(200, []),
+            _json_response(200, task_a),
+            _json_response(200, []),
+            _json_response(200, task_b),
+            _json_response(200, []),
+        ],
+        """
+        const e = test.elements;
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "ready",
+          "sessions",
+        );
+        e["session-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-load-status"].dataset.state === "ready",
+          "tasks",
+        );
+        e["task-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () =>
+            e["task-detail-load-status"].dataset.state === "ready" &&
+            e["task-detail-body"].textContent.includes("Task A"),
+          "task A detail",
+        );
+        e["task-cancel-button"].dispatch("click");
+        e["task-cancel-confirm-button"].dispatch("click");
+        await test.waitFor(
+          () => test.calls.some((call) => call.url.endsWith("/cancel")),
+          "cancel A request",
+        );
+
+        e["task-list"].children[1].children[1].dispatch("click");
+        await test.waitFor(
+          () =>
+            e["task-detail-body"].textContent.includes("Task B") &&
+            e["task-detail-load-status"].dataset.state === "ready",
+          "task B while A pending",
+        );
+        const bIndependent = {
+          hidden: e["task-cancel-button"].hidden,
+          disabled: e["task-cancel-button"].disabled,
+          text: e["task-detail-body"].textContent,
+        };
+
+        e["task-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () =>
+            e["task-detail-body"].textContent.includes("Task A") &&
+            e["task-detail-load-status"].dataset.state === "ready",
+          "return to pending task A",
+        );
+        const aWhilePending = {
+          cancelHidden: e["task-cancel-button"].hidden,
+          confirmDisabled: e["task-cancel-confirm-button"].disabled,
+          message: e["task-cancel-message"].textContent,
+        };
+        e["task-cancel-confirm-button"].dispatch("click");
+        await test.sleep(0);
+        const postsWhilePending = test.calls.filter(
+          (call) => call.url.endsWith("/cancel"),
+        ).length;
+
+        e["task-list"].children[1].children[1].dispatch("click");
+        await test.waitFor(
+          () =>
+            e["task-detail-body"].textContent.includes("Task B") &&
+            e["task-detail-load-status"].dataset.state === "ready",
+          "task B before old response",
+        );
+        const bBeforeResolve = e["task-detail-body"].textContent;
+        test.resolveDeferred("cancel-task-a");
+        await test.sleep(0);
+        await test.sleep(0);
+        const bAfterResolve = e["task-detail-body"].textContent;
+        return {
+          bIndependent,
+          aWhilePending,
+          postsWhilePending,
+          bBeforeResolve,
+          bAfterResolve,
+        };
+        """,
+    )
+
+    assert result["result"]["bIndependent"]["hidden"] is False
+    assert result["result"]["bIndependent"]["disabled"] is False
+    assert "Task B" in result["result"]["bIndependent"]["text"]
+    assert result["result"]["aWhilePending"]["cancelHidden"] is True
+    assert result["result"]["aWhilePending"]["confirmDisabled"] is True
+    assert "正在等待取消请求完成" in result["result"]["aWhilePending"]["message"]
+    assert result["result"]["postsWhilePending"] == 1
+    assert result["result"]["bBeforeResolve"] == result["result"]["bAfterResolve"]
+    assert "Task B" in result["result"]["bAfterResolve"]
+    cancel_posts = [
+        call
+        for call in result["calls"]
+        if call["method"] == "POST" and call["url"].endswith("/cancel")
+    ]
+    assert len(cancel_posts) == 1
+    assert cancel_posts[0]["url"] == "/api/tasks/task-a/cancel"
+    assert cancel_posts[0]["body"] is None
+
+
+def test_cancel_uncertain_persists_per_task_and_requires_manual_recheck():
+    project = _project("project-1", "Project")
+    session = _session("session-1", "project-1", "Session")
+    task_a = _task(
+        "task-a",
+        "project-1",
+        "session-1",
+        "Task A",
+        status="running",
+    )
+    task_b = _task(
+        "task-b",
+        "project-1",
+        "session-1",
+        "Task B",
+        status="queued",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([project]),
+            _approvals_response([]),
+            _history_response([]),
+            _sessions_response([session]),
+            _tasks_response([task_a, task_b]),
+            _json_response(200, task_a),
+            _json_response(200, []),
+            _network_error("cancel connection dropped"),
+            _json_response(200, task_b),
+            _json_response(200, []),
+            _json_response(200, task_a),
+            _json_response(200, []),
+            _json_response(200, task_a),
+            _json_response(200, []),
+            _json_response(200, {"status": "logged_out"}),
+        ],
+        """
+        const e = test.elements;
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "ready",
+          "sessions",
+        );
+        e["session-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-load-status"].dataset.state === "ready",
+          "tasks",
+        );
+        e["task-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-detail-body"].textContent.includes("Task A"),
+          "task A",
+        );
+        e["task-cancel-button"].dispatch("click");
+        e["task-cancel-confirm-button"].dispatch("click");
+        await test.waitFor(
+          () => e["task-cancel-message"].textContent.includes("取消结果未确认"),
+          "uncertain cancel",
+        );
+
+        e["task-list"].children[1].children[1].dispatch("click");
+        await test.waitFor(
+          () =>
+            e["task-detail-body"].textContent.includes("Task B") &&
+            e["task-detail-load-status"].dataset.state === "ready",
+          "task B",
+        );
+        const bCanCancel =
+          !e["task-cancel-button"].hidden &&
+          !e["task-cancel-button"].disabled;
+
+        e["task-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () =>
+            e["task-detail-body"].textContent.includes("Task A") &&
+            e["task-detail-load-status"].dataset.state === "ready",
+          "return to task A",
+        );
+        const persisted = {
+          hidden: e["task-cancel-button"].hidden,
+          message: e["task-cancel-message"].textContent,
+        };
+        e["task-cancel-confirm-button"].dispatch("click");
+        await test.sleep(0);
+        const postsBeforeRecheck = test.calls.filter(
+          (call) => call.url.endsWith("/cancel"),
+        ).length;
+
+        e["task-detail-refresh-button"].dispatch("click");
+        await test.waitFor(
+          () => e["task-cancel-message"].textContent.includes("可重新明确确认取消"),
+          "manual cancel recheck",
+        );
+        const afterRecheck = {
+          hidden: e["task-cancel-button"].hidden,
+          disabled: e["task-cancel-button"].disabled,
+          message: e["task-cancel-message"].textContent,
+        };
+        e["logout-button"].dispatch("click");
+        await test.waitFor(
+          () => document.body.dataset.authState === "unauthenticated",
+          "logout clears cancel state",
+        );
+        return { bCanCancel, persisted, postsBeforeRecheck, afterRecheck };
+        """,
+    )
+
+    assert result["result"]["bCanCancel"] is True
+    assert result["result"]["persisted"]["hidden"] is True
+    assert "取消结果未确认" in result["result"]["persisted"]["message"]
+    assert result["result"]["postsBeforeRecheck"] == 1
+    assert result["result"]["afterRecheck"]["hidden"] is False
+    assert result["result"]["afterRecheck"]["disabled"] is False
+    assert result["snapshot"]["state"] == "unauthenticated"
+    assert result["snapshot"]["taskDetailHidden"] is True
+    cancel_posts = [
+        call
+        for call in result["calls"]
+        if call["method"] == "POST" and call["url"].endswith("/cancel")
+    ]
+    assert len(cancel_posts) == 1
+
+
+def test_history_detail_does_not_insert_unloaded_same_session_task():
+    project = _project("project-1", "Project")
+    session = _session("session-1", "project-1", "Session")
+    current_page = [
+        _task(
+            f"task-current-{index}",
+            "project-1",
+            "session-1",
+            f"Current {index}",
+            status="running",
+        )
+        for index in range(100)
+    ]
+    history_task = _task(
+        "task-history",
+        "project-1",
+        "session-1",
+        "Historical same-session task",
+        status="succeeded",
+    )
+    refreshed_history_task = {
+        **history_task,
+        "result_summary": "updated from detail",
+    }
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([project]),
+            _approvals_response([]),
+            _history_response([history_task]),
+            _sessions_response([session]),
+            _tasks_response(current_page),
+            _json_response(200, refreshed_history_task),
+            _json_response(200, []),
+            _tasks_response([]),
+        ],
+        """
+        const e = test.elements;
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "ready",
+          "sessions",
+        );
+        e["session-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-load-status"].dataset.state === "ready",
+          "first task page",
+        );
+        const beforeCount = e["task-list"].children.length;
+        e["history-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () =>
+            e["task-detail-load-status"].dataset.state === "ready" &&
+            e["task-detail-body"].textContent.includes("Historical same-session task"),
+          "history detail",
+        );
+        const afterDetail = {
+          taskCount: e["task-list"].children.length,
+          taskText: e["task-list"].textContent,
+          historyText: e["history-list"].textContent,
+          project: e["selected-project-summary"].textContent,
+          session: e["selected-session-summary"].textContent,
+        };
+        e["task-load-more-button"].dispatch("click");
+        await test.waitFor(
+          () => e["task-load-more-button"].hidden === true,
+          "next task page",
+        );
+        return { beforeCount, afterDetail };
+        """,
+    )
+
+    assert result["result"]["beforeCount"] == 100
+    assert result["result"]["afterDetail"]["taskCount"] == 100
+    assert "Historical same-session task" not in result["result"]["afterDetail"]["taskText"]
+    assert "updated from detail" in result["result"]["afterDetail"]["historyText"]
+    assert result["result"]["afterDetail"]["project"] == "Project"
+    assert result["result"]["afterDetail"]["session"] == "Session"
+    task_calls = [
+        call["url"]
+        for call in result["calls"]
+        if call["url"].startswith("/api/tasks?session_id=")
+    ]
+    assert task_calls[-1] == (
+        "/api/tasks?session_id=session-1&offset=100&limit=100"
+    )
+
+
+def test_unknown_event_type_is_fail_closed_and_never_reaches_dom():
+    task = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        "Unknown event task",
+        status="succeeded",
+    )
+    hidden_type = "secret.internal.command.with.details"
+    hidden_content = "SYNTHETIC-EVENT-CONTENT"
+    hidden_metadata = {
+        "worker_id": "worker-secret",
+        "pid": 4242,
+        "native_session_id": "native-secret",
+    }
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _approvals_response([]),
+            _history_response([task]),
+            _json_response(200, task),
+            _json_response(
+                200,
+                [
+                    _event(
+                        7,
+                        hidden_type,
+                        task_id="task-1",
+                        content=hidden_content,
+                        metadata=hidden_metadata,
+                        created_at="2026-12-19T12:34:56Z",
+                    )
+                ],
+            ),
+        ],
+        """
+        const e = test.elements;
+        e["history-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () =>
+            e["task-detail-load-status"].dataset.state === "ready" &&
+            e["task-events-status"].dataset.state === "ready",
+          "unknown event loaded",
+        );
+        const hiddenType = "secret.internal.command.with.details";
+        const attributeLeaks = [];
+        const visit = (node) => {
+          for (const [name, value] of node.attributes.entries()) {
+            if (String(value).includes(hiddenType)) {
+              attributeLeaks.push(`${name}=${value}`);
+            }
+          }
+          for (const value of Object.values(node.dataset || {})) {
+            if (String(value).includes(hiddenType)) {
+              attributeLeaks.push(`dataset=${value}`);
+            }
+          }
+          for (const child of node.children || []) {
+            visit(child);
+          }
+        };
+        visit(e["task-events-list"]);
+        return {
+          attributeLeaks,
+          sequenceText: e["task-events-list"].children[0].children[0].children[0].textContent,
+        };
+        """,
+    )
+
+    assert result["result"]["attributeLeaks"] == []
+    assert result["result"]["sequenceText"] == "#7"
+    events_text = result["snapshot"]["taskEventsText"]
+    assert "未知运行时事件" in events_text
+    assert "#7" in events_text
+    for hidden in (
+        hidden_type,
+        hidden_content,
+        "worker-secret",
+        "4242",
+        "native-secret",
+    ):
+        assert hidden not in events_text
+
+
+def test_logout_401_clears_all_browser_state_and_discards_late_responses():
+    project = _project("project-1", "Project")
+    session = _session("session-1", "project-1", "Session")
+    approval = _approval("approval-1", "task-a", "Approval")
+    historical = _task(
+        "task-history",
+        "project-1",
+        "session-1",
+        "Historical task",
+        status="succeeded",
+    )
+    task_a = _task(
+        "task-a",
+        "project-1",
+        "session-1",
+        "Task A",
+        status="queued",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([project]),
+            _approvals_response([approval]),
+            _history_response([historical]),
+            _network_error("approval connection dropped"),
+            _sessions_response([session]),
+            _tasks_response([task_a]),
+            _json_response(200, task_a),
+            _json_response(200, []),
+            _deferred_json_response("history-after-logout", 200, []),
+            _deferred_json_response(
+                "cancel-after-logout",
+                200,
+                {**task_a, "status": "cancelled"},
+            ),
+            _json_response(401, {"detail": "Authentication required"}),
+        ],
+        """
+        const e = test.elements;
+        const approvalItem = () => e["approval-list"].children[0];
+        approvalItem().children[1].children[2].children[0].dispatch("click");
+        await test.waitFor(
+          () => e["approval-message"].textContent.includes("结果未确认"),
+          "uncertain approval",
+        );
+        e["project-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["session-load-status"].dataset.state === "ready",
+          "sessions",
+        );
+        e["session-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-load-status"].dataset.state === "ready",
+          "tasks",
+        );
+        e["task-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () =>
+            e["task-detail-load-status"].dataset.state === "ready" &&
+            e["task-detail-body"].textContent.includes("Task A"),
+          "task detail",
+        );
+        e["history-refresh-button"].dispatch("click");
+        e["task-cancel-button"].dispatch("click");
+        e["task-cancel-confirm-button"].dispatch("click");
+        e["logout-button"].dispatch("click");
+        await test.waitFor(
+          () => document.body.dataset.authState === "unauthenticated",
+          "logout 401 cleanup",
+        );
+        test.resolveDeferred("history-after-logout");
+        test.resolveDeferred("cancel-after-logout");
+        await test.sleep(0);
+        await test.sleep(0);
+        return true;
+        """,
+    )
+
+    assert result["snapshot"]["state"] == "unauthenticated"
+    assert result["snapshot"]["view"] == "login"
+    assert result["snapshot"]["currentUser"] == ""
+    assert result["snapshot"]["projectListCount"] == 0
+    assert result["snapshot"]["sessionListCount"] == 0
+    assert result["snapshot"]["taskListCount"] == 0
+    assert result["snapshot"]["approvalListCount"] == 0
+    assert result["snapshot"]["historyListCount"] == 0
+    assert result["snapshot"]["taskDetailHidden"] is True
+    assert result["snapshot"]["taskDetailState"] == "closed"
+    assert result["snapshot"]["taskDetailBodyText"] == ""
+    assert result["snapshot"]["taskEventsCount"] == 0
+    assert result["snapshot"]["loginMessage"] == "会话已失效，请重新登录。"
+    logout_call = next(
+        call for call in result["calls"] if call["url"] == "/api/auth/logout"
+    )
+    assert logout_call["method"] == "POST"
+    assert logout_call["headers"]["X-CSRF-Token"] == "csrf-token"
+
+
+@pytest.mark.parametrize(
+    "failure_response",
+    [
+        _network_error("logout connection dropped"),
+        _json_response(403, {"detail": "Forbidden"}),
+        _json_response(503, {"detail": "service unavailable"}),
+    ],
+)
+def test_logout_non_401_failures_preserve_authenticated_state(
+    failure_response: dict,
+):
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            failure_response,
+        ],
+        """
+        const e = test.elements;
+        e["logout-button"].dispatch("click");
+        await test.waitFor(
+          () => e["main-message"].textContent.startsWith("退出未确认"),
+          "logout failure",
+        );
+        return true;
+        """,
+    )
+
+    assert result["snapshot"]["state"] == "authenticated"
+    assert result["snapshot"]["view"] == "main"
+    assert result["snapshot"]["currentUser"] == "Alice (alice)"
+    assert result["snapshot"]["mainMessage"].startswith("退出未确认：")
+
+
+def test_approval_recovery_invalidates_older_pending_list_response():
+    approval = _approval("approval-1", "task-1", "Recovery approval")
+    approved = {**approval, "status": "approved"}
+    queued_task = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        "Recovered task",
+        status="queued",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _approvals_response([approval]),
+            _history_response([]),
+            _network_error("approval decision dropped"),
+            _deferred_json_response("stale-approval-list", 200, [approval]),
+            _json_response(200, approved),
+            _json_response(200, queued_task),
+        ],
+        """
+        const e = test.elements;
+        const item = () => e["approval-list"].children[0];
+        item().children[1].children[2].children[0].dispatch("click");
+        await test.waitFor(
+          () => e["approval-message"].textContent.includes("结果未确认"),
+          "uncertain approval",
+        );
+        e["approval-refresh-button"].dispatch("click");
+        await test.waitFor(
+          () => test.calls.some((call) => call.url.startsWith("/api/approvals?")),
+          "pending list request",
+        );
+        item().children[1].children[3].dispatch("click");
+        await test.waitFor(
+          () => e["approval-message"].textContent.includes("已重新核对"),
+          "approval recovery",
+        );
+        const afterRecovery = {
+          count: e["approval-list"].children.length,
+          text: e["approval-list"].textContent,
+          message: e["approval-message"].textContent,
+        };
+        test.resolveDeferred("stale-approval-list");
+        await test.sleep(0);
+        await test.sleep(0);
+        return {
+          afterRecovery,
+          finalCount: e["approval-list"].children.length,
+          finalText: e["approval-list"].textContent,
+          finalMessage: e["approval-message"].textContent,
+        };
+        """,
+    )
+
+    assert result["result"]["afterRecovery"]["count"] == 0
+    assert result["result"]["afterRecovery"]["message"] == (
+        "已重新核对：审批已通过，任务已进入队列。"
+    )
+    assert result["result"]["finalCount"] == 0
+    assert "Recovery approval" not in result["result"]["finalText"]
+    assert result["result"]["finalMessage"] == (
+        "已重新核对：审批已通过，任务已进入队列。"
+    )
+    assert any(
+        call["method"] == "GET" and call["url"] == "/api/approvals/approval-1"
+        for call in result["calls"]
+    )
+    approval_posts = [
+        call
+        for call in result["calls"]
+        if call["method"] == "POST" and "/approvals/" in call["url"]
+    ]
+    assert len(approval_posts) == 1
+    assert approval_posts[0]["url"] == "/api/approvals/approval-1/approve"
+
+
+def test_authentication_retry_is_single_flight_and_discards_stale_responses():
+    auth_body = _authenticated_me("csrf-retry")["body"]
+    result = _run_frontend(
+        [
+            _network_error("initial authentication unavailable"),
+            _deferred_json_response("auth-retry", 200, auth_body),
+            _projects_response([]),
+            _approvals_response([]),
+            _history_response([]),
+        ],
+        """
+        const e = test.elements;
+        const before = {
+          state: document.body.dataset.authState,
+          disabled: e["auth-retry-button"].disabled,
+        };
+        e["auth-retry-button"].dispatch("click");
+        e["auth-retry-button"].dispatch("click");
+        await test.waitFor(
+          () =>
+            test.calls.filter((call) => call.url === "/api/auth/me").length === 2,
+          "single retry request",
+        );
+        const during = {
+          disabled: e["auth-retry-button"].disabled,
+          meCalls: test.calls.filter((call) => call.url === "/api/auth/me").length,
+        };
+        test.resolveDeferred("auth-retry");
+        await test.waitFor(
+          () =>
+            document.body.dataset.authState === "authenticated" &&
+            e["history-load-status"].dataset.state === "empty",
+          "authenticated after retry",
+        );
+        return {
+          before,
+          during,
+          after: {
+            disabled: e["auth-retry-button"].disabled,
+            meCalls: test.calls.filter((call) => call.url === "/api/auth/me").length,
+          },
+        };
+        """,
+    )
+
+    assert result["result"]["before"] == {
+        "state": "error",
+        "disabled": False,
+    }
+    assert result["result"]["during"]["disabled"] is True
+    assert result["result"]["during"]["meCalls"] == 2
+    assert result["result"]["after"]["disabled"] is False
+    assert result["result"]["after"]["meCalls"] == 2
+    assert result["snapshot"]["state"] == "authenticated"
+
+
+def test_late_authentication_retry_cannot_restore_session_after_logout():
+    auth_me = _authenticated_me("csrf-old-retry")
+    login = _login_success("csrf-login")
+    result = _run_frontend(
+        [
+            _network_error("initial authentication unavailable"),
+            _deferred_json_response("old-auth-retry", 200, auth_me["body"]),
+            login,
+            _projects_response([]),
+            _approvals_response([]),
+            _history_response([]),
+            _json_response(200, {"status": "logged_out"}),
+        ],
+        """
+        const e = test.elements;
+        e["auth-retry-button"].dispatch("click");
+        await test.waitFor(
+          () => test.calls.filter((call) => call.url === "/api/auth/me").length === 2,
+          "deferred retry",
+        );
+        e["login-username"].value = "alice";
+        e["login-password"].value = "synthetic-password";
+        e["login-form"].dispatch("submit");
+        await test.waitFor(
+          () =>
+            document.body.dataset.authState === "authenticated" &&
+            e["project-load-status"].dataset.state === "empty",
+          "login before old retry",
+        );
+        e["logout-button"].dispatch("click");
+        await test.waitFor(
+          () => document.body.dataset.authState === "unauthenticated",
+          "logout before old retry",
+        );
+        const callsBeforeResolve = test.calls.length;
+        test.resolveDeferred("old-auth-retry");
+        await test.sleep(0);
+        await test.sleep(0);
+        return {
+          callsBeforeResolve,
+          callsAfterResolve: test.calls.length,
+        };
+        """,
+    )
+
+    assert result["result"]["callsAfterResolve"] == result["result"]["callsBeforeResolve"]
+    assert result["snapshot"]["state"] == "unauthenticated"
+    assert result["snapshot"]["view"] == "login"
+    assert result["snapshot"]["currentUser"] == ""
+    assert result["snapshot"]["projectListCount"] == 0
