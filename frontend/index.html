@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="light dark">
     <title>RemoteAgent</title>
+    <script src="/static/js/preferences.js"></script>
     <link rel="stylesheet" href="/static/styles.css">
     <script src="/static/app.js" defer></script>
   </head>
@@ -19,6 +20,14 @@
           </div>
         </div>
         <div class="header-actions">
+          <label class="theme-control" for="theme-select">
+            <span class="sr-only">主题</span>
+            <select id="theme-select" aria-label="主题">
+              <option value="system">跟随系统</option>
+              <option value="light">浅色</option>
+              <option value="dark">深色</option>
+            </select>
+          </label>
           <span id="current-user" class="user-badge" hidden></span>
           <button id="logout-button" class="logout-button" type="button" hidden>
             退出

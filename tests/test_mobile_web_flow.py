@@ -614,6 +614,217 @@ vm.runInContext(appSource, context, { filename: "frontend/app.js" });
 """
 
 
+PREFERENCES_NODE_HARNESS = r"""
+const fs = require("node:fs");
+const vm = require("node:vm");
+
+const input = JSON.parse(fs.readFileSync(0, "utf8"));
+const source = fs.readFileSync(input.preferencesPath, "utf8");
+
+class FakeRoot {
+  constructor() {
+    this.attributes = new Map();
+    this.dataset = {};
+    this.lang = "";
+  }
+
+  setAttribute(name, value) {
+    this.attributes.set(name, String(value));
+    if (name === "lang") {
+      this.lang = String(value);
+    }
+  }
+
+  getAttribute(name) {
+    return this.attributes.has(name) ? this.attributes.get(name) : null;
+  }
+}
+
+const root = new FakeRoot();
+const domReadyListeners = [];
+let themeSelect = null;
+
+class FakeSelect {
+  constructor() {
+    this.value = "";
+    this.listeners = [];
+  }
+
+  addEventListener(type, handler) {
+    if (type === "change") {
+      this.listeners.push(handler);
+    }
+  }
+
+  dispatchChange(value) {
+    this.value = value;
+    for (const handler of this.listeners) {
+      handler({ target: this });
+    }
+  }
+}
+
+const document = {
+  documentElement: root,
+  readyState: "loading",
+  getElementById(id) {
+    return id === "theme-select" ? themeSelect : null;
+  },
+  addEventListener(type, handler) {
+    if (type === "DOMContentLoaded") {
+      domReadyListeners.push(handler);
+    }
+  },
+};
+
+const storedValues = new Map(
+  Object.entries(input.storage || {}).map(([key, value]) => [
+    key,
+    String(value),
+  ]),
+);
+const getCalls = [];
+const setCalls = [];
+const storage = {
+  getItem(key) {
+    getCalls.push(String(key));
+    if (input.storageMode === "get_throws") {
+      throw new Error("storage read denied");
+    }
+    return storedValues.has(key) ? storedValues.get(key) : null;
+  },
+  setItem(key, value) {
+    setCalls.push([String(key), String(value)]);
+    if (input.storageMode === "set_throws") {
+      throw new Error("storage write denied");
+    }
+    storedValues.set(String(key), String(value));
+  },
+};
+
+const mediaListeners = [];
+const mediaQuery = {
+  matches: Boolean(input.systemDark),
+  addEventListener(type, handler) {
+    if (type === "change") {
+      mediaListeners.push(handler);
+    }
+  },
+  setMatches(value) {
+    this.matches = Boolean(value);
+    for (const handler of mediaListeners) {
+      handler({ matches: this.matches });
+    }
+  },
+};
+
+const dispatchedEvents = [];
+let localStorageGetterCount = 0;
+const window = {
+  localStorage: null,
+  matchMedia(query) {
+    if (query !== "(prefers-color-scheme: dark)") {
+      throw new Error(`Unexpected media query: ${query}`);
+    }
+    return mediaQuery;
+  },
+  dispatchEvent(event) {
+    dispatchedEvents.push(event);
+  },
+  fetch() {
+    if (input.windowFetch) {
+      input.windowFetch();
+    }
+    throw new Error("Preference code must not call fetch");
+  },
+};
+
+Object.defineProperty(window, "localStorage", {
+  configurable: true,
+  get() {
+    localStorageGetterCount += 1;
+    if (input.storageMode === "unavailable") {
+      throw new Error("storage unavailable");
+    }
+    return storage;
+  },
+});
+
+class FakeCustomEvent {
+  constructor(type, init = {}) {
+    this.type = type;
+    this.detail = init.detail;
+  }
+}
+
+const context = vm.createContext({
+  window,
+  document,
+  CustomEvent: FakeCustomEvent,
+  console,
+});
+
+vm.runInContext(source, context, { filename: "frontend/js/preferences.js" });
+
+context.test = {
+  installThemeSelect() {
+    themeSelect = new FakeSelect();
+    return themeSelect;
+  },
+  fireDomReady() {
+    document.readyState = "interactive";
+    for (const listener of domReadyListeners.splice(0)) {
+      listener();
+    }
+  },
+  setSystemDark(value) {
+    mediaQuery.setMatches(value);
+  },
+  selectTheme(value) {
+    if (!themeSelect) {
+      throw new Error("theme select is not installed");
+    }
+    themeSelect.dispatchChange(value);
+  },
+  rerunPreferences() {
+    vm.runInContext(source, context, {
+      filename: "frontend/js/preferences.js",
+    });
+  },
+};
+
+(async () => {
+  const result = await vm.runInContext(
+    `(async () => { ${input.script} })()`,
+    context,
+  );
+  const snapshot = {
+    rootAttributes: Object.fromEntries(root.attributes.entries()),
+    rootDataset: { ...root.dataset },
+    rootLang: root.lang,
+    storageKeys: Array.from(storedValues.keys()).sort(),
+    storageValues: Object.fromEntries(storedValues.entries()),
+    getCalls,
+    setCalls,
+    mediaListenerCount: mediaListeners.length,
+    selectListenerCount: themeSelect ? themeSelect.listeners.length : 0,
+    selectValue: themeSelect ? themeSelect.value : null,
+    localStorageGetterCount,
+    dispatchedEvents: dispatchedEvents.map((event) => ({
+      type: event.type,
+      detail: event.detail,
+    })),
+    apiFrozen: Object.isFrozen(window.RemoteAgentPreferences),
+    apiKeys: Object.keys(window.RemoteAgentPreferences).sort(),
+  };
+  process.stdout.write(JSON.stringify({ result, snapshot }));
+})().catch((error) => {
+  process.stderr.write(`${error.stack || error}\n`);
+  process.exitCode = 1;
+});
+"""
+
+
 def _node_executable() -> str:
     candidates = [shutil.which("node"), r"D:\nodejs\node.exe"]
     for candidate in candidates:
@@ -906,6 +1117,42 @@ def _run_frontend(responses: list[dict], script: str = "return true;") -> dict:
     return json.loads(completed.stdout)
 
 
+def _run_preferences(
+    *,
+    storage: dict[str, str] | None = None,
+    system_dark: bool = False,
+    storage_mode: str = "normal",
+    window_fetch: bool = False,
+    script: str = "return true;",
+) -> dict:
+    payload = json.dumps(
+        {
+            "preferencesPath": str(
+                Path(FRONTEND_DIR) / "js" / "preferences.js"
+            ),
+            "storage": storage or {},
+            "systemDark": system_dark,
+            "storageMode": storage_mode,
+            "windowFetch": window_fetch,
+            "script": script,
+        }
+    )
+    completed = subprocess.run(
+        [_node_executable(), "-e", PREFERENCES_NODE_HARNESS],
+        input=payload,
+        text=True,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=15,
+        check=False,
+    )
+    assert completed.returncode == 0, (
+        f"Preferences harness failed\nstdout={completed.stdout}\n"
+        f"stderr={completed.stderr}"
+    )
+    return json.loads(completed.stdout)
+
+
 def test_mobile_shell_contains_all_required_regions():
     html = (FRONTEND_DIR / "index.html").read_text(encoding="utf-8")
 
@@ -930,6 +1177,9 @@ def test_mobile_shell_contains_all_required_regions():
 def test_frontend_source_avoids_persistent_auth_storage_and_dangerous_dom_apis():
     script = (FRONTEND_DIR / "app.js").read_text(encoding="utf-8")
     css = (FRONTEND_DIR / "styles.css").read_text(encoding="utf-8")
+    preferences = (FRONTEND_DIR / "js" / "preferences.js").read_text(
+        encoding="utf-8"
+    )
 
     assert "window.RemoteAgentUI" in script
     assert "window.fetch(url, request)" in script
@@ -947,11 +1197,36 @@ def test_frontend_source_avoids_persistent_auth_storage_and_dangerous_dom_apis()
         "console.log",
     ):
         assert banned_token not in script
+    assert preferences.count("localStorage") == 1
+    for banned_token in (
+        "sessionStorage",
+        "IndexedDB",
+        "document.cookie",
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "eval(",
+        "new Function",
+        "fetch(",
+        "XMLHttpRequest",
+    ):
+        assert banned_token not in preferences
+    for auth_token in (
+        "password",
+        "token",
+        "cookie",
+        "csrf",
+        "username",
+    ):
+        assert auth_token not in preferences.lower()
     assert "http://" not in css
     assert "https://" not in css
-    assert "font-size: 16px" in css
-    assert "min-height: 44px" in css
+    assert "--form-font-size: 1rem;" in css
+    assert "--control-height: 2.75rem;" in css
+    assert "font-size: var(--form-font-size);" in css
+    assert "min-height: var(--control-height);" in css
     assert "@media (min-width: 768px)" in css
+    assert "flex-wrap: wrap;" in css
 
 
 def test_frontend_directory_contains_only_shell_assets():
@@ -5766,3 +6041,331 @@ def test_late_authentication_retry_cannot_restore_session_after_logout():
     assert result["snapshot"]["view"] == "login"
     assert result["snapshot"]["currentUser"] == ""
     assert result["snapshot"]["projectListCount"] == 0
+
+
+@pytest.mark.parametrize(
+    ("stored_theme", "system_dark", "expected"),
+    [
+        ("light", True, "light"),
+        ("dark", False, "dark"),
+        ("system", False, "light"),
+        ("system", True, "dark"),
+    ],
+)
+def test_preferences_apply_light_dark_and_system_modes(
+    stored_theme: str,
+    system_dark: bool,
+    expected: str,
+):
+    result = _run_preferences(
+        storage={"remoteagent.theme": stored_theme},
+        system_dark=system_dark,
+        script="""
+        test.installThemeSelect();
+        test.fireDomReady();
+        const api = window.RemoteAgentPreferences;
+        return {
+          preference: api.getThemePreference(),
+          resolved: api.getResolvedTheme(),
+        };
+        """,
+    )
+
+    assert result["result"]["preference"] == stored_theme
+    assert result["result"]["resolved"] == expected
+    assert result["snapshot"]["rootAttributes"]["data-theme"] == expected
+    assert (
+        result["snapshot"]["rootAttributes"]["data-theme-preference"]
+        == stored_theme
+    )
+    assert result["snapshot"]["selectValue"] == stored_theme
+    assert result["snapshot"]["selectListenerCount"] == 1
+
+
+def test_preferences_system_mode_follows_media_changes_but_fixed_mode_does_not():
+    system_result = _run_preferences(
+        storage={"remoteagent.theme": "system"},
+        system_dark=True,
+        script="""
+        test.installThemeSelect();
+        test.fireDomReady();
+        const api = window.RemoteAgentPreferences;
+        const initial = api.getResolvedTheme();
+        test.setSystemDark(false);
+        const light = {
+          resolved: api.getResolvedTheme(),
+          root: document.documentElement.getAttribute("data-theme"),
+        };
+        test.setSystemDark(true);
+        return {
+          initial,
+          light,
+          dark: api.getResolvedTheme(),
+        };
+        """,
+    )
+    fixed_result = _run_preferences(
+        storage={"remoteagent.theme": "dark"},
+        system_dark=True,
+        script="""
+        test.installThemeSelect();
+        test.fireDomReady();
+        const api = window.RemoteAgentPreferences;
+        test.setSystemDark(false);
+        return {
+          resolved: api.getResolvedTheme(),
+          root: document.documentElement.getAttribute("data-theme"),
+        };
+        """,
+    )
+
+    assert system_result["result"] == {
+        "initial": "dark",
+        "light": {"resolved": "light", "root": "light"},
+        "dark": "dark",
+    }
+    assert system_result["snapshot"]["mediaListenerCount"] == 1
+    assert system_result["snapshot"]["setCalls"] == []
+    assert "remoteagent.theme" not in system_result["snapshot"]["setCalls"]
+    assert fixed_result["result"] == {"resolved": "dark", "root": "dark"}
+    assert fixed_result["snapshot"]["mediaListenerCount"] == 1
+
+
+def test_preferences_theme_switch_is_immediate_persistent_and_does_not_fetch():
+    first = _run_preferences(
+        storage={"remoteagent.theme": "system"},
+        system_dark=False,
+        window_fetch=True,
+        script="""
+        test.installThemeSelect();
+        test.fireDomReady();
+        test.selectTheme("dark");
+        return {
+          preference: window.RemoteAgentPreferences.getThemePreference(),
+          resolved: window.RemoteAgentPreferences.getResolvedTheme(),
+          root: document.documentElement.getAttribute("data-theme"),
+        };
+        """,
+    )
+    reloaded = _run_preferences(
+        storage=first["snapshot"]["storageValues"],
+        system_dark=False,
+        window_fetch=True,
+        script="""
+        test.installThemeSelect();
+        test.fireDomReady();
+        return {
+          preference: window.RemoteAgentPreferences.getThemePreference(),
+          resolved: window.RemoteAgentPreferences.getResolvedTheme(),
+        };
+        """,
+    )
+
+    assert first["result"] == {
+        "preference": "dark",
+        "resolved": "dark",
+        "root": "dark",
+    }
+    assert first["snapshot"]["setCalls"] == [["remoteagent.theme", "dark"]]
+    assert reloaded["result"] == {
+        "preference": "dark",
+        "resolved": "dark",
+    }
+    assert reloaded["snapshot"]["rootAttributes"]["data-theme"] == "dark"
+    assert reloaded["snapshot"]["selectValue"] == "dark"
+
+
+def test_preferences_invalid_values_fallback_without_overwriting_storage():
+    result = _run_preferences(
+        storage={
+            "remoteagent.theme": "sepia",
+            "remoteagent.locale": "fr-FR",
+        },
+        system_dark=False,
+        script="""
+        test.installThemeSelect();
+        test.fireDomReady();
+        const api = window.RemoteAgentPreferences;
+        return {
+          theme: api.getThemePreference(),
+          locale: api.getLocale(),
+          resolved: api.getResolvedTheme(),
+        };
+        """,
+    )
+
+    assert result["result"] == {
+        "theme": "system",
+        "locale": "zh-CN",
+        "resolved": "light",
+    }
+    assert result["snapshot"]["rootAttributes"]["lang"] == "zh-CN"
+    assert result["snapshot"]["rootDataset"]["locale"] == "zh-CN"
+    assert result["snapshot"]["setCalls"] == []
+    assert result["snapshot"]["storageValues"] == {
+        "remoteagent.theme": "sepia",
+        "remoteagent.locale": "fr-FR",
+    }
+
+
+def test_preferences_storage_access_uses_only_whitelisted_keys():
+    result = _run_preferences(
+        storage={
+            "unrelated.application.key": "preserve-me",
+            "remoteagent.theme": "light",
+        },
+        script="""
+        test.installThemeSelect();
+        test.fireDomReady();
+        const api = window.RemoteAgentPreferences;
+        api.setThemePreference("dark");
+        api.setLocale("en-US");
+        return {
+          theme: api.getThemePreference(),
+          locale: api.getLocale(),
+        };
+        """,
+    )
+
+    allowed = {"remoteagent.theme", "remoteagent.locale"}
+    assert result["result"] == {"theme": "dark", "locale": "en-US"}
+    assert set(result["snapshot"]["getCalls"]) == allowed
+    assert {
+        key for key, _value in result["snapshot"]["setCalls"]
+    } == allowed
+    assert result["snapshot"]["storageValues"] == {
+        "unrelated.application.key": "preserve-me",
+        "remoteagent.theme": "dark",
+        "remoteagent.locale": "en-US",
+    }
+    assert result["snapshot"]["apiFrozen"] is True
+    assert set(result["snapshot"]["apiKeys"]) == {
+        "LOCALES",
+        "STORAGE_KEYS",
+        "THEMES",
+        "applyTheme",
+        "getLocale",
+        "getResolvedTheme",
+        "getThemePreference",
+        "setLocale",
+        "setThemePreference",
+    }
+    for forbidden_api in (
+        "getItem",
+        "setItem",
+        "removeItem",
+        "clear",
+        "storage",
+    ):
+        assert forbidden_api not in result["snapshot"]["apiKeys"]
+
+
+def test_preferences_locale_reservation_sets_lang_and_data_locale():
+    result = _run_preferences(
+        script="""
+        const api = window.RemoteAgentPreferences;
+        const initial = {
+          locale: api.getLocale(),
+          lang: document.documentElement.getAttribute("lang"),
+          dataLocale: document.documentElement.dataset.locale,
+        };
+        const changed = api.setLocale("en-US");
+        const invalid = api.setLocale("de-DE");
+        return { initial, changed, invalid, current: api.getLocale() };
+        """,
+    )
+
+    assert result["result"] == {
+        "initial": {
+            "locale": "zh-CN",
+            "lang": "zh-CN",
+            "dataLocale": "zh-CN",
+        },
+        "changed": "en-US",
+        "invalid": "zh-CN",
+        "current": "zh-CN",
+    }
+    assert result["snapshot"]["setCalls"] == [
+        ["remoteagent.locale", "en-US"],
+        ["remoteagent.locale", "zh-CN"],
+    ]
+
+
+@pytest.mark.parametrize(
+    ("storage_mode", "initial_theme", "expected_storage_theme"),
+    [
+        ("unavailable", None, None),
+        ("get_throws", None, "dark"),
+        ("set_throws", "light", "light"),
+    ],
+)
+def test_preferences_survive_storage_unavailable_and_throwing_access(
+    storage_mode: str,
+    initial_theme: str | None,
+    expected_storage_theme: str | None,
+):
+    storage = (
+        {"remoteagent.theme": initial_theme}
+        if initial_theme is not None
+        else {}
+    )
+    result = _run_preferences(
+        storage=storage,
+        storage_mode=storage_mode,
+        script="""
+        test.installThemeSelect();
+        test.fireDomReady();
+        const api = window.RemoteAgentPreferences;
+        const before = api.getThemePreference();
+        const resolved = api.setThemePreference("dark");
+        return {
+          before,
+          resolved,
+          preference: api.getThemePreference(),
+          root: document.documentElement.getAttribute("data-theme"),
+        };
+        """,
+    )
+
+    assert result["result"]["preference"] == "dark"
+    assert result["result"]["resolved"] == "dark"
+    assert result["result"]["root"] == "dark"
+    assert result["snapshot"]["storageValues"].get(
+        "remoteagent.theme"
+    ) == expected_storage_theme
+
+
+def test_preferences_initialization_registers_handlers_once():
+    result = _run_preferences(
+        script="""
+        test.installThemeSelect();
+        test.fireDomReady();
+        test.rerunPreferences();
+        test.rerunPreferences();
+        test.selectTheme("dark");
+        return window.RemoteAgentPreferences.getResolvedTheme();
+        """,
+    )
+
+    assert result["result"] == "dark"
+    assert result["snapshot"]["mediaListenerCount"] == 1
+    assert result["snapshot"]["selectListenerCount"] == 1
+    assert result["snapshot"]["setCalls"] == [["remoteagent.theme", "dark"]]
+
+
+def test_preferences_defer_select_binding_until_dom_is_ready():
+    result = _run_preferences(
+        storage={"remoteagent.theme": "dark"},
+        script="""
+        const before = {
+          ready: document.readyState,
+          selectValue: test.installThemeSelect().value,
+        };
+        test.fireDomReady();
+        return before;
+        """,
+    )
+
+    assert result["result"] == {"ready": "loading", "selectValue": ""}
+    assert result["snapshot"]["selectValue"] == "dark"
+    assert result["snapshot"]["selectListenerCount"] == 1
