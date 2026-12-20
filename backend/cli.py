@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 from sqlalchemy import select
 
+from backend.channel_cli import register_channel_commands, run_channel_command
 from backend.security.password import PasswordPolicyError, validate_password
 from backend.services.auth_service import AuthService
 from backend.services.db import transaction
@@ -122,6 +123,7 @@ def main(argv: list[str] | None = None) -> None:
         help="promote an existing active user to the first administrator",
     )
     bootstrap.add_argument("--username", required=True)
+    register_channel_commands(sub)
 
     args = parser.parse_args(argv)
     if args.command == "auth":
@@ -131,6 +133,8 @@ def main(argv: list[str] | None = None) -> None:
             set_password(args.username)
         elif args.action == "bootstrap-admin":
             bootstrap_admin(args.username)
+    elif args.command == "channel":
+        run_channel_command(args, session_factory=SessionLocal)
 
 
 if __name__ == "__main__":

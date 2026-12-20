@@ -16,6 +16,7 @@ from backend.storage.models.base import utc_now
 
 
 PREVIOUS_REVISION = "e663574735dd"
+WORKER_REVISION = "a8f3c2d9e4b1"
 
 
 def _migrate(engine, revision: str, *, downgrade: bool = False) -> None:
@@ -27,6 +28,21 @@ def _migrate(engine, revision: str, *, downgrade: bool = False) -> None:
             command.downgrade(config, revision)
         else:
             command.upgrade(config, revision)
+
+
+def _worker_metadata_context(connection):
+    """Compare the historical worker schema without future channel tables."""
+
+    def include_object(_object, name, _type, _reflected, _compare_to):
+        return not (
+            isinstance(name, str)
+            and name.startswith(("channel_", "ix_channel_", "uq_channel_"))
+        )
+
+    return MigrationContext.configure(
+        connection,
+        opts={"include_object": include_object},
+    )
 
 
 def test_worker_schema_migration_and_constraints():
@@ -130,7 +146,7 @@ def test_worker_schema_migration_and_constraints():
                 },
             )
 
-        _migrate(engine, "head")
+        _migrate(engine, WORKER_REVISION)
         inspector = inspect(engine)
         assert set(inspector.get_table_names()) == {
             "users", "user_identities", "projects", "sessions", "agent_sessions",
@@ -223,7 +239,7 @@ def test_worker_schema_migration_and_constraints():
             )
             assert connection.execute(text("PRAGMA foreign_keys")).scalar_one() == 1
             assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "a8f3c2d9e4b1"
-            assert not compare_metadata(MigrationContext.configure(connection), Base.metadata)
+            assert not compare_metadata(_worker_metadata_context(connection), Base.metadata)
 
         # Exercise only the policy-decision migration downgrade, then upgrade again.
         _migrate(engine, "7d2e4b9a1c3f", downgrade=True)
@@ -244,7 +260,7 @@ def test_worker_schema_migration_and_constraints():
                 ).scalar_one()
                 == 1
             )
-        _migrate(engine, "head")
+        _migrate(engine, WORKER_REVISION)
         upgraded_policy = inspect(engine)
         assert "policy_decision_json" in {
             column["name"]
@@ -292,7 +308,7 @@ def test_worker_schema_migration_and_constraints():
                 ).scalar_one()
                 == 1
             )
-        _migrate(engine, "head")
+        _migrate(engine, WORKER_REVISION)
         with engine.connect() as connection:
             assert (
                 connection.execute(
@@ -307,7 +323,7 @@ def test_worker_schema_migration_and_constraints():
                 == "a8f3c2d9e4b1"
             )
             assert not compare_metadata(
-                MigrationContext.configure(connection), Base.metadata
+                _worker_metadata_context(connection), Base.metadata
             )
 
         # Exercise UUID/UTC ORM round-trip, nullable process data, relationships,
@@ -418,12 +434,12 @@ def test_worker_schema_migration_and_constraints():
         assert not {"uq_workers_instance_id", "uq_workers_current_task_id"} & downgraded_unique_names
         assert {"worker_id", "status", "current_task_id", "last_heartbeat", "started_at"} <= downgraded_columns
         assert "tasks" in downgraded.get_table_names()
-        _migrate(engine, "head")
+        _migrate(engine, WORKER_REVISION)
         upgraded_again = inspect(engine)
         assert {"instance_id", "process_id", "process_started_at"} <= {
             column["name"] for column in upgraded_again.get_columns("workers")
         }
         with engine.connect() as connection:
-            assert not compare_metadata(MigrationContext.configure(connection), Base.metadata)
+            assert not compare_metadata(_worker_metadata_context(connection), Base.metadata)
     finally:
         engine.dispose()

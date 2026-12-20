@@ -1,0 +1,286 @@
+"""Single-pass outbox consumer with explicit Session and network boundaries."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Literal
+from uuid import UUID
+
+from sqlalchemy.orm import Session
+
+from backend.channels.transport import MessageTransport, SenderError
+from backend.services.channel_outbox_service import (
+    ChannelOutboxService,
+    OutboxClaim,
+)
+from backend.storage.models import (
+    ChannelConnector,
+    ChannelIdentity,
+    ChannelOutboxMessage,
+    User,
+)
+from backend.storage.models.base import utc_now
+
+
+@dataclass(frozen=True)
+class ConsumerResult:
+    outcome: Literal[
+        "idle",
+        "sent",
+        "retry_scheduled",
+        "failed",
+        "stale_claim",
+        "transport_unavailable",
+    ]
+    outbox_id: UUID | None = None
+    error_code: str | None = None
+    platform_request_id: str | None = None
+
+
+@dataclass(frozen=True)
+class _ValidatedDelivery:
+    userid: str
+    safe_text: str
+
+
+_INBOUND_TASK_PENDING = "任务已创建（Task ID: {task_id}），正在等待 Owner Approval。"
+_INBOUND_TASK_QUEUED = "任务已创建（Task ID: {task_id}），已进入执行队列。"
+_COMMAND_RESPONSE_TEXTS = frozenset(
+    {
+        "无法处理该命令。",
+        "无法识别该任务模板。",
+        "无法创建任务：指定的项目或会话不可用。",
+        "无法创建任务：任务参数无效。",
+        "无法创建任务：当前任务策略或状态不允许创建。",
+        "无法创建任务。",
+    }
+)
+_TASK_EVENT_BY_KIND = {
+    "task_started": "任务已开始运行。Task ID: {task_id}",
+    "task_succeeded": "任务已成功完成。Task ID: {task_id}",
+    "task_failed": "任务执行失败。Task ID: {task_id}",
+    "task_cancelled": "任务已取消。Task ID: {task_id}",
+    "task_timed_out": "任务已超时。Task ID: {task_id}",
+    "task_interrupted": "任务已中断。Task ID: {task_id}",
+}
+
+
+class _InvalidMessage(Exception):
+    def __init__(self, error_code: str) -> None:
+        self.error_code = error_code
+        super().__init__(error_code)
+
+
+def _render_safe_message(claim: OutboxClaim) -> str:
+    """Regenerate text from fixed templates; never transmit payload directly."""
+    kind = claim.message_kind
+    payload = claim.payload_summary
+    if kind == "inbound_task_created":
+        if claim.task_id is None:
+            raise _InvalidMessage("unsupported_message_format")
+        pending = _INBOUND_TASK_PENDING.format(task_id=claim.task_id)
+        queued = _INBOUND_TASK_QUEUED.format(task_id=claim.task_id)
+        if payload == pending:
+            return pending
+        if payload == queued:
+            return queued
+        raise _InvalidMessage("unsupported_message_format")
+    if kind in {"inbound_command_rejected", "inbound_command_failed"}:
+        if claim.task_id is not None or payload not in _COMMAND_RESPONSE_TEXTS:
+            raise _InvalidMessage("unsupported_message_format")
+        for canonical in _COMMAND_RESPONSE_TEXTS:
+            if payload == canonical:
+                return canonical
+        raise _InvalidMessage("unsupported_message_format")
+    if kind in _TASK_EVENT_BY_KIND:
+        if claim.task_id is None:
+            raise _InvalidMessage("unsupported_message_format")
+        expected = _TASK_EVENT_BY_KIND[kind].format(task_id=claim.task_id)
+        if payload != expected:
+            raise _InvalidMessage("unsupported_message_format")
+        return expected
+    raise _InvalidMessage("unsupported_message_format")
+
+
+class ChannelOutboxConsumer:
+    def __init__(
+        self,
+        session_factory: Callable[[], Session],
+        sender: MessageTransport,
+        *,
+        connector_id: UUID,
+        claim_owner: str,
+        lease_seconds: int = 30,
+        max_attempts: int = 5,
+        retry_base_seconds: int = 30,
+        retry_max_seconds: int = 3600,
+        clock: Callable[[], datetime] = utc_now,
+    ) -> None:
+        self.session_factory = session_factory
+        self.sender = sender
+        self.connector_id = connector_id
+        self.claim_owner = claim_owner
+        self.lease_seconds = lease_seconds
+        self.max_attempts = max_attempts
+        self.retry_base_seconds = retry_base_seconds
+        self.retry_max_seconds = retry_max_seconds
+        self.clock = clock
+
+    def _service(self, db: Session) -> ChannelOutboxService:
+        return ChannelOutboxService(
+            db,
+            clock=self.clock,
+            lease_seconds=self.lease_seconds,
+            max_attempts=self.max_attempts,
+            retry_base_seconds=self.retry_base_seconds,
+            retry_max_seconds=self.retry_max_seconds,
+        )
+
+    def _claim(self) -> OutboxClaim | None:
+        with self.session_factory() as db:
+            return self._service(db).claim_next(
+                self.connector_id,
+                owner=self.claim_owner,
+            )
+
+    def _validate(
+        self,
+        claim: OutboxClaim,
+    ) -> tuple[_ValidatedDelivery | None, str | None, bool]:
+        """Return delivery, permanent failure code, or stale flag."""
+        with self.session_factory() as db:
+            outbox = db.get(ChannelOutboxMessage, claim.outbox_id)
+            now = self.clock()
+            if (
+                outbox is None
+                or outbox.status != "sending"
+                or outbox.claim_owner != claim.claim_owner
+                or outbox.claim_token != claim.claim_token
+                or outbox.lease_expires_at is None
+                or outbox.lease_expires_at <= now
+                or outbox.connector_id != claim.connector_id
+                or outbox.identity_id != claim.identity_id
+            ):
+                return None, None, True
+
+            connector = db.get(ChannelConnector, claim.connector_id)
+            if (
+                connector is None
+                or connector.channel_type != "wecom"
+                or not connector.enabled
+            ):
+                return None, "connector_disabled", False
+
+            identity = db.get(ChannelIdentity, claim.identity_id)
+            if identity is None or identity.connector_id != connector.id:
+                return None, "recipient_revoked", False
+            if identity.revoked_at is not None:
+                return None, "recipient_revoked", False
+            if not identity.enabled:
+                return None, "identity_disabled", False
+
+            user = db.get(User, identity.user_id)
+            if user is None or user.status != "active":
+                return None, "recipient_inactive", False
+            try:
+                safe_text = _render_safe_message(claim)
+            except _InvalidMessage as error:
+                return None, error.error_code, False
+            return _ValidatedDelivery(
+                userid=identity.platform_user_id,
+                safe_text=safe_text,
+            ), None, False
+
+    def _mark_failed(self, claim: OutboxClaim, error_code: str) -> bool:
+        with self.session_factory() as db:
+            return self._service(db).mark_failed(
+                claim.outbox_id,
+                owner=claim.claim_owner,
+                claim_token=claim.claim_token,
+                error_code=error_code,
+            )
+
+    def _mark_sent(self, claim: OutboxClaim, platform_request_id: str | None) -> bool:
+        with self.session_factory() as db:
+            return self._service(db).mark_sent(
+                claim.outbox_id,
+                owner=claim.claim_owner,
+                claim_token=claim.claim_token,
+                platform_request_id=platform_request_id,
+            )
+
+    def _schedule_retry(self, claim: OutboxClaim, error_code: str) -> bool:
+        with self.session_factory() as db:
+            return self._service(db).schedule_retry(
+                claim.outbox_id,
+                owner=claim.claim_owner,
+                claim_token=claim.claim_token,
+                error_code=error_code,
+            )
+
+    async def run_once(self) -> ConsumerResult:
+        if self.sender.requires_reset or not self.sender.is_connected:
+            return ConsumerResult(outcome="transport_unavailable")
+        claim = self._claim()
+        if claim is None:
+            return ConsumerResult(outcome="idle")
+
+        delivery, failure_code, stale = self._validate(claim)
+        if stale:
+            return ConsumerResult(
+                outcome="stale_claim",
+                outbox_id=claim.outbox_id,
+            )
+        if failure_code is not None:
+            updated = self._mark_failed(claim, failure_code)
+            return ConsumerResult(
+                outcome="failed" if updated else "stale_claim",
+                outbox_id=claim.outbox_id,
+                error_code=failure_code,
+            )
+        if delivery is None:
+            raise RuntimeError("Outbox validation returned no delivery")
+
+        try:
+            receipt = await self.sender.send_markdown(
+                delivery.userid,
+                delivery.safe_text,
+            )
+        except SenderError as error:
+            if error.retryable:
+                updated = self._schedule_retry(claim, error.error_code)
+                return ConsumerResult(
+                    outcome="retry_scheduled" if updated else "stale_claim",
+                    outbox_id=claim.outbox_id,
+                    error_code=error.error_code,
+                )
+            updated = self._mark_failed(claim, error.error_code)
+            return ConsumerResult(
+                outcome="failed" if updated else "stale_claim",
+                outbox_id=claim.outbox_id,
+                error_code=error.error_code,
+            )
+        except Exception:
+            # Unknown sender/programming failures are terminal and never retried.
+            updated = self._mark_failed(claim, "unknown_platform_error")
+            return ConsumerResult(
+                outcome="failed" if updated else "stale_claim",
+                outbox_id=claim.outbox_id,
+                error_code="unknown_platform_error",
+            )
+
+        if not receipt.success:
+            updated = self._mark_failed(claim, "unknown_platform_error")
+            return ConsumerResult(
+                outcome="failed" if updated else "stale_claim",
+                outbox_id=claim.outbox_id,
+                error_code="unknown_platform_error",
+            )
+        updated = self._mark_sent(claim, receipt.platform_request_id)
+        return ConsumerResult(
+            outcome="sent" if updated else "stale_claim",
+            outbox_id=claim.outbox_id,
+            platform_request_id=receipt.platform_request_id,
+        )

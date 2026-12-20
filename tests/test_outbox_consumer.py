@@ -1,0 +1,427 @@
+import asyncio
+from datetime import UTC, datetime
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy.orm import sessionmaker
+
+from backend.channels.outbox_consumer import ChannelOutboxConsumer
+from backend.channels.transport import SendReceipt, SenderError
+from backend.services.channel_inbox_service import (
+    ChannelInboxService,
+    ChannelTaskTemplate,
+)
+from backend.services.channel_outbox_service import ChannelOutboxService
+from backend.services.task_service import TaskService
+from backend.settings import Settings
+from backend.storage.models import (
+    ChannelConnector,
+    ChannelIdentity,
+    ChannelInboundMessage,
+    ChannelOutboxMessage,
+    Project,
+    SessionRecord,
+    User,
+)
+
+
+NOW = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+SETTINGS = Settings(
+    app_env="development",
+    worker_adapter="codex",
+    codex_sandbox="read-only",
+)
+TEMPLATES = {
+    "fixed-template": ChannelTaskTemplate(
+        template_id="fixed-template",
+        agent_type="codex",
+        task_type="agent_task",
+        description="Consumer test template description must not be sent.",
+        priority=5,
+        timeout_seconds=60,
+    )
+}
+
+
+class FakeSender:
+    def __init__(
+        self,
+        *,
+        connected=True,
+        reset=False,
+        receipt=None,
+        exception=None,
+        delay_event=None,
+        entered_event=None,
+    ):
+        self.connected = connected
+        self.reset = reset
+        self.receipt = receipt or SendReceipt(
+            success=True,
+            platform_request_id="platform-req-1",
+        )
+        self.exception = exception
+        self.delay_event = delay_event
+        self.entered_event = entered_event
+        self.calls = []
+
+    @property
+    def is_connected(self):
+        return self.connected
+
+    @property
+    def requires_reset(self):
+        return self.reset
+
+    async def send_markdown(self, userid, safe_text):
+        self.calls.append((userid, safe_text))
+        if self.entered_event is not None:
+            self.entered_event.set()
+        if self.delay_event is not None:
+            await self.delay_event.wait()
+        if self.exception is not None:
+            raise self.exception
+        return self.receipt
+
+
+def _setup(db, user, project, remote_session):
+    connector = ChannelConnector(
+        channel_type="wecom",
+        enabled=True,
+        bot_id=f"consumer-bot-{uuid4()}",
+        secret_target=f"RemoteAgent/Channels/WeCom/{uuid4()}",
+    )
+    db.add(connector)
+    db.flush()
+    identity = ChannelIdentity(
+        connector_id=connector.id,
+        platform_user_id=f"consumer-user-{uuid4().hex[:8]}",
+        user_id=user.id,
+    )
+    db.add(identity)
+    db.commit()
+    service = ChannelInboxService(
+        db,
+        task_service=TaskService(db, SETTINGS),
+        templates=TEMPLATES,
+    )
+    inbound = service.record_inbound(
+        connector.id,
+        identity.platform_user_id,
+        f"consumer-message-{uuid4()}",
+        {
+            "name": "run",
+            "version": 1,
+            "project_id": str(project.id),
+            "session_id": str(remote_session.id),
+            "template_id": "fixed-template",
+        },
+    )
+    processed = service.process_task_creation(connector.id, inbound.inbound_id)
+    assert processed.outcome == "completed"
+    outbox = db.scalar(
+        select(ChannelOutboxMessage).where(
+            ChannelOutboxMessage.source_inbound_message_id == inbound.inbound_id
+        )
+    )
+    assert outbox is not None
+    ids = {
+        "connector_id": connector.id,
+        "identity_id": identity.id,
+        "user_id": user.id,
+        "task_id": processed.task_id,
+        "outbox_id": outbox.id,
+        "platform_user_id": identity.platform_user_id,
+    }
+    db.rollback()
+    return ids
+
+
+def _consume(engine, ids, sender, *, owner="consumer-1", clock=lambda: NOW):
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    consumer = ChannelOutboxConsumer(
+        factory,
+        sender,
+        connector_id=ids["connector_id"],
+        claim_owner=owner,
+        clock=clock,
+    )
+    return consumer, asyncio.run(consumer.run_once())
+
+
+def test_consumer_sends_safe_text_and_marks_sent(
+    engine, db, user, project, remote_session
+):
+    ids = _setup(db, user, project, remote_session)
+    sender = FakeSender()
+    _consumer, result = _consume(engine, ids, sender)
+    assert result.outcome == "sent"
+    assert result.platform_request_id == "platform-req-1"
+    assert sender.calls == [
+        (
+            ids["platform_user_id"],
+            f"任务已创建（Task ID: {ids['task_id']}），正在等待 Owner Approval。",
+        )
+    ]
+    db.expire_all()
+    outbox = db.get(ChannelOutboxMessage, ids["outbox_id"])
+    assert outbox.status == "sent"
+    assert outbox.platform_request_id == "platform-req-1"
+    assert outbox.claim_owner is None
+    assert outbox.claim_token is None
+    assert outbox.sent_at == NOW
+    assert "Consumer test template description" not in sender.calls[0][1]
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_code"),
+    [
+        ("connector_disabled", "connector_disabled"),
+        ("identity_disabled", "identity_disabled"),
+        ("identity_revoked", "recipient_revoked"),
+        ("user_inactive", "recipient_inactive"),
+    ],
+)
+def test_consumer_revalidates_before_network(
+    engine, db, user, project, remote_session, case, expected_code
+):
+    ids = _setup(db, user, project, remote_session)
+    connector = db.get(ChannelConnector, ids["connector_id"])
+    identity = db.get(ChannelIdentity, ids["identity_id"])
+    target = db.get(User, ids["user_id"])
+    if case == "connector_disabled":
+        connector.enabled = False
+    elif case == "identity_disabled":
+        identity.enabled = False
+    elif case == "identity_revoked":
+        from backend.storage.models.base import utc_now
+
+        identity.enabled = False
+        identity.revoked_at = utc_now()
+    else:
+        target.status = "disabled"
+    db.commit()
+    sender = FakeSender()
+    _consumer, result = _consume(engine, ids, sender)
+    assert result.outcome == "failed"
+    assert result.error_code == expected_code
+    assert sender.calls == []
+    db.expire_all()
+    outbox = db.get(ChannelOutboxMessage, ids["outbox_id"])
+    assert outbox.status == "failed"
+    assert outbox.last_error_code == expected_code
+    assert outbox.claim_owner is None and outbox.claim_token is None
+
+
+def test_claim_taken_over_before_validation_is_not_sent(
+    engine, db, user, project, remote_session, monkeypatch
+):
+    ids = _setup(db, user, project, remote_session)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    with factory() as claim_db:
+        old = ChannelOutboxService(claim_db, clock=lambda: NOW).claim_next(
+            ids["connector_id"],
+            owner="old-consumer",
+        )
+    assert old is not None
+    with factory() as claim_db:
+        outbox = claim_db.get(ChannelOutboxMessage, old.outbox_id)
+        outbox.claim_token = uuid4()
+        outbox.claim_owner = "new-consumer"
+        claim_db.commit()
+    sender = FakeSender()
+    consumer = ChannelOutboxConsumer(
+        factory,
+        sender,
+        connector_id=ids["connector_id"],
+        claim_owner="old-consumer",
+        clock=lambda: NOW,
+    )
+    monkeypatch.setattr(consumer, "_claim", lambda: old)
+    result = asyncio.run(consumer.run_once())
+    assert result.outcome == "stale_claim"
+    assert sender.calls == []
+
+
+@pytest.mark.parametrize(
+    ("error_code", "retryable", "expected_outcome", "expected_status"),
+    [
+        ("request_timeout", True, "retry_scheduled", "pending"),
+        ("network_unavailable", True, "retry_scheduled", "pending"),
+        ("unknown_platform_error", False, "failed", "failed"),
+        ("permission_denied", False, "failed", "failed"),
+    ],
+)
+def test_sender_errors_update_outbox_with_fixed_code(
+    engine,
+    db,
+    user,
+    project,
+    remote_session,
+    error_code,
+    retryable,
+    expected_outcome,
+    expected_status,
+):
+    ids = _setup(db, user, project, remote_session)
+    sender = FakeSender(
+        exception=SenderError(error_code, retryable=retryable)
+    )
+    _consumer, result = _consume(engine, ids, sender)
+    assert result.outcome == expected_outcome
+    assert result.error_code == error_code
+    assert len(sender.calls) == 1
+    db.expire_all()
+    outbox = db.get(ChannelOutboxMessage, ids["outbox_id"])
+    assert outbox.status == expected_status
+    assert outbox.last_error_code == error_code
+    assert outbox.claim_owner is None and outbox.claim_token is None
+    if retryable:
+        assert outbox.next_attempt_at is not None
+        assert outbox.attempt_count == 1
+
+
+def test_unknown_sender_exception_and_failed_receipt_are_terminal(
+    engine, db, user, project, remote_session
+):
+    ids = _setup(db, user, project, remote_session)
+    sender = FakeSender(exception=RuntimeError("raw secret sdk failure"))
+    _consumer, result = _consume(engine, ids, sender)
+    assert result.outcome == "failed"
+    assert result.error_code == "unknown_platform_error"
+    db.expire_all()
+    outbox = db.get(ChannelOutboxMessage, ids["outbox_id"])
+    assert outbox.status == "failed"
+    assert "raw secret" not in (outbox.last_error_code or "")
+
+    ids = _setup(
+        db,
+        db.get(User, ids["user_id"]),
+        db.get(Project, project.id),
+        db.get(SessionRecord, remote_session.id),
+    )
+    sender = FakeSender(receipt=SendReceipt(success=False))
+    _consumer, result = _consume(engine, ids, sender)
+    assert result.outcome == "failed"
+    assert result.error_code == "unknown_platform_error"
+
+
+@pytest.mark.parametrize("method_name", ["_mark_sent", "_schedule_retry", "_mark_failed"])
+def test_false_cas_update_returns_stale_without_resend(
+    engine, db, user, project, remote_session, monkeypatch, method_name
+):
+    ids = _setup(db, user, project, remote_session)
+    exception = (
+        SenderError("request_timeout", retryable=True)
+        if method_name == "_schedule_retry"
+        else SenderError("permission_denied", retryable=False)
+        if method_name == "_mark_failed"
+        else None
+    )
+    sender = FakeSender(exception=exception)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    consumer = ChannelOutboxConsumer(
+        factory,
+        sender,
+        connector_id=ids["connector_id"],
+        claim_owner="consumer-cas",
+        clock=lambda: NOW,
+    )
+    monkeypatch.setattr(consumer, method_name, lambda *_args, **_kwargs: False)
+    result = asyncio.run(consumer.run_once())
+    assert result.outcome == "stale_claim"
+    assert len(sender.calls) == 1
+
+
+def test_database_update_failure_after_network_does_not_resend(
+    engine, db, user, project, remote_session, monkeypatch
+):
+    ids = _setup(db, user, project, remote_session)
+    sender = FakeSender()
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    consumer = ChannelOutboxConsumer(
+        factory,
+        sender,
+        connector_id=ids["connector_id"],
+        claim_owner="consumer-db-fail",
+        clock=lambda: NOW,
+    )
+
+    def fail_update(*_args, **_kwargs):
+        raise RuntimeError("simulated database update failure")
+
+    monkeypatch.setattr(consumer, "_mark_sent", fail_update)
+    with pytest.raises(RuntimeError, match="database update failure"):
+        asyncio.run(consumer.run_once())
+    assert len(sender.calls) == 1
+    db.expire_all()
+    outbox = db.get(ChannelOutboxMessage, ids["outbox_id"])
+    assert outbox.status == "sending"
+    assert outbox.claim_owner == "consumer-db-fail"
+
+    monkeypatch.undo()
+    _consumer, second = _consume(
+        engine,
+        ids,
+        sender,
+        owner="another-consumer",
+    )
+    assert second.outcome == "idle"
+    assert len(sender.calls) == 1
+
+
+def test_cancelled_error_propagates_and_leaves_sending_claim(
+    engine, db, user, project, remote_session
+):
+    ids = _setup(db, user, project, remote_session)
+    sender = FakeSender(exception=asyncio.CancelledError())
+    with pytest.raises(asyncio.CancelledError):
+        _consume(engine, ids, sender)
+    assert len(sender.calls) == 1
+    db.expire_all()
+    outbox = db.get(ChannelOutboxMessage, ids["outbox_id"])
+    assert outbox.status == "sending"
+    assert outbox.claim_token is not None
+    assert outbox.last_error_code is None
+
+
+@pytest.mark.parametrize(
+    ("tamper_kind", "tamper_payload"),
+    [
+        ("unknown_kind", "safe"),
+        ("inbound_task_created", "https://evil.invalid/arbitrary"),
+    ],
+)
+def test_unknown_kind_or_unexpected_payload_is_not_sent(
+    engine, db, user, project, remote_session, tamper_kind, tamper_payload
+):
+    ids = _setup(db, user, project, remote_session)
+    outbox = db.get(ChannelOutboxMessage, ids["outbox_id"])
+    outbox.message_kind = tamper_kind
+    outbox.payload_summary = tamper_payload
+    db.commit()
+    sender = FakeSender()
+    _consumer, result = _consume(engine, ids, sender)
+    assert result.outcome == "failed"
+    assert result.error_code == "unsupported_message_format"
+    assert sender.calls == []
+    db.expire_all()
+    assert db.get(ChannelOutboxMessage, ids["outbox_id"]).status == "failed"
+
+
+def test_reset_or_disconnected_transport_does_not_claim(
+    engine, db, user, project, remote_session
+):
+    for sender in (
+        FakeSender(reset=True),
+        FakeSender(connected=False),
+    ):
+        ids = _setup(db, user, project, remote_session)
+        _consumer, result = _consume(engine, ids, sender)
+        assert result.outcome == "transport_unavailable"
+        assert sender.calls == []
+        db.expire_all()
+        outbox = db.get(ChannelOutboxMessage, ids["outbox_id"])
+        assert outbox.status == "pending"
+        assert outbox.attempt_count == 0

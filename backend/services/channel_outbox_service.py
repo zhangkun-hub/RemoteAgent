@@ -1,0 +1,634 @@
+"""Durable channel outbox enqueue, leasing, retry, and completion."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Literal
+from uuid import UUID, uuid4
+
+from sqlalchemy import and_, or_, select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from backend.services.db import transaction
+from backend.services.errors import DomainError
+from backend.storage.models import (
+    ChannelIdentity,
+    ChannelInboundMessage,
+    ChannelOutboxMessage,
+    ChannelTaskLink,
+    Task,
+    TaskEvent,
+)
+from backend.storage.models.base import utc_now
+
+
+TASK_EVENT_NOTIFICATION_TYPES = frozenset(
+    {
+        "task.started",
+        "task.succeeded",
+        "task.failed",
+        "task.cancelled",
+        "task.timed_out",
+        "task.interrupted",
+    }
+)
+
+RETRYABLE_OUTBOX_ERROR_CODES = frozenset(
+    {
+        "network_unavailable",
+        "request_timeout",
+        "rate_limited",
+        "temporary_platform_error",
+    }
+)
+
+PERMANENT_OUTBOX_ERROR_CODES = frozenset(
+    {
+        "recipient_revoked",
+        "recipient_inactive",
+        "identity_disabled",
+        "connector_disabled",
+        "credential_missing",
+        "credential_invalid",
+        "bot_unavailable",
+        "unsupported_message_format",
+        "permission_denied",
+        "unknown_platform_error",
+    }
+)
+
+_INBOUND_FAILURE_MESSAGES = {
+    "invalid_command": "无法处理该命令。",
+    "unknown_template": "无法识别该任务模板。",
+    "resource_unavailable": "无法创建任务：指定的项目或会话不可用。",
+    "invalid_task_command": "无法创建任务：任务参数无效。",
+    "task_conflict_or_policy": "无法创建任务：当前任务策略或状态不允许创建。",
+    "task_failed": "无法创建任务。",
+}
+
+_TASK_EVENT_MESSAGES = {
+    "task.started": "任务已开始运行。Task ID: {task_id}",
+    "task.succeeded": "任务已成功完成。Task ID: {task_id}",
+    "task.failed": "任务执行失败。Task ID: {task_id}",
+    "task.cancelled": "任务已取消。Task ID: {task_id}",
+    "task.timed_out": "任务已超时。Task ID: {task_id}",
+    "task.interrupted": "任务已中断。Task ID: {task_id}",
+}
+
+_TASK_EVENT_KINDS = {
+    "task.started": "task_started",
+    "task.succeeded": "task_succeeded",
+    "task.failed": "task_failed",
+    "task.cancelled": "task_cancelled",
+    "task.timed_out": "task_timed_out",
+    "task.interrupted": "task_interrupted",
+}
+
+
+@dataclass(frozen=True)
+class OutboxEnqueueResult:
+    outcome: Literal["created", "duplicate", "not_applicable"]
+    outbox_id: UUID | None
+    status: str | None = None
+
+
+@dataclass(frozen=True)
+class OutboxClaim:
+    outbox_id: UUID
+    connector_id: UUID
+    identity_id: UUID
+    message_kind: str
+    dedupe_key: str
+    payload_summary: str | None
+    task_id: UUID | None
+    claim_owner: str
+    claim_token: UUID
+    attempt_count: int
+    lease_expires_at: datetime
+
+
+def _validate_owner(owner: str) -> str:
+    if (
+        not isinstance(owner, str)
+        or not 1 <= len(owner) <= 128
+        or any(ord(character) < 32 for character in owner)
+    ):
+        raise ValueError("Invalid outbox claim owner")
+    return owner
+
+
+def _validate_error_code(error_code: str, allowed: frozenset[str]) -> str:
+    if error_code not in allowed:
+        raise ValueError("Invalid outbox error code")
+    return error_code
+
+
+class ChannelOutboxService:
+    def __init__(
+        self,
+        db: Session,
+        *,
+        clock: Callable[[], datetime] = utc_now,
+        lease_seconds: int = 30,
+        max_attempts: int = 5,
+        retry_base_seconds: int = 30,
+        retry_max_seconds: int = 3600,
+    ) -> None:
+        if lease_seconds <= 0 or max_attempts <= 0:
+            raise ValueError("Outbox lease and max attempts must be positive")
+        if retry_base_seconds <= 0 or retry_max_seconds < retry_base_seconds:
+            raise ValueError("Invalid outbox retry delays")
+        self.db = db
+        self._clock = clock
+        self.lease_seconds = lease_seconds
+        self.max_attempts = max_attempts
+        self.retry_base_seconds = retry_base_seconds
+        self.retry_max_seconds = retry_max_seconds
+
+    def _now(self) -> datetime:
+        value = self._clock()
+        if not isinstance(value, datetime) or value.tzinfo is None:
+            raise ValueError("Outbox clock must return a timezone-aware datetime")
+        return value
+
+    def _require_caller_transaction(self) -> None:
+        if not self.db.in_transaction():
+            raise RuntimeError("Outbox enqueue requires a caller-owned transaction")
+
+    @staticmethod
+    def _matches_existing(
+        existing: ChannelOutboxMessage,
+        expected: ChannelOutboxMessage,
+    ) -> bool:
+        return (
+            existing.connector_id == expected.connector_id
+            and existing.identity_id == expected.identity_id
+            and existing.message_kind == expected.message_kind
+            and existing.dedupe_key == expected.dedupe_key
+            and existing.source_inbound_message_id == expected.source_inbound_message_id
+            and existing.source_task_event_id == expected.source_task_event_id
+            and existing.task_id == expected.task_id
+        )
+
+    def _insert_or_duplicate(self, outbox: ChannelOutboxMessage) -> OutboxEnqueueResult:
+        self._require_caller_transaction()
+        try:
+            with transaction(self.db):
+                self.db.add(outbox)
+                self.db.flush()
+        except IntegrityError:
+            conditions = [
+                and_(
+                    ChannelOutboxMessage.connector_id == outbox.connector_id,
+                    ChannelOutboxMessage.dedupe_key == outbox.dedupe_key,
+                )
+            ]
+            if outbox.source_inbound_message_id is not None:
+                conditions.append(
+                    ChannelOutboxMessage.source_inbound_message_id
+                    == outbox.source_inbound_message_id
+                )
+            if outbox.source_task_event_id is not None:
+                conditions.append(
+                    ChannelOutboxMessage.source_task_event_id
+                    == outbox.source_task_event_id
+                )
+            existing = self.db.scalar(
+                select(ChannelOutboxMessage)
+                .where(or_(*conditions))
+                .execution_options(populate_existing=True)
+            )
+            if existing is None:
+                raise
+            if not self._matches_existing(existing, outbox):
+                raise DomainError(409, "outbox_dedupe_conflict") from None
+            return OutboxEnqueueResult(
+                outcome="duplicate",
+                outbox_id=existing.id,
+                status=existing.status,
+            )
+        return OutboxEnqueueResult(
+            outcome="created",
+            outbox_id=outbox.id,
+            status="pending",
+        )
+
+    def enqueue_inbound_response(
+        self,
+        inbound_id: UUID,
+        *,
+        task_id: UUID | None = None,
+    ) -> OutboxEnqueueResult:
+        self._require_caller_transaction()
+        inbound = self.db.scalar(
+            select(ChannelInboundMessage)
+            .where(ChannelInboundMessage.id == inbound_id)
+            .execution_options(populate_existing=True)
+        )
+        if inbound is None:
+            raise DomainError(404, "Channel inbound message not found")
+        if inbound.command_status not in {"completed", "failed", "rejected"}:
+            raise DomainError(409, "Inbound message is not in a terminal state")
+
+        if inbound.command_status == "completed":
+            if task_id is None:
+                raise DomainError(409, "Completed inbound response requires a task")
+            task = self.db.get(Task, task_id)
+            identity = self.db.get(ChannelIdentity, inbound.identity_id)
+            link = self.db.scalar(
+                select(ChannelTaskLink).where(
+                    ChannelTaskLink.origin_inbound_message_id == inbound.id
+                )
+            )
+            if (
+                task is None
+                or identity is None
+                or link is None
+                or link.task_id != task.id
+                or link.connector_id != inbound.connector_id
+                or link.identity_id != inbound.identity_id
+                or task.user_id != identity.user_id
+            ):
+                raise DomainError(409, "Inbound task response relationship is inconsistent")
+            if task.status == "pending_approval":
+                message_kind = "inbound_task_created"
+                payload = (
+                    f"任务已创建（Task ID: {task.id}），"
+                    "正在等待 Owner Approval。"
+                )
+            elif task.status == "queued":
+                message_kind = "inbound_task_created"
+                payload = f"任务已创建（Task ID: {task.id}），已进入执行队列。"
+            else:
+                raise DomainError(409, "Task status is not valid for a creation response")
+        else:
+            if task_id is not None:
+                raise DomainError(409, "Rejected inbound response cannot reference a task")
+            message_kind = (
+                "inbound_command_rejected"
+                if inbound.command_status == "rejected"
+                else "inbound_command_failed"
+            )
+            payload = _INBOUND_FAILURE_MESSAGES.get(
+                inbound.result_code,
+                "无法处理该命令。",
+            )
+
+        outbox = ChannelOutboxMessage(
+            connector_id=inbound.connector_id,
+            identity_id=inbound.identity_id,
+            message_kind=message_kind,
+            dedupe_key=f"inbound-response:{inbound.id}",
+            source_inbound_message_id=inbound.id,
+            source_task_event_id=None,
+            task_id=task_id,
+            payload_summary=payload,
+        )
+        return self._insert_or_duplicate(outbox)
+
+    def enqueue_task_event_notification(
+        self,
+        task_event_id: UUID,
+    ) -> OutboxEnqueueResult:
+        self._require_caller_transaction()
+        task_event = self.db.get(TaskEvent, task_event_id)
+        if task_event is None:
+            return OutboxEnqueueResult(
+                outcome="not_applicable",
+                outbox_id=None,
+            )
+        if task_event.event_type not in TASK_EVENT_NOTIFICATION_TYPES:
+            return OutboxEnqueueResult(
+                outcome="not_applicable",
+                outbox_id=None,
+            )
+        link = self.db.scalar(
+            select(ChannelTaskLink).where(ChannelTaskLink.task_id == task_event.task_id)
+        )
+        if link is None:
+            return OutboxEnqueueResult(
+                outcome="not_applicable",
+                outbox_id=None,
+            )
+        outbox = ChannelOutboxMessage(
+            connector_id=link.connector_id,
+            identity_id=link.identity_id,
+            message_kind=_TASK_EVENT_KINDS[task_event.event_type],
+            dedupe_key=f"task-event:{task_event.id}",
+            source_inbound_message_id=None,
+            source_task_event_id=task_event.id,
+            task_id=task_event.task_id,
+            payload_summary=_TASK_EVENT_MESSAGES[task_event.event_type].format(
+                task_id=task_event.task_id
+            ),
+        )
+        return self._insert_or_duplicate(outbox)
+
+    def claim_next(
+        self,
+        connector_id: UUID,
+        *,
+        owner: str,
+    ) -> OutboxClaim | None:
+        owner = _validate_owner(owner)
+        if self.db.in_transaction():
+            raise RuntimeError("claim_next requires a Session without an active transaction")
+        with transaction(self.db):
+            now = self._now()
+            # Acquire SQLite's single-writer reservation before selecting a row.
+            self.db.execute(
+                update(ChannelOutboxMessage)
+                .where(ChannelOutboxMessage.connector_id == connector_id)
+                .values(updated_at=ChannelOutboxMessage.updated_at)
+                .execution_options(synchronize_session=False)
+            )
+
+            self.db.execute(
+                update(ChannelOutboxMessage)
+                .where(
+                    ChannelOutboxMessage.connector_id == connector_id,
+                    ChannelOutboxMessage.status == "sending",
+                    ChannelOutboxMessage.lease_expires_at.is_not(None),
+                    ChannelOutboxMessage.lease_expires_at <= now,
+                    ChannelOutboxMessage.attempt_count >= self.max_attempts,
+                )
+                .values(
+                    status="failed",
+                    claim_owner=None,
+                    claim_token=None,
+                    lease_expires_at=None,
+                    next_attempt_at=None,
+                    last_error_code="lease_expired_attempts_exhausted",
+                    updated_at=now,
+                )
+            )
+            self.db.execute(
+                update(ChannelOutboxMessage)
+                .where(
+                    ChannelOutboxMessage.connector_id == connector_id,
+                    ChannelOutboxMessage.status == "pending",
+                    ChannelOutboxMessage.attempt_count >= self.max_attempts,
+                )
+                .values(
+                    status="failed",
+                    claim_owner=None,
+                    claim_token=None,
+                    lease_expires_at=None,
+                    next_attempt_at=None,
+                    last_error_code="retry_attempts_exhausted",
+                    updated_at=now,
+                )
+            )
+
+            due = or_(
+                and_(
+                    ChannelOutboxMessage.status == "pending",
+                    or_(
+                        ChannelOutboxMessage.next_attempt_at.is_(None),
+                        ChannelOutboxMessage.next_attempt_at <= now,
+                    ),
+                ),
+                and_(
+                    ChannelOutboxMessage.status == "sending",
+                    ChannelOutboxMessage.lease_expires_at.is_not(None),
+                    ChannelOutboxMessage.lease_expires_at <= now,
+                ),
+            )
+            candidates = list(
+                self.db.scalars(
+                    select(ChannelOutboxMessage.id)
+                    .where(
+                        ChannelOutboxMessage.connector_id == connector_id,
+                        ChannelOutboxMessage.attempt_count < self.max_attempts,
+                        due,
+                    )
+                    .order_by(
+                        ChannelOutboxMessage.next_attempt_at.is_not(None),
+                        ChannelOutboxMessage.next_attempt_at,
+                        ChannelOutboxMessage.created_at,
+                        ChannelOutboxMessage.id,
+                    )
+                    .limit(20)
+                )
+            )
+            for candidate_id in candidates:
+                token = uuid4()
+                lease = now + timedelta(seconds=self.lease_seconds)
+                changed = self.db.execute(
+                    update(ChannelOutboxMessage)
+                    .where(ChannelOutboxMessage.id == candidate_id, due)
+                    .values(
+                        status="sending",
+                        claim_owner=owner,
+                        claim_token=token,
+                        lease_expires_at=lease,
+                        next_attempt_at=None,
+                        attempt_count=ChannelOutboxMessage.attempt_count + 1,
+                        updated_at=now,
+                    )
+                )
+                if changed.rowcount != 1:
+                    continue
+                stored = self.db.scalar(
+                    select(ChannelOutboxMessage)
+                    .where(ChannelOutboxMessage.id == candidate_id)
+                    .execution_options(populate_existing=True)
+                )
+                if stored is None:
+                    raise RuntimeError("Claimed outbox message disappeared")
+                return OutboxClaim(
+                    outbox_id=stored.id,
+                    connector_id=stored.connector_id,
+                    identity_id=stored.identity_id,
+                    message_kind=stored.message_kind,
+                    dedupe_key=stored.dedupe_key,
+                    payload_summary=stored.payload_summary,
+                    task_id=stored.task_id,
+                    claim_owner=owner,
+                    claim_token=token,
+                    attempt_count=stored.attempt_count,
+                    lease_expires_at=lease,
+                )
+            return None
+
+    def _lock_claim(
+        self,
+        outbox_id: UUID,
+        *,
+        owner: str,
+        claim_token: UUID,
+    ) -> ChannelOutboxMessage | None:
+        owner = _validate_owner(owner)
+        changed = self.db.execute(
+            update(ChannelOutboxMessage)
+            .where(
+                ChannelOutboxMessage.id == outbox_id,
+                ChannelOutboxMessage.status == "sending",
+                ChannelOutboxMessage.claim_owner == owner,
+                ChannelOutboxMessage.claim_token == claim_token,
+            )
+            .values(updated_at=ChannelOutboxMessage.updated_at)
+            .execution_options(synchronize_session=False)
+        )
+        if changed.rowcount != 1:
+            return None
+        record = self.db.scalar(
+            select(ChannelOutboxMessage)
+            .where(ChannelOutboxMessage.id == outbox_id)
+            .execution_options(populate_existing=True)
+        )
+        if (
+            record is None
+            or record.status != "sending"
+            or record.claim_owner != owner
+            or record.claim_token != claim_token
+        ):
+            return None
+        return record
+
+    def mark_sent(
+        self,
+        outbox_id: UUID,
+        *,
+        owner: str,
+        claim_token: UUID,
+        platform_request_id: str | None = None,
+    ) -> bool:
+        if platform_request_id is not None and (
+            not isinstance(platform_request_id, str)
+            or len(platform_request_id) > 255
+            or any(ord(character) < 32 for character in platform_request_id)
+        ):
+            raise ValueError("Invalid platform request ID")
+        with transaction(self.db):
+            record = self._lock_claim(
+                outbox_id,
+                owner=owner,
+                claim_token=claim_token,
+            )
+            if record is None:
+                return False
+            now = self._now()
+            changed = self.db.execute(
+                update(ChannelOutboxMessage)
+                .where(
+                    ChannelOutboxMessage.id == outbox_id,
+                    ChannelOutboxMessage.status == "sending",
+                    ChannelOutboxMessage.claim_owner == owner,
+                    ChannelOutboxMessage.claim_token == claim_token,
+                )
+                .values(
+                    status="sent",
+                    claim_owner=None,
+                    claim_token=None,
+                    lease_expires_at=None,
+                    next_attempt_at=None,
+                    last_error_code=None,
+                    platform_request_id=platform_request_id,
+                    sent_at=now,
+                    updated_at=now,
+                )
+            )
+            if changed.rowcount != 1:
+                raise RuntimeError("Locked outbox claim changed unexpectedly")
+            return True
+
+    def schedule_retry(
+        self,
+        outbox_id: UUID,
+        *,
+        owner: str,
+        claim_token: UUID,
+        error_code: str,
+    ) -> bool:
+        error_code = _validate_error_code(error_code, RETRYABLE_OUTBOX_ERROR_CODES)
+        with transaction(self.db):
+            record = self._lock_claim(
+                outbox_id,
+                owner=owner,
+                claim_token=claim_token,
+            )
+            if record is None:
+                return False
+            now = self._now()
+            exhausted = record.attempt_count >= self.max_attempts
+            if exhausted:
+                values = {
+                    "status": "failed",
+                    "claim_owner": None,
+                    "claim_token": None,
+                    "lease_expires_at": None,
+                    "next_attempt_at": None,
+                    "last_error_code": "retry_attempts_exhausted",
+                    "updated_at": now,
+                }
+            else:
+                delay = min(
+                    self.retry_max_seconds,
+                    self.retry_base_seconds * (2 ** max(0, record.attempt_count - 1)),
+                )
+                values = {
+                    "status": "pending",
+                    "claim_owner": None,
+                    "claim_token": None,
+                    "lease_expires_at": None,
+                    "next_attempt_at": now + timedelta(seconds=delay),
+                    "last_error_code": error_code,
+                    "updated_at": now,
+                }
+            changed = self.db.execute(
+                update(ChannelOutboxMessage)
+                .where(
+                    ChannelOutboxMessage.id == outbox_id,
+                    ChannelOutboxMessage.status == "sending",
+                    ChannelOutboxMessage.claim_owner == owner,
+                    ChannelOutboxMessage.claim_token == claim_token,
+                )
+                .values(**values)
+            )
+            if changed.rowcount != 1:
+                raise RuntimeError("Locked outbox claim changed unexpectedly")
+            return True
+
+    def mark_failed(
+        self,
+        outbox_id: UUID,
+        *,
+        owner: str,
+        claim_token: UUID,
+        error_code: str,
+    ) -> bool:
+        error_code = _validate_error_code(error_code, PERMANENT_OUTBOX_ERROR_CODES)
+        with transaction(self.db):
+            record = self._lock_claim(
+                outbox_id,
+                owner=owner,
+                claim_token=claim_token,
+            )
+            if record is None:
+                return False
+            now = self._now()
+            changed = self.db.execute(
+                update(ChannelOutboxMessage)
+                .where(
+                    ChannelOutboxMessage.id == outbox_id,
+                    ChannelOutboxMessage.status == "sending",
+                    ChannelOutboxMessage.claim_owner == owner,
+                    ChannelOutboxMessage.claim_token == claim_token,
+                )
+                .values(
+                    status="failed",
+                    claim_owner=None,
+                    claim_token=None,
+                    lease_expires_at=None,
+                    next_attempt_at=None,
+                    last_error_code=error_code,
+                    updated_at=now,
+                )
+            )
+            if changed.rowcount != 1:
+                raise RuntimeError("Locked outbox claim changed unexpectedly")
+            return True
