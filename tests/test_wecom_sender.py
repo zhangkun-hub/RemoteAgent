@@ -35,6 +35,35 @@ class FakeWeComClient:
         return self.response
 
 
+class GatedWeComClient:
+    def __init__(self, *, timeout_after=None):
+        self.connected = True
+        self.calls = []
+        self.active = 0
+        self.max_active = 0
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+        self.timeout_after = timeout_after
+
+    @property
+    def is_connected(self):
+        return self.connected
+
+    async def send_message(self, chatid, body):
+        self.calls.append((chatid, body))
+        self.active += 1
+        self.max_active = max(self.max_active, self.active)
+        self.entered.set()
+        try:
+            if self.timeout_after is not None:
+                await asyncio.sleep(self.timeout_after)
+            else:
+                await self.release.wait()
+            return {"headers": {"req_id": f"req-{len(self.calls)}"}, "errcode": 0}
+        finally:
+            self.active -= 1
+
+
 def test_sender_uses_public_method_fixed_markdown_and_returns_req_id():
     client = FakeWeComClient(
         response={
@@ -80,41 +109,47 @@ def test_nonzero_ack_is_unknown_permanent_without_raw_platform_text(capsys):
 
 
 def test_sdk_timeout_and_outer_timeout_mark_transport_for_reset():
-    sdk_timeout_client = FakeWeComClient(exception=TimeoutError())
-    sdk_sender = WeComSdkSender(sdk_timeout_client)
-    with pytest.raises(SenderError) as sdk_error:
-        asyncio.run(sdk_sender.send_markdown("user", "safe"))
-    assert sdk_error.value.error_code == "request_timeout"
-    assert sdk_error.value.retryable is True
-    assert sdk_sender.requires_reset is True
+    async def scenario():
+        sdk_timeout_client = FakeWeComClient(exception=TimeoutError())
+        sdk_sender = WeComSdkSender(sdk_timeout_client)
+        with pytest.raises(SenderError) as sdk_error:
+            await sdk_sender.send_markdown("user", "safe")
+        assert sdk_error.value.error_code == "request_timeout"
+        assert sdk_error.value.retryable is True
+        assert sdk_sender.requires_reset is True
 
-    with pytest.raises(SenderError) as reused:
-        asyncio.run(sdk_sender.send_markdown("user", "safe"))
-    assert reused.value.error_code == "network_unavailable"
-    assert len(sdk_timeout_client.calls) == 1
+        with pytest.raises(SenderError) as reused:
+            await sdk_sender.send_markdown("user", "safe")
+        assert reused.value.error_code == "network_unavailable"
+        assert len(sdk_timeout_client.calls) == 1
 
-    slow_client = FakeWeComClient(
-        response={"headers": {"req_id": "never"}, "errcode": 0},
-        delay=0.2,
-    )
-    slow_sender = WeComSdkSender(slow_client, hard_timeout_seconds=0.01)
-    with pytest.raises(SenderError) as timeout:
-        asyncio.run(slow_sender.send_markdown("user", "safe"))
-    assert timeout.value.error_code == "request_timeout"
-    assert timeout.value.retryable is True
-    assert slow_sender.requires_reset is True
+        slow_client = FakeWeComClient(
+            response={"headers": {"req_id": "never"}, "errcode": 0},
+            delay=0.2,
+        )
+        slow_sender = WeComSdkSender(slow_client, hard_timeout_seconds=0.01)
+        with pytest.raises(SenderError) as timeout:
+            await slow_sender.send_markdown("user", "safe")
+        assert timeout.value.error_code == "request_timeout"
+        assert timeout.value.retryable is True
+        assert slow_sender.requires_reset is True
+
+    asyncio.run(scenario())
 
 
 def test_disconnected_client_is_not_called_and_transport_is_unusable():
-    client = FakeWeComClient(connected=False)
-    sender = WeComSdkSender(client)
-    for _ in range(2):
-        with pytest.raises(SenderError) as error:
-            asyncio.run(sender.send_markdown("user", "safe"))
-        assert error.value.error_code == "network_unavailable"
-        assert error.value.retryable is True
-    assert client.calls == []
-    assert sender.requires_reset is True
+    async def scenario():
+        client = FakeWeComClient(connected=False)
+        sender = WeComSdkSender(client)
+        for _ in range(2):
+            with pytest.raises(SenderError) as error:
+                await sender.send_markdown("user", "safe")
+            assert error.value.error_code == "network_unavailable"
+            assert error.value.retryable is True
+        assert client.calls == []
+        assert sender.requires_reset is True
+
+    asyncio.run(scenario())
 
 
 def test_message_length_is_checked_in_utf8_bytes_without_truncation():
@@ -156,3 +191,99 @@ def test_cancellation_propagates_and_marks_transport_for_reset():
         assert sender.requires_reset is True
 
     asyncio.run(scenario())
+
+
+def test_concurrent_send_calls_are_serialized_by_sender_lock():
+    async def scenario():
+        client = GatedWeComClient()
+        sender = WeComSdkSender(client, hard_timeout_seconds=1)
+        first = asyncio.create_task(sender.send_markdown("user", "first"))
+        await client.entered.wait()
+        second = asyncio.create_task(sender.send_markdown("user", "second"))
+        await asyncio.sleep(0)
+        assert len(client.calls) == 1
+        assert client.max_active == 1
+        client.release.set()
+        receipts = await asyncio.gather(first, second)
+        assert [item.platform_request_id for item in receipts] == ["req-1", "req-2"]
+        assert len(client.calls) == 2
+        assert client.max_active == 1
+
+    asyncio.run(scenario())
+
+
+def test_waiting_sender_does_not_call_client_after_first_timeout():
+    async def scenario():
+        client = GatedWeComClient()
+        sender = WeComSdkSender(client, hard_timeout_seconds=0.02)
+        first = asyncio.create_task(sender.send_markdown("user", "first"))
+        await client.entered.wait()
+        second = asyncio.create_task(sender.send_markdown("user", "second"))
+        with pytest.raises(SenderError) as first_error:
+            await first
+        assert first_error.value.error_code == "request_timeout"
+        with pytest.raises(SenderError) as second_error:
+            await second
+        assert second_error.value.error_code == "network_unavailable"
+        assert len(client.calls) == 1
+        assert sender.requires_reset is True
+
+    asyncio.run(scenario())
+
+
+def test_cancel_releases_lock_and_waiting_call_observes_reset():
+    async def scenario():
+        client = GatedWeComClient()
+        sender = WeComSdkSender(client, hard_timeout_seconds=20)
+        first = asyncio.create_task(sender.send_markdown("user", "first"))
+        await client.entered.wait()
+        second = asyncio.create_task(sender.send_markdown("user", "second"))
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        with pytest.raises(SenderError) as second_error:
+            await asyncio.wait_for(second, timeout=1)
+        assert second_error.value.error_code == "network_unavailable"
+        assert len(client.calls) == 1
+        assert sender.requires_reset is True
+
+    asyncio.run(scenario())
+
+
+def test_cancelling_lock_waiter_does_not_reset_or_disrupt_holder():
+    async def scenario():
+        client = GatedWeComClient()
+        sender = WeComSdkSender(client, hard_timeout_seconds=20)
+        holder = asyncio.create_task(sender.send_markdown("user", "first"))
+        await client.entered.wait()
+        waiter = asyncio.create_task(sender.send_markdown("user", "second"))
+        await asyncio.sleep(0)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+
+        assert sender.requires_reset is False
+        assert len(client.calls) == 1
+        assert holder.done() is False
+
+        client.release.set()
+        receipt = await holder
+        assert receipt.success is True
+        assert len(client.calls) == 1
+
+        follow_up = await sender.send_markdown("user", "third")
+        assert follow_up.success is True
+        assert len(client.calls) == 2
+        assert client.max_active == 1
+        assert sender.requires_reset is False
+
+    asyncio.run(scenario())
+
+
+def test_sender_rejects_sharing_across_event_loops():
+    client = FakeWeComClient(response={"headers": {}, "errcode": 0})
+    sender = WeComSdkSender(client)
+    asyncio.run(sender.send_markdown("user", "one"))
+    with pytest.raises(RuntimeError, match="event loops"):
+        asyncio.run(sender.send_markdown("user", "two"))
+    assert len(client.calls) == 1

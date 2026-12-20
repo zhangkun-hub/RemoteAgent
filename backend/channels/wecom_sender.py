@@ -41,6 +41,8 @@ class WeComSdkSender:
         self._client = client
         self._hard_timeout_seconds = float(hard_timeout_seconds)
         self._requires_reset = False
+        self._send_lock = asyncio.Lock()
+        self._event_loop: asyncio.AbstractEventLoop | None = None
 
     @property
     def requires_reset(self) -> bool:
@@ -53,7 +55,6 @@ class WeComSdkSender:
         try:
             return bool(self._client.is_connected)
         except Exception:
-            self._requires_reset = True
             return False
 
     @staticmethod
@@ -72,37 +73,48 @@ class WeComSdkSender:
 
     async def send_markdown(self, userid: str, safe_text: str) -> SendReceipt:
         self._validate_message(userid, safe_text)
-        if self._requires_reset:
-            raise SenderError("network_unavailable", retryable=True)
-        if not self.is_connected:
-            self._requires_reset = True
-            raise SenderError("network_unavailable", retryable=True)
+        running_loop = asyncio.get_running_loop()
+        if self._event_loop is None:
+            self._event_loop = running_loop
+        elif self._event_loop is not running_loop:
+            raise RuntimeError("WeComSdkSender cannot be shared across event loops")
 
-        body = {
-            "msgtype": "markdown",
-            "markdown": {"content": safe_text},
-        }
-        try:
-            frame = await asyncio.wait_for(
-                self._client.send_message(userid, body),
-                timeout=self._hard_timeout_seconds,
-            )
-        except asyncio.CancelledError:
-            self._requires_reset = True
-            raise
-        except TimeoutError:
-            self._requires_reset = True
-            raise SenderError("request_timeout", retryable=True) from None
-        except Exception:
-            # SDK exceptions contain untyped platform text. Do not inspect or
-            # retain them; the send outcome may be ambiguous.
-            self._requires_reset = True
-            raise SenderError("unknown_platform_error", retryable=False) from None
+        async with self._send_lock:
+            if self._requires_reset:
+                raise SenderError("network_unavailable", retryable=True)
+            try:
+                connected = bool(self._client.is_connected)
+            except Exception:
+                connected = False
+            if not connected:
+                self._requires_reset = True
+                raise SenderError("network_unavailable", retryable=True)
 
-        if not isinstance(frame, Mapping) or frame.get("errcode") != 0:
-            raise SenderError("unknown_platform_error", retryable=False)
-        headers = frame.get("headers")
-        request_id = None
-        if isinstance(headers, Mapping):
-            request_id = _valid_request_id(headers.get("req_id"))
-        return SendReceipt(success=True, platform_request_id=request_id)
+            body = {
+                "msgtype": "markdown",
+                "markdown": {"content": safe_text},
+            }
+            try:
+                frame = await asyncio.wait_for(
+                    self._client.send_message(userid, body),
+                    timeout=self._hard_timeout_seconds,
+                )
+            except asyncio.CancelledError:
+                self._requires_reset = True
+                raise
+            except TimeoutError:
+                self._requires_reset = True
+                raise SenderError("request_timeout", retryable=True) from None
+            except Exception:
+                # SDK exceptions contain untyped platform text. Do not inspect
+                # or retain them; the send outcome may be ambiguous.
+                self._requires_reset = True
+                raise SenderError("unknown_platform_error", retryable=False) from None
+
+            if not isinstance(frame, Mapping) or frame.get("errcode") != 0:
+                raise SenderError("unknown_platform_error", retryable=False)
+            headers = frame.get("headers")
+            request_id = None
+            if isinstance(headers, Mapping):
+                request_id = _valid_request_id(headers.get("req_id"))
+            return SendReceipt(success=True, platform_request_id=request_id)
