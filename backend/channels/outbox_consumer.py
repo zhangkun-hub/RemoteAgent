@@ -135,6 +135,23 @@ class ChannelOutboxConsumer:
         if not task.cancelled():
             task.exception()
 
+    async def wait_for_database_idle(self) -> None:
+        task = self._database_task
+        if task is None:
+            return
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # Either this waiter or the task was cancelled. Retain the task
+            # reference; a later operation checks done state before reuse.
+            raise
+        except BaseException:
+            if self._database_task is task and task.done():
+                self._database_task = None
+            raise
+        if self._database_task is task and task.done():
+            self._database_task = None
+
     async def _database_operation(
         self,
         operation: Callable[..., Any],

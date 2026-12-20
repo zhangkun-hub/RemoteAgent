@@ -699,3 +699,224 @@ def test_cancelled_claim_thread_cannot_duplicate_claim_before_lease_expiry(
     takeover_result = asyncio.run(takeover.run_once())
     assert takeover_result.outcome == "sent"
     assert len(takeover_sender.calls) == 1
+
+
+def test_wait_for_database_idle_waits_for_cancelled_claim_thread(
+    engine,
+    db,
+    user,
+    project,
+    remote_session,
+    monkeypatch,
+):
+    ids = _setup(db, user, project, remote_session)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    consumer = ChannelOutboxConsumer(
+        factory,
+        FakeSender(),
+        connector_id=ids["connector_id"],
+        claim_owner="drain-normal",
+        clock=lambda: NOW,
+    )
+    entered = threading.Event()
+    release = threading.Event()
+    original = consumer._claim
+
+    def blocked_claim():
+        entered.set()
+        assert release.wait(timeout=2.0)
+        return original()
+
+    monkeypatch.setattr(consumer, "_claim", blocked_claim)
+
+    async def scenario():
+        run = asyncio.create_task(consumer.run_once())
+        assert await asyncio.wait_for(
+            asyncio.to_thread(entered.wait, 1.0),
+            timeout=0.5,
+        )
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(run, timeout=0.5)
+
+        wait_task = asyncio.create_task(consumer.wait_for_database_idle())
+        await asyncio.sleep(0)
+        assert wait_task.done() is False
+        release.set()
+        await asyncio.wait_for(wait_task, timeout=1.0)
+        assert consumer._database_task is None
+
+    asyncio.run(scenario())
+
+
+def test_cancelled_drain_waiter_does_not_claim_thread_stopped(
+    engine,
+    db,
+    user,
+    project,
+    remote_session,
+    monkeypatch,
+):
+    ids = _setup(db, user, project, remote_session)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    consumer = ChannelOutboxConsumer(
+        factory,
+        FakeSender(),
+        connector_id=ids["connector_id"],
+        claim_owner="drain-cancel",
+        clock=lambda: NOW,
+    )
+    entered = threading.Event()
+    release = threading.Event()
+    completed = threading.Event()
+    original = consumer._claim
+
+    def blocked_claim():
+        entered.set()
+        try:
+            assert release.wait(timeout=2.0)
+            return original()
+        finally:
+            completed.set()
+
+    monkeypatch.setattr(consumer, "_claim", blocked_claim)
+
+    async def scenario():
+        run = asyncio.create_task(consumer.run_once())
+        assert await asyncio.wait_for(
+            asyncio.to_thread(entered.wait, 1.0),
+            timeout=0.5,
+        )
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(run, timeout=0.5)
+
+        waiter = asyncio.create_task(consumer.wait_for_database_idle())
+        await asyncio.sleep(0)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(waiter, timeout=0.5)
+        assert completed.is_set() is False
+        assert consumer._database_task is not None
+        assert consumer._database_task.done() is False
+
+        release.set()
+        assert await asyncio.wait_for(
+            asyncio.to_thread(completed.wait, 1.0),
+            timeout=1.0,
+        )
+        await asyncio.wait_for(
+            consumer.wait_for_database_idle(),
+            timeout=1.0,
+        )
+        assert consumer._database_task is None
+
+    asyncio.run(scenario())
+
+
+def test_wait_for_database_idle_propagates_database_task_exception(
+    engine,
+    db,
+    user,
+    project,
+    remote_session,
+    monkeypatch,
+):
+    ids = _setup(db, user, project, remote_session)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    consumer = ChannelOutboxConsumer(
+        factory,
+        FakeSender(),
+        connector_id=ids["connector_id"],
+        claim_owner="drain-error",
+        clock=lambda: NOW,
+    )
+    entered = threading.Event()
+    release = threading.Event()
+
+    def failing_claim():
+        entered.set()
+        assert release.wait(timeout=2.0)
+        raise DomainError(409, "database is busy")
+
+    monkeypatch.setattr(consumer, "_claim", failing_claim)
+
+    async def scenario():
+        run = asyncio.create_task(consumer.run_once())
+        assert await asyncio.wait_for(
+            asyncio.to_thread(entered.wait, 1.0),
+            timeout=0.5,
+        )
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(run, timeout=0.5)
+
+        waiter = asyncio.create_task(consumer.wait_for_database_idle())
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(DomainError) as error:
+            await asyncio.wait_for(waiter, timeout=1.0)
+        assert error.value.status_code == 409
+        assert consumer._database_task is None
+
+    asyncio.run(scenario())
+
+
+def test_wait_for_database_idle_handles_completion_cancel_boundary(
+    engine,
+    db,
+    user,
+    project,
+    remote_session,
+    monkeypatch,
+):
+    ids = _setup(db, user, project, remote_session)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    consumer = ChannelOutboxConsumer(
+        factory,
+        FakeSender(),
+        connector_id=ids["connector_id"],
+        claim_owner="drain-race",
+        clock=lambda: NOW,
+    )
+    entered = threading.Event()
+    release = threading.Event()
+    completed = threading.Event()
+    original = consumer._claim
+
+    def blocked_claim():
+        entered.set()
+        try:
+            assert release.wait(timeout=2.0)
+            return original()
+        finally:
+            completed.set()
+
+    monkeypatch.setattr(consumer, "_claim", blocked_claim)
+
+    async def scenario():
+        run = asyncio.create_task(consumer.run_once())
+        assert await asyncio.wait_for(
+            asyncio.to_thread(entered.wait, 1.0),
+            timeout=0.5,
+        )
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(run, timeout=0.5)
+        release.set()
+        assert await asyncio.wait_for(
+            asyncio.to_thread(completed.wait, 1.0),
+            timeout=1.0,
+        )
+
+        waiter = asyncio.create_task(consumer.wait_for_database_idle())
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        await asyncio.wait_for(
+            consumer.wait_for_database_idle(),
+            timeout=1.0,
+        )
+        assert consumer._database_task is None
+
+    asyncio.run(scenario())
