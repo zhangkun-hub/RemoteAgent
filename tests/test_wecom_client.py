@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import subprocess
 import sys
 import threading
@@ -127,6 +128,7 @@ class FakeClient:
         return self._connected
 
     def on(self, event_name: str, callback) -> None:
+        self._sdk.timeline.append(f"on:{event_name}")
         self.handlers.setdefault(event_name, []).append(callback)
         if self._sdk.on_behavior is not None:
             self._sdk.on_behavior(self, event_name)
@@ -136,6 +138,7 @@ class FakeClient:
             callback(*args)
 
     async def connect(self):
+        self._sdk.timeline.append("connect")
         self.connect_calls += 1
         await self._sdk.connect_behavior(self)
         return self
@@ -157,6 +160,7 @@ class FakeSdk:
         self.options_error: Exception | None = None
         self.initial_connected = False
         self.on_behavior = None
+        self.timeline: list[str] = []
 
     @staticmethod
     async def _connect_success(client: FakeClient) -> None:
@@ -177,6 +181,7 @@ class FakeSdk:
     def make_client(self, options: FakeOptions) -> FakeClient:
         client = FakeClient(self, options)
         self.clients.append(client)
+        self.timeline.append("client_created")
         return client
 
     def loader(self):
@@ -189,6 +194,7 @@ def _factory(
     sdk: FakeSdk,
     *,
     logger_sink=None,
+    client_configure=None,
     auth_timeout_seconds: float = 0.2,
     auth_settle_seconds: float = 0.01,
     cleanup_timeout_seconds: float = 0.08,
@@ -198,6 +204,7 @@ def _factory(
         credential_store=store,
         sdk_loader=sdk.loader,
         logger_sink=logger_sink,
+        client_configure=client_configure,
         auth_timeout_seconds=auth_timeout_seconds,
         auth_settle_seconds=auth_settle_seconds,
         cleanup_timeout_seconds=cleanup_timeout_seconds,
@@ -305,6 +312,129 @@ def test_successful_create_enforces_sdk_options_and_returns_safe_handle(
     assert SECRET_SENTINEL not in "".join(events)
     assert SECRET_SENTINEL not in captured.out
     assert SECRET_SENTINEL not in captured.err
+
+
+def test_client_configure_runs_before_connect_and_captures_pre_return_message(
+    channel_env,
+):
+    sdk = FakeSdk()
+    staged_frames = deque(maxlen=4)
+    observed_events = []
+    hook_clients = []
+    pre_return_frame = {
+        "cmd": "aibot_msg_callback",
+        "body": {"msgid": "pre-return-message"},
+    }
+
+    def configure_client(client):
+        hook_clients.append(client)
+        sdk.timeline.append("configure")
+        client.on("message.text", staged_frames.append)
+        client.on(
+            "authenticated",
+            lambda *_args: observed_events.append("authenticated"),
+        )
+        client.on(
+            "disconnected",
+            lambda *_args: observed_events.append("disconnected"),
+        )
+        client.on(
+            "error",
+            lambda *_args: observed_events.append("error"),
+        )
+        client.on(
+            "reconnecting",
+            lambda *_args: observed_events.append("reconnecting"),
+        )
+
+    async def emit_before_authentication(client):
+        client._connected = True
+        client.emit("reconnecting", 1)
+        client.emit("message.text", pre_return_frame)
+        client.emit("authenticated")
+
+    sdk.connect_behavior = emit_before_authentication
+    factory = _factory(
+        channel_env.session_factory,
+        channel_env.store,
+        sdk,
+        client_configure=configure_client,
+    )
+
+    async def scenario():
+        handle = await factory.create(channel_env.connector_id)
+        assert hook_clients == [handle.client]
+        assert list(staged_frames) == [pre_return_frame]
+        assert observed_events == ["reconnecting", "authenticated"]
+        await factory.close(handle)
+
+    asyncio.run(scenario())
+    client = sdk.clients[0]
+    assert set(client.handlers) >= {
+        "message.text",
+        "authenticated",
+        "disconnected",
+        "error",
+        "reconnecting",
+    }
+    assert sdk.timeline.index("client_created") < sdk.timeline.index(
+        "configure"
+    )
+    assert sdk.timeline.index("configure") < sdk.timeline.index(
+        "on:message.text"
+    )
+    assert sdk.timeline.index("on:message.text") < sdk.timeline.index(
+        "connect"
+    )
+
+
+def test_client_configure_failure_cleans_client_without_secret_leak(
+    channel_env,
+    capfd,
+):
+    sdk = FakeSdk()
+
+    def failing_configure(client):
+        client._connected = True
+        raise RuntimeError(
+            f"raw configure failure with {SECRET_SENTINEL}"
+        )
+
+    factory = _factory(
+        channel_env.session_factory,
+        channel_env.store,
+        sdk,
+        client_configure=failing_configure,
+    )
+
+    async def scenario():
+        with pytest.raises(WeComClientSetupError) as info:
+            await asyncio.wait_for(
+                factory.create(channel_env.connector_id),
+                timeout=0.5,
+            )
+        _assert_setup_error(info, "connection_failed", retryable=True)
+        _assert_secret_not_in_traceback(info.value, SECRET_SENTINEL)
+
+    asyncio.run(scenario())
+    captured = capfd.readouterr()
+    assert len(sdk.clients) == 1
+    assert sdk.clients[0].connect_calls == 0
+    assert sdk.clients[0].disconnect_calls == 1
+    assert sdk.clients[0].is_connected is False
+    assert SECRET_SENTINEL not in captured.out
+    assert SECRET_SENTINEL not in captured.err
+
+
+def test_client_configure_must_be_callable(channel_env):
+    sdk = FakeSdk()
+    with pytest.raises(ValueError, match="client_configure"):
+        _factory(
+            channel_env.session_factory,
+            channel_env.store,
+            sdk,
+            client_configure=object(),
+        )
 
 
 def test_missing_credential_and_configuration_errors_do_not_create_client(

@@ -1,9 +1,11 @@
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+import threading
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import sessionmaker
 
 from backend.channels.outbox_consumer import ChannelOutboxConsumer
@@ -13,9 +15,11 @@ from backend.services.channel_inbox_service import (
     ChannelTaskTemplate,
 )
 from backend.services.channel_outbox_service import ChannelOutboxService
+from backend.services.errors import DomainError
 from backend.services.task_service import TaskService
 from backend.settings import Settings
 from backend.storage.models import (
+    Base,
     ChannelConnector,
     ChannelIdentity,
     ChannelInboundMessage,
@@ -65,6 +69,7 @@ class FakeSender:
         self.delay_event = delay_event
         self.entered_event = entered_event
         self.calls = []
+        self.send_threads = []
 
     @property
     def is_connected(self):
@@ -75,6 +80,7 @@ class FakeSender:
         return self.reset
 
     async def send_markdown(self, userid, safe_text):
+        self.send_threads.append(threading.get_ident())
         self.calls.append((userid, safe_text))
         if self.entered_event is not None:
             self.entered_event.set()
@@ -425,3 +431,271 @@ def test_reset_or_disconnected_transport_does_not_claim(
         outbox = db.get(ChannelOutboxMessage, ids["outbox_id"])
         assert outbox.status == "pending"
         assert outbox.attempt_count == 0
+
+
+class _TrackedSessionContext:
+    def __init__(self, session, owner):
+        self._session = session
+        self._owner = owner
+
+    def __enter__(self):
+        self._owner.events.append(("enter", threading.get_ident()))
+        return self._session.__enter__()
+
+    def __exit__(self, exc_type, exc, traceback):
+        self._owner.events.append(("exit", threading.get_ident()))
+        self._owner.closed += 1
+        return self._session.__exit__(exc_type, exc, traceback)
+
+
+class _TrackingSessionFactory:
+    def __init__(self, factory):
+        self._factory = factory
+        self.events = []
+        self.closed = 0
+
+    def __call__(self):
+        return _TrackedSessionContext(self._factory(), self)
+
+
+def test_all_database_sessions_use_worker_threads_and_network_uses_event_loop(
+    engine,
+    db,
+    user,
+    project,
+    remote_session,
+):
+    ids = _setup(db, user, project, remote_session)
+    tracking = _TrackingSessionFactory(
+        sessionmaker(bind=engine, expire_on_commit=False)
+    )
+    sender = FakeSender()
+    consumer = ChannelOutboxConsumer(
+        tracking,
+        sender,
+        connector_id=ids["connector_id"],
+        claim_owner="thread-check",
+        clock=lambda: NOW,
+    )
+
+    async def scenario():
+        loop_thread = threading.get_ident()
+        result = await asyncio.wait_for(consumer.run_once(), timeout=1.0)
+        return result, loop_thread
+
+    result, loop_thread = asyncio.run(scenario())
+    assert result.outcome == "sent"
+    assert tracking.closed == 3
+    assert len(tracking.events) == 6
+    assert all(
+        event_kind in {"enter", "exit"}
+        for event_kind, _thread_id in tracking.events
+    )
+    for index in range(0, len(tracking.events), 2):
+        assert tracking.events[index][0] == "enter"
+        assert tracking.events[index + 1][0] == "exit"
+        assert tracking.events[index][1] == tracking.events[index + 1][1]
+        assert tracking.events[index][1] != loop_thread
+    assert sender.send_threads == [loop_thread]
+    db.expire_all()
+    assert db.get(ChannelOutboxMessage, ids["outbox_id"]).status == "sent"
+
+
+def _sqlite_engine(path: Path, *, busy_timeout_ms: int):
+    engine = create_engine(
+        f"sqlite:///{path.as_posix()}",
+        connect_args={"check_same_thread": False},
+    )
+
+    @event.listens_for(engine, "connect")
+    def configure(connection, _record):
+        cursor = connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
+        cursor.close()
+
+    return engine
+
+
+def _setup_file_outbox(tmp_path):
+    path = tmp_path / "consumer-busy.db"
+    engine = _sqlite_engine(path, busy_timeout_ms=300)
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    with factory() as db:
+        user = User(
+            username=f"busy-user-{uuid4().hex[:8]}",
+            display_name="Busy User",
+            status="active",
+        )
+        connector = ChannelConnector(
+            channel_type="wecom",
+            enabled=True,
+            bot_id=f"busy-bot-{uuid4()}",
+            secret_target=f"RemoteAgent/Channels/WeCom/{uuid4()}",
+        )
+        db.add_all([user, connector])
+        db.flush()
+        identity = ChannelIdentity(
+            connector_id=connector.id,
+            platform_user_id=f"busy-platform-{uuid4().hex[:8]}",
+            user_id=user.id,
+        )
+        db.add(identity)
+        db.flush()
+        inbound = ChannelInboundMessage(
+            connector_id=connector.id,
+            identity_id=identity.id,
+            platform_message_id=f"busy-message-{uuid4()}",
+            command_status="rejected",
+            result_code="invalid_command",
+        )
+        db.add(inbound)
+        db.flush()
+        outbox = ChannelOutboxMessage(
+            connector_id=connector.id,
+            identity_id=identity.id,
+            message_kind="inbound_command_rejected",
+            dedupe_key=f"inbound-response:{inbound.id}",
+            source_inbound_message_id=inbound.id,
+            payload_summary="无法处理该命令。",
+        )
+        db.add(outbox)
+        db.commit()
+        ids = {
+            "connector_id": connector.id,
+            "outbox_id": outbox.id,
+        }
+    return path, engine, factory, ids
+
+
+def test_sqlite_busy_waits_in_worker_without_blocking_event_loop(tmp_path):
+    path, engine, factory, ids = _setup_file_outbox(tmp_path)
+    blocker = _sqlite_engine(path, busy_timeout_ms=50)
+    sender = FakeSender()
+    consumer = ChannelOutboxConsumer(
+        factory,
+        sender,
+        connector_id=ids["connector_id"],
+        claim_owner="busy-consumer",
+        clock=lambda: NOW,
+    )
+    try:
+        with blocker.connect() as connection:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            try:
+                async def scenario():
+                    claim_task = asyncio.create_task(consumer.run_once())
+                    await asyncio.sleep(0)
+                    ticker = await asyncio.wait_for(
+                        asyncio.sleep(0.05, result="event-loop-alive"),
+                        timeout=0.1,
+                    )
+                    assert ticker == "event-loop-alive"
+                    assert claim_task.done() is False
+                    with pytest.raises(DomainError) as error:
+                        await asyncio.wait_for(claim_task, timeout=1.0)
+                    assert error.value.status_code == 409
+
+                asyncio.run(scenario())
+            finally:
+                connection.rollback()
+        with factory() as db:
+            outbox = db.get(ChannelOutboxMessage, ids["outbox_id"])
+            assert outbox.status == "pending"
+            assert outbox.attempt_count == 0
+            assert outbox.claim_owner is None
+        assert sender.calls == []
+    finally:
+        blocker.dispose()
+        engine.dispose()
+
+
+def test_cancelled_claim_thread_cannot_duplicate_claim_before_lease_expiry(
+    engine,
+    db,
+    user,
+    project,
+    remote_session,
+    monkeypatch,
+):
+    ids = _setup(db, user, project, remote_session)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    first_sender = FakeSender()
+    first = ChannelOutboxConsumer(
+        factory,
+        first_sender,
+        connector_id=ids["connector_id"],
+        claim_owner="cancelled-claim",
+        clock=lambda: NOW,
+    )
+    entered = threading.Event()
+    release = threading.Event()
+    completed = threading.Event()
+    original_claim = first._claim
+
+    def blocked_claim():
+        entered.set()
+        try:
+            assert release.wait(timeout=2.0)
+            return original_claim()
+        finally:
+            completed.set()
+
+    monkeypatch.setattr(first, "_claim", blocked_claim)
+
+    async def scenario():
+        task = asyncio.create_task(first.run_once())
+        assert await asyncio.wait_for(
+            asyncio.to_thread(entered.wait, 1.0),
+            timeout=0.5,
+        )
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=0.5)
+        with pytest.raises(
+            RuntimeError,
+            match="database operation is still in progress",
+        ):
+            await first.run_once()
+        release.set()
+        assert await asyncio.wait_for(
+            asyncio.to_thread(completed.wait, 1.0),
+            timeout=1.0,
+        )
+
+    asyncio.run(scenario())
+    db.expire_all()
+    outbox = db.get(ChannelOutboxMessage, ids["outbox_id"])
+    assert outbox.status == "sending"
+    assert outbox.claim_owner == "cancelled-claim"
+    assert outbox.claim_token is not None
+    assert outbox.attempt_count == 1
+    assert first_sender.calls == []
+
+    assert asyncio.run(first.run_once()).outcome == "idle"
+    assert first_sender.calls == []
+
+    second_sender = FakeSender()
+    second = ChannelOutboxConsumer(
+        factory,
+        second_sender,
+        connector_id=ids["connector_id"],
+        claim_owner="other-consumer",
+        clock=lambda: NOW,
+    )
+    assert asyncio.run(second.run_once()).outcome == "idle"
+    assert second_sender.calls == []
+
+    later = NOW + timedelta(seconds=31)
+    takeover_sender = FakeSender()
+    takeover = ChannelOutboxConsumer(
+        factory,
+        takeover_sender,
+        connector_id=ids["connector_id"],
+        claim_owner="lease-takeover",
+        clock=lambda: later,
+    )
+    takeover_result = asyncio.run(takeover.run_once())
+    assert takeover_result.outcome == "sent"
+    assert len(takeover_sender.calls) == 1

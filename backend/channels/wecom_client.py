@@ -66,6 +66,7 @@ class WeComClientFactory:
         credential_store: CredentialStore | None = None,
         sdk_loader: Callable[[], tuple[type[Any], type[Any]]] | None = None,
         logger_sink: Callable[[str], None] | None = None,
+        client_configure: Callable[[Any], None] | None = None,
         auth_timeout_seconds: float = 10.0,
         auth_settle_seconds: float = 0.02,
         cleanup_timeout_seconds: float = 5.0,
@@ -77,10 +78,13 @@ class WeComClientFactory:
             poll_interval_seconds,
         ) <= 0 or auth_settle_seconds < 0:
             raise ValueError("Invalid WeCom client lifecycle timeout")
+        if client_configure is not None and not callable(client_configure):
+            raise ValueError("client_configure must be callable")
         self._session_factory = session_factory
         self._credential_store = credential_store
         self._sdk_loader = sdk_loader or _default_sdk_loader
         self._logger_sink = logger_sink
+        self._client_configure = client_configure
         self._auth_timeout_seconds = float(auth_timeout_seconds)
         self._auth_settle_seconds = float(auth_settle_seconds)
         self._cleanup_timeout_seconds = float(cleanup_timeout_seconds)
@@ -413,6 +417,8 @@ class WeComClientFactory:
             failure_retryable = False
             cancelled = False
             try:
+                if self._client_configure is not None:
+                    self._client_configure(client)
                 handle = WeComClientHandle(
                     connector_id=config.connector_id,
                     client=client,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -127,6 +128,37 @@ class ChannelOutboxConsumer:
         self.retry_base_seconds = retry_base_seconds
         self.retry_max_seconds = retry_max_seconds
         self.clock = clock
+        self._database_task: asyncio.Task[Any] | None = None
+
+    @staticmethod
+    def _consume_task_exception(task: asyncio.Task[Any]) -> None:
+        if not task.cancelled():
+            task.exception()
+
+    async def _database_operation(
+        self,
+        operation: Callable[..., Any],
+        *args: Any,
+    ) -> Any:
+        previous = self._database_task
+        if previous is not None:
+            if not previous.done():
+                raise RuntimeError(
+                    "Previous outbox database operation is still in progress"
+                )
+            self._database_task = None
+        task = asyncio.create_task(asyncio.to_thread(operation, *args))
+        self._database_task = task
+        task.add_done_callback(self._consume_task_exception)
+        try:
+            result = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # The worker thread may still commit. Retain the task until a later
+            # run_once observes completion; never start a duplicate operation.
+            raise
+        if self._database_task is task:
+            self._database_task = None
+        return result
 
     def _service(self, db: Session) -> ChannelOutboxService:
         return ChannelOutboxService(
@@ -223,18 +255,25 @@ class ChannelOutboxConsumer:
     async def run_once(self) -> ConsumerResult:
         if self.sender.requires_reset or not self.sender.is_connected:
             return ConsumerResult(outcome="transport_unavailable")
-        claim = self._claim()
+        claim = await self._database_operation(self._claim)
         if claim is None:
             return ConsumerResult(outcome="idle")
 
-        delivery, failure_code, stale = self._validate(claim)
+        delivery, failure_code, stale = await self._database_operation(
+            self._validate,
+            claim,
+        )
         if stale:
             return ConsumerResult(
                 outcome="stale_claim",
                 outbox_id=claim.outbox_id,
             )
         if failure_code is not None:
-            updated = self._mark_failed(claim, failure_code)
+            updated = await self._database_operation(
+                self._mark_failed,
+                claim,
+                failure_code,
+            )
             return ConsumerResult(
                 outcome="failed" if updated else "stale_claim",
                 outbox_id=claim.outbox_id,
@@ -250,13 +289,21 @@ class ChannelOutboxConsumer:
             )
         except SenderError as error:
             if error.retryable:
-                updated = self._schedule_retry(claim, error.error_code)
+                updated = await self._database_operation(
+                    self._schedule_retry,
+                    claim,
+                    error.error_code,
+                )
                 return ConsumerResult(
                     outcome="retry_scheduled" if updated else "stale_claim",
                     outbox_id=claim.outbox_id,
                     error_code=error.error_code,
                 )
-            updated = self._mark_failed(claim, error.error_code)
+            updated = await self._database_operation(
+                self._mark_failed,
+                claim,
+                error.error_code,
+            )
             return ConsumerResult(
                 outcome="failed" if updated else "stale_claim",
                 outbox_id=claim.outbox_id,
@@ -264,7 +311,11 @@ class ChannelOutboxConsumer:
             )
         except Exception:
             # Unknown sender/programming failures are terminal and never retried.
-            updated = self._mark_failed(claim, "unknown_platform_error")
+            updated = await self._database_operation(
+                self._mark_failed,
+                claim,
+                "unknown_platform_error",
+            )
             return ConsumerResult(
                 outcome="failed" if updated else "stale_claim",
                 outbox_id=claim.outbox_id,
@@ -272,13 +323,21 @@ class ChannelOutboxConsumer:
             )
 
         if not receipt.success:
-            updated = self._mark_failed(claim, "unknown_platform_error")
+            updated = await self._database_operation(
+                self._mark_failed,
+                claim,
+                "unknown_platform_error",
+            )
             return ConsumerResult(
                 outcome="failed" if updated else "stale_claim",
                 outbox_id=claim.outbox_id,
                 error_code="unknown_platform_error",
             )
-        updated = self._mark_sent(claim, receipt.platform_request_id)
+        updated = await self._database_operation(
+            self._mark_sent,
+            claim,
+            receipt.platform_request_id,
+        )
         return ConsumerResult(
             outcome="sent" if updated else "stale_claim",
             outbox_id=claim.outbox_id,
