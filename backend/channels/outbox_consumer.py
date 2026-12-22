@@ -5,13 +5,15 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal
 from uuid import UUID
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.channels.transport import MessageTransport, SenderError
+from backend.channels.wecom_sender import WECOM_SAFE_MARKDOWN_BYTES
 from backend.services.channel_outbox_service import (
     ChannelOutboxService,
     OutboxClaim,
@@ -20,6 +22,8 @@ from backend.storage.models import (
     ChannelConnector,
     ChannelIdentity,
     ChannelOutboxMessage,
+    ChannelTaskLink,
+    Task,
     User,
 )
 from backend.storage.models.base import utc_now
@@ -31,6 +35,7 @@ class ConsumerResult:
         "idle",
         "sent",
         "retry_scheduled",
+        "delivery_unknown",
         "failed",
         "stale_claim",
         "transport_unavailable",
@@ -66,6 +71,27 @@ _TASK_EVENT_BY_KIND = {
     "task_timed_out": "任务已超时。Task ID: {task_id}",
     "task_interrupted": "任务已中断。Task ID: {task_id}",
 }
+_TASK_STATUS_DESCRIPTIONS = {
+    "pending_approval": "等待 Owner 在现有 Mobile Web/API 审批。",
+    "pending": "任务等待执行。",
+    "queued": "任务已进入执行队列，等待 Worker。",
+    "running": "任务正在执行。",
+    "succeeded": "任务执行成功。",
+    "failed": "任务执行失败。",
+    "cancelled": "任务已取消。",
+    "timed_out": "任务执行超时。",
+    "interrupted": "任务执行中断。",
+}
+_TASK_UNAVAILABLE_MESSAGE = "任务不存在或不可用。"
+_EMPTY_FINAL_ANSWER_MESSAGE = "最终答案为空。"
+_SUCCESS_FALLBACK_MESSAGE = "任务已成功完成。"
+_STORED_TRUNCATION_NOTICE = (
+    "\n\n注意：最终答案在保存时已被截断，当前内容不完整。"
+)
+_CHANNEL_TRUNCATION_NOTICE = (
+    "\n\n企业微信消息因长度限制已截断；"
+    "完整内容请在 Mobile Web 查看任务详情。"
+)
 
 
 class _InvalidMessage(Exception):
@@ -74,7 +100,110 @@ class _InvalidMessage(Exception):
         super().__init__(error_code)
 
 
-def _render_safe_message(claim: OutboxClaim) -> str:
+def _format_task_timestamp(value: datetime | None) -> str:
+    if value is None:
+        return "未记录"
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return value.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def _truncate_utf8(value: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
+    pieces: list[str] = []
+    total = 0
+    for character in value:
+        size = len(character.encode("utf-8"))
+        if total + size > limit:
+            break
+        pieces.append(character)
+        total += size
+    return "".join(pieces)
+
+
+def _bounded_markdown(
+    header: str,
+    body: str,
+    *,
+    stored_truncated: bool = False,
+) -> str:
+    if not isinstance(header, str) or not isinstance(body, str):
+        raise _InvalidMessage("unsupported_message_format")
+    stored_notice = _STORED_TRUNCATION_NOTICE if stored_truncated else ""
+    complete = f"{header}{body}{stored_notice}"
+    if len(complete.encode("utf-8")) <= WECOM_SAFE_MARKDOWN_BYTES:
+        return complete
+
+    suffix = f"{stored_notice}{_CHANNEL_TRUNCATION_NOTICE}"
+    available = (
+        WECOM_SAFE_MARKDOWN_BYTES
+        - len(header.encode("utf-8"))
+        - len(suffix.encode("utf-8"))
+    )
+    if available < 0:
+        raise _InvalidMessage("unsupported_message_format")
+    return f"{header}{_truncate_utf8(body, available)}{suffix}"
+
+
+def _task_result_text(task: Task) -> tuple[str, bool]:
+    if task.final_answer is not None:
+        body = (
+            task.final_answer
+            if task.final_answer != ""
+            else _EMPTY_FINAL_ANSWER_MESSAGE
+        )
+        return body, bool(task.final_answer_truncated)
+    if isinstance(task.result_summary, str) and task.result_summary:
+        return task.result_summary, False
+    return _SUCCESS_FALLBACK_MESSAGE, False
+
+
+def _task_status_message(task: Task) -> str:
+    description = _TASK_STATUS_DESCRIPTIONS.get(
+        task.status,
+        "未知任务状态。",
+    )
+    header = "\n".join(
+        [
+            "**任务状态**",
+            f"Task ID: {task.id}",
+            f"Task Status: {task.status}",
+            f"Project ID: {task.project_id}",
+            f"Session ID: {task.session_id}",
+            f"Created At: {_format_task_timestamp(task.created_at)}",
+            f"Started At: {_format_task_timestamp(task.started_at)}",
+            f"Finished At: {_format_task_timestamp(task.finished_at)}",
+            f"说明：{description}",
+        ]
+    )
+    if task.status == "succeeded":
+        body, stored_truncated = _task_result_text(task)
+        return _bounded_markdown(
+            f"{header}\n\n结果：\n",
+            body,
+            stored_truncated=stored_truncated,
+        )
+    if task.status == "failed":
+        body = (
+            task.error_message
+            or task.result_summary
+            or "任务执行失败。"
+        )
+        return _bounded_markdown(f"{header}\n\n错误摘要：\n", body)
+    return _bounded_markdown(f"{header}\n", "")
+
+
+def _render_task_success(task: Task) -> str:
+    body, stored_truncated = _task_result_text(task)
+    return _bounded_markdown(
+        f"任务已成功完成。\nTask ID: {task.id}\n\n结果：\n",
+        body,
+        stored_truncated=stored_truncated,
+    )
+
+
+def _render_safe_message(claim: OutboxClaim, *, task: Task | None = None) -> str:
     """Regenerate text from fixed templates; never transmit payload directly."""
     kind = claim.message_kind
     payload = claim.payload_summary
@@ -101,7 +230,21 @@ def _render_safe_message(claim: OutboxClaim) -> str:
         expected = _TASK_EVENT_BY_KIND[kind].format(task_id=claim.task_id)
         if payload != expected:
             raise _InvalidMessage("unsupported_message_format")
+        if kind == "task_succeeded":
+            if task is None or task.id != claim.task_id:
+                raise _InvalidMessage("unsupported_message_format")
+            return _render_task_success(task)
         return expected
+    if kind == "inbound_status_response":
+        if claim.task_id is None or payload is not None:
+            raise _InvalidMessage("unsupported_message_format")
+        if task is None or task.id != claim.task_id:
+            raise _InvalidMessage("unsupported_message_format")
+        return _task_status_message(task)
+    if kind == "inbound_task_unavailable":
+        if claim.task_id is not None or payload is not None:
+            raise _InvalidMessage("unsupported_message_format")
+        return _TASK_UNAVAILABLE_MESSAGE
     raise _InvalidMessage("unsupported_message_format")
 
 
@@ -239,8 +382,32 @@ class ChannelOutboxConsumer:
             user = db.get(User, identity.user_id)
             if user is None or user.status != "active":
                 return None, "recipient_inactive", False
+
+            task: Task | None = None
+            if claim.message_kind in {
+                "task_succeeded",
+                "inbound_status_response",
+            }:
+                if claim.task_id is None:
+                    return None, "unsupported_message_format", False
+                task = db.get(Task, claim.task_id)
+                if task is None or task.user_id != identity.user_id:
+                    return None, "unsupported_message_format", False
+                if claim.message_kind == "task_succeeded":
+                    link_id = db.scalar(
+                        select(ChannelTaskLink.id).where(
+                            ChannelTaskLink.task_id == task.id,
+                            ChannelTaskLink.connector_id == connector.id,
+                            ChannelTaskLink.identity_id == identity.id,
+                        )
+                    )
+                    if link_id is None:
+                        return None, "unsupported_message_format", False
+            elif claim.message_kind == "inbound_task_unavailable":
+                if claim.task_id is not None:
+                    return None, "unsupported_message_format", False
             try:
-                safe_text = _render_safe_message(claim)
+                safe_text = _render_safe_message(claim, task=task)
             except _InvalidMessage as error:
                 return None, error.error_code, False
             return _ValidatedDelivery(
@@ -256,6 +423,9 @@ class ChannelOutboxConsumer:
                 claim_token=claim.claim_token,
                 error_code=error_code,
             )
+
+    def _mark_delivery_unknown(self, claim: OutboxClaim) -> bool:
+        return self._mark_failed(claim, "delivery_unknown")
 
     def _mark_sent(self, claim: OutboxClaim, platform_request_id: str | None) -> bool:
         with self.session_factory() as db:
@@ -311,6 +481,18 @@ class ChannelOutboxConsumer:
                 delivery.safe_text,
             )
         except SenderError as error:
+            if error.delivery_unknown:
+                updated = await self._database_operation(
+                    self._mark_delivery_unknown,
+                    claim,
+                )
+                return ConsumerResult(
+                    outcome=(
+                        "delivery_unknown" if updated else "stale_claim"
+                    ),
+                    outbox_id=claim.outbox_id,
+                    error_code="delivery_unknown",
+                )
             if error.retryable:
                 updated = await self._database_operation(
                     self._schedule_retry,

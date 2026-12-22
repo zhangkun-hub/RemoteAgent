@@ -24,7 +24,7 @@ class CommandParseError(ValueError):
 
 
 def parse_command(text: str) -> dict[str, Any]:
-    """Parse exactly '/run <project_uuid> <session_uuid> <template_id>'."""
+    """Parse one strict, fixed-shape channel command."""
     if not isinstance(text, str) or not text:
         raise CommandParseError()
     try:
@@ -36,25 +36,40 @@ def parse_command(text: str) -> dict[str, Any]:
     if text != text.strip() or any(ord(character) < 32 or ord(character) == 127 for character in text):
         raise CommandParseError()
     parts = text.split(" ")
-    if len(parts) != 4 or any(not part for part in parts):
+    if not parts or any(not part for part in parts):
         raise CommandParseError()
-    if parts[0] != "/run":
-        raise CommandParseError()
-
-    project_token, session_token, template_id = parts[1:]
-    if not _UUID_TOKEN.fullmatch(project_token) or not _UUID_TOKEN.fullmatch(session_token):
-        raise CommandParseError()
-    if not _TEMPLATE_ID.fullmatch(template_id):
-        raise CommandParseError()
-    try:
-        project_id = str(UUID(project_token.lower()))
-        session_id = str(UUID(session_token.lower()))
-    except ValueError as exc:
-        raise CommandParseError() from None
-    return {
-        "name": "run",
-        "version": 1,
-        "project_id": project_id,
-        "session_id": session_id,
-        "template_id": template_id,
-    }
+    if parts[0] == "/run":
+        if len(parts) != 4:
+            raise CommandParseError()
+        project_token, session_token, template_id = parts[1:]
+        if (
+            not _UUID_TOKEN.fullmatch(project_token)
+            or not _UUID_TOKEN.fullmatch(session_token)
+            or not _TEMPLATE_ID.fullmatch(template_id)
+        ):
+            raise CommandParseError()
+        try:
+            project_id = str(UUID(project_token.lower()))
+            session_id = str(UUID(session_token.lower()))
+        except ValueError:
+            raise CommandParseError() from None
+        return {
+            "name": "run",
+            "version": 1,
+            "project_id": project_id,
+            "session_id": session_id,
+            "template_id": template_id,
+        }
+    if parts[0] == "/status":
+        if len(parts) != 2 or not _UUID_TOKEN.fullmatch(parts[1]):
+            raise CommandParseError()
+        try:
+            task_id = str(UUID(parts[1].lower()))
+        except ValueError:
+            raise CommandParseError() from None
+        return {
+            "name": "status",
+            "version": 1,
+            "task_id": task_id,
+        }
+    raise CommandParseError()

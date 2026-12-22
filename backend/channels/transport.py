@@ -15,9 +15,16 @@ class SendReceipt:
 class SenderError(Exception):
     """Fixed-code sender failure without retaining the SDK exception."""
 
-    def __init__(self, error_code: str, *, retryable: bool) -> None:
+    def __init__(
+        self,
+        error_code: str,
+        *,
+        retryable: bool,
+        delivery_unknown: bool = False,
+    ) -> None:
         self.error_code = error_code
         self.retryable = retryable
+        self.delivery_unknown = delivery_unknown
         super().__init__(error_code)
 
 

@@ -40,6 +40,17 @@ def test_uuid_hex_case_is_accepted_and_always_canonical_lowercase():
     assert result["session_id"] == session.lower()
 
 
+def test_parse_status_command_returns_exact_inbox_schema():
+    task_id = "ABCDEF01-2345-6789-ABCD-EF0123456789"
+    result = parse_command(f"/status {task_id}")
+    assert result == {
+        "name": "status",
+        "version": 1,
+        "task_id": task_id.lower(),
+    }
+    assert list(result) == ["name", "version", "task_id"]
+
+
 def test_template_limits_follow_inbox_service_policy():
     result = parse_command(_text(template_id="a" + "b" * 127))
     assert len(result["template_id"]) == 128
@@ -66,6 +77,13 @@ def test_template_limits_follow_inbox_service_policy():
         "/run only-one",
         "/run p s",
         "/run p s t extra",
+        "/status",
+        "/status not-a-uuid",
+        "/status "
+        + str(uuid4())
+        + " extra",
+        "/STATUS "
+        + str(uuid4()),
         "/help",
         "/RUN p s t",
         "/shell p s t",

@@ -167,7 +167,9 @@ def test_two_consumers_compete_and_only_one_sends(tmp_path):
         engine.dispose()
 
 
-def test_expired_lease_allows_takeover_and_old_consumer_cannot_overwrite(tmp_path):
+def test_expired_lease_marks_delivery_unknown_without_automatic_takeover(
+    tmp_path,
+):
     _path, engine, factory, ids = _setup(tmp_path)
     clock = Clock()
     try:
@@ -202,15 +204,17 @@ def test_expired_lease_allows_takeover_and_old_consumer_cannot_overwrite(tmp_pat
             return old_result, new_result
 
         old_result, new_result = asyncio.run(scenario())
-        assert new_result.outcome == "sent"
+        assert new_result.outcome == "idle"
         assert old_result.outcome == "stale_claim"
         assert len(old_sender.calls) == 1
-        assert len(new_sender.calls) == 1
+        assert new_sender.calls == []
         with factory() as db:
             outbox = db.get(ChannelOutboxMessage, ids["outbox_id"])
-            assert outbox.status == "sent"
-            assert outbox.platform_request_id == "new-request"
-            assert outbox.attempt_count == 2
+            assert outbox.status == "failed"
+            assert outbox.last_error_code == "delivery_unknown"
+            assert outbox.platform_request_id is None
+            assert outbox.attempt_count == 1
+            assert outbox.claim_owner is None
             assert outbox.claim_token is None
     finally:
         engine.dispose()

@@ -142,7 +142,7 @@ def test_two_independent_sessions_claim_one_outbox(tmp_path):
         engine.dispose()
 
 
-def test_expired_lease_creates_new_token_and_blocks_old_consumer(tmp_path):
+def test_expired_lease_becomes_delivery_unknown_until_manual_retry(tmp_path):
     _path, engine, factory, ids = _setup(tmp_path)
     clock = Clock()
     try:
@@ -161,9 +161,14 @@ def test_expired_lease_creates_new_token_and_blocks_old_consumer(tmp_path):
                 clock=clock,
                 lease_seconds=30,
             ).claim_next(ids["connector_id"], owner="same-owner")
-        assert second is not None
-        assert second.claim_token != first.claim_token
-        assert second.attempt_count == 2
+        assert second is None
+        with factory() as db:
+            unknown = db.get(ChannelOutboxMessage, ids["outbox_id"])
+            assert unknown.status == "failed"
+            assert unknown.last_error_code == "delivery_unknown"
+            assert unknown.claim_owner is None
+            assert unknown.claim_token is None
+            assert unknown.attempt_count == 1
 
         with factory() as db:
             stale = ChannelOutboxService(db, clock=clock).mark_sent(
@@ -175,23 +180,33 @@ def test_expired_lease_creates_new_token_and_blocks_old_consumer(tmp_path):
         assert stale is False
 
         with factory() as db:
-            stored = db.get(ChannelOutboxMessage, ids["outbox_id"])
-            assert stored.status == "sending"
-            assert stored.claim_token == second.claim_token
-            assert stored.sent_at is None
+            retry_service = ChannelOutboxService(
+                db,
+                clock=clock,
+                lease_seconds=30,
+            )
+            assert retry_service.retry_delivery_unknown(ids["outbox_id"]) is True
+            second = retry_service.claim_next(
+                ids["connector_id"],
+                owner="manual-owner",
+            )
+        assert second is not None
+        assert second.claim_token != first.claim_token
+        assert second.attempt_count == 1
 
         with factory() as db:
             assert ChannelOutboxService(db, clock=clock).mark_sent(
                 second.outbox_id,
                 owner=second.claim_owner,
                 claim_token=second.claim_token,
-                platform_request_id="current-request",
+                platform_request_id="manual-request",
             ) is True
         with factory() as db:
             stored = db.get(ChannelOutboxMessage, ids["outbox_id"])
             assert stored.status == "sent"
             assert stored.claim_owner is None
             assert stored.claim_token is None
+            assert stored.platform_request_id == "manual-request"
     finally:
         engine.dispose()
 

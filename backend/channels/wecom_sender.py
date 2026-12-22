@@ -9,7 +9,8 @@ from typing import Any, Protocol
 from backend.channels.transport import SendReceipt, SenderError
 
 
-_MAX_SAFE_MARKDOWN_BYTES = 20_000
+WECOM_SAFE_MARKDOWN_BYTES = 20_000
+_MAX_SAFE_MARKDOWN_BYTES = WECOM_SAFE_MARKDOWN_BYTES
 
 
 class WeComSendClient(Protocol):
@@ -25,6 +26,18 @@ def _valid_request_id(value: object) -> str | None:
     if any(ord(character) < 32 for character in value):
         return None
     return value
+
+
+def _is_explicit_ack_rejection(error: Exception) -> bool:
+    return isinstance(error, RuntimeError) and str(error).startswith(
+        "Reply ack error:"
+    )
+
+
+def _is_connection_not_established(error: Exception) -> bool:
+    return isinstance(error, RuntimeError) and str(error).startswith(
+        "WebSocket not connected"
+    )
 
 
 class WeComSdkSender:
@@ -104,15 +117,51 @@ class WeComSdkSender:
                 raise
             except TimeoutError:
                 self._requires_reset = True
-                raise SenderError("request_timeout", retryable=True) from None
-            except Exception:
-                # SDK exceptions contain untyped platform text. Do not inspect
-                # or retain them; the send outcome may be ambiguous.
+                raise SenderError(
+                    "delivery_unknown",
+                    retryable=False,
+                    delivery_unknown=True,
+                ) from None
+            except Exception as error:
+                explicit_rejection = _is_explicit_ack_rejection(error)
+                not_established = _is_connection_not_established(error)
                 self._requires_reset = True
-                raise SenderError("unknown_platform_error", retryable=False) from None
+                if explicit_rejection:
+                    raise SenderError(
+                        "unknown_platform_error",
+                        retryable=False,
+                    ) from None
+                if not_established:
+                    raise SenderError(
+                        "network_unavailable",
+                        retryable=True,
+                    ) from None
+                raise SenderError(
+                    "delivery_unknown",
+                    retryable=False,
+                    delivery_unknown=True,
+                ) from None
 
-            if not isinstance(frame, Mapping) or frame.get("errcode") != 0:
-                raise SenderError("unknown_platform_error", retryable=False)
+            if not isinstance(frame, Mapping):
+                self._requires_reset = True
+                raise SenderError(
+                    "delivery_unknown",
+                    retryable=False,
+                    delivery_unknown=True,
+                )
+            errcode = frame.get("errcode")
+            if not isinstance(errcode, int) or isinstance(errcode, bool):
+                self._requires_reset = True
+                raise SenderError(
+                    "delivery_unknown",
+                    retryable=False,
+                    delivery_unknown=True,
+                )
+            if errcode != 0:
+                raise SenderError(
+                    "unknown_platform_error",
+                    retryable=False,
+                )
             headers = frame.get("headers")
             request_id = None
             if isinstance(headers, Mapping):

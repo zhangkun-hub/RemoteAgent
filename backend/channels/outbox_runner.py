@@ -24,6 +24,7 @@ class OutboxRunSummary:
     consumed_count: int = 0
     sent_count: int = 0
     retry_scheduled_count: int = 0
+    delivery_unknown_count: int = 0
     failed_count: int = 0
     stale_count: int = 0
     retryable: bool = False
@@ -145,6 +146,13 @@ class OutboxRunner:
                 outcome="processed",
                 consumed_count=consumed,
                 retry_scheduled_count=summary.retry_scheduled_count + 1,
+            )
+        if result.outcome == "delivery_unknown":
+            return replace(
+                summary,
+                outcome="processed",
+                consumed_count=consumed,
+                delivery_unknown_count=summary.delivery_unknown_count + 1,
             )
         if result.outcome == "failed":
             return replace(

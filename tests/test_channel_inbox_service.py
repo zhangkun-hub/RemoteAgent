@@ -17,6 +17,7 @@ from backend.storage.models import (
     ChannelConnector,
     ChannelIdentity,
     ChannelInboundMessage,
+    ChannelOutboxMessage,
     ChannelTaskLink,
     Project,
     SessionRecord,
@@ -49,6 +50,14 @@ def _command(project_id, session_id, template_id="fixed-template"):
         "project_id": str(project_id),
         "session_id": str(session_id),
         "template_id": template_id,
+    }
+
+
+def _status_command(task_id):
+    return {
+        "name": "status",
+        "version": 1,
+        "task_id": str(task_id),
     }
 
 
@@ -143,6 +152,113 @@ def test_record_inbound_persists_canonical_command_and_deduplicates(db, user, pr
     )
     assert next_result.outcome == "created"
     assert _count(db, ChannelInboundMessage) == 2
+
+
+def test_status_command_returns_only_the_bound_users_task(
+    db,
+    user,
+    project,
+    remote_session,
+):
+    connector, identity = _connector_and_identity(db, user)
+    task = Task(
+        user=user,
+        project=project,
+        session=remote_session,
+        task_type="agent_task",
+        description="status task",
+        status="pending_approval",
+        priority=5,
+        policy_decision_required=False,
+    )
+    db.add(task)
+    db.commit()
+    service = _service(db)
+    before_tasks = _count(db, Task)
+    inbound = service.record_inbound(
+        connector.id,
+        identity.platform_user_id,
+        "status-message",
+        _status_command(task.id),
+    )
+
+    result = service.process_task_creation(connector.id, inbound.inbound_id)
+
+    assert result.outcome == "completed"
+    assert result.task_id == task.id
+    assert result.result_code == "status_returned"
+    assert _count(db, Task) == before_tasks
+    assert _count(db, Approval) == 0
+    assert _count(db, ChannelTaskLink) == 0
+    stored = db.get(ChannelInboundMessage, inbound.inbound_id)
+    assert stored.command_status == "completed"
+    assert stored.normalized_command == _status_command(task.id)
+    response = db.scalar(
+        select(ChannelOutboxMessage).where(
+            ChannelOutboxMessage.source_inbound_message_id == inbound.inbound_id
+        )
+    )
+    assert response is not None
+    assert response.message_kind == "inbound_status_response"
+    assert response.task_id == task.id
+    assert response.payload_summary is None
+
+
+def test_status_command_hides_foreign_and_missing_tasks_without_side_effects(
+    db,
+    user,
+    other_user,
+    project,
+    remote_session,
+):
+    connector, identity = _connector_and_identity(db, user)
+    foreign_task = Task(
+        user=other_user,
+        project=project,
+        session=remote_session,
+        task_type="agent_task",
+        description="foreign task",
+        status="succeeded",
+        priority=5,
+        final_answer="foreign private answer",
+        policy_decision_required=False,
+    )
+    db.add(foreign_task)
+    db.commit()
+    service = _service(db)
+    before_tasks = _count(db, Task)
+
+    for message_id, task_id in (
+        ("foreign-status", foreign_task.id),
+        ("missing-status", uuid4()),
+    ):
+        inbound = service.record_inbound(
+            connector.id,
+            identity.platform_user_id,
+            message_id,
+            _status_command(task_id),
+        )
+        result = service.process_task_creation(
+            connector.id,
+            inbound.inbound_id,
+        )
+        assert result.outcome == "completed"
+        assert result.task_id is None
+        assert result.result_code == "task_unavailable"
+        response = db.scalar(
+            select(ChannelOutboxMessage).where(
+                ChannelOutboxMessage.source_inbound_message_id
+                == inbound.inbound_id
+            )
+        )
+        assert response is not None
+        assert response.message_kind == "inbound_task_unavailable"
+        assert response.task_id is None
+        assert response.payload_summary is None
+
+    assert _count(db, Task) == before_tasks
+    assert _count(db, Approval) == 0
+    assert _count(db, ChannelTaskLink) == 0
 
 
 def test_same_message_id_with_different_identity_conflicts_without_returning_data(
@@ -268,6 +384,14 @@ def test_record_inbound_rejects_inactive_or_revoked_identity(
             "template_id": "fixed-template",
             "description": "client supplied prompt",
         },
+        {"name": "status", "version": 1},
+        {"name": "status", "version": 1, "task_id": "not-a-uuid"},
+        {
+            "name": "status",
+            "version": 1,
+            "task_id": str(uuid4()),
+            "description": "client supplied prompt",
+        },
     ],
 )
 def test_record_inbound_rejects_non_whitelisted_command_shape(
@@ -357,6 +481,45 @@ def test_process_task_creation_commits_task_events_approval_and_link(
     assert again.outcome == "not_claimed"
     assert _count(db, Task) == 1
     assert _count(db, ChannelTaskLink) == 1
+
+
+def test_received_recovery_with_existing_task_and_link_reconciles_once(
+    db,
+    user,
+    project,
+    remote_session,
+):
+    connector, identity = _connector_and_identity(db, user)
+    service = _service(db)
+    inbound = service.record_inbound(
+        connector.id,
+        identity.platform_user_id,
+        "existing-linked-task",
+        _command(project.id, remote_session.id),
+    )
+    first = service.process_task_creation(connector.id, inbound.inbound_id)
+    assert first.outcome == "completed"
+    assert first.task_id is not None
+
+    stored = db.get(ChannelInboundMessage, inbound.inbound_id)
+    stored.command_status = "received"
+    stored.result_code = None
+    stored.completed_at = None
+    db.commit()
+
+    recovered = _service(db).process_task_creation(
+        connector.id,
+        inbound.inbound_id,
+    )
+    assert recovered.outcome == "completed"
+    assert recovered.task_id == first.task_id
+    assert recovered.result_code == "already_linked"
+    assert _count(db, Task) == 1
+    assert _count(db, ChannelTaskLink) == 1
+    assert _count(db, ChannelOutboxMessage) == 1
+    stored = db.get(ChannelInboundMessage, inbound.inbound_id)
+    assert stored.command_status == "completed"
+    assert stored.result_code == "already_linked"
 
 
 def test_default_template_is_server_owned_and_still_requires_approval(

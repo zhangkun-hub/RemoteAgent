@@ -23,6 +23,7 @@ from backend.storage.models import (
     ChannelConnector,
     ChannelIdentity,
     ChannelInboundMessage,
+    ChannelOutboxMessage,
     ChannelTaskLink,
     Task,
     User,
@@ -32,9 +33,10 @@ from backend.storage.models.base import utc_now
 
 _PLATFORM_USER_ID = re.compile(r"[A-Za-z0-9_.@-]{1,255}")
 _TEMPLATE_ID = re.compile(r"[a-z0-9][a-z0-9_.-]{0,127}")
-_TASK_COMMAND_KEYS = frozenset(
+_RUN_COMMAND_KEYS = frozenset(
     {"name", "version", "project_id", "session_id", "template_id"}
 )
+_STATUS_COMMAND_KEYS = frozenset({"name", "version", "task_id"})
 _RESPONSE_FAILURE_CODES = frozenset(
     {
         "invalid_command",
@@ -194,31 +196,105 @@ class ChannelInboxService:
     def _normalize_command(normalized_command: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(normalized_command, Mapping):
             raise DomainError(422, "Invalid normalized command")
-        if set(normalized_command) != _TASK_COMMAND_KEYS:
-            raise DomainError(422, "Invalid normalized command fields")
-        if normalized_command["name"] != "run":
-            raise DomainError(422, "Unsupported normalized command")
-        version = normalized_command["version"]
-        if isinstance(version, bool) or not isinstance(version, int) or version != 1:
-            raise DomainError(422, "Unsupported normalized command version")
+        name = normalized_command.get("name")
+        if name == "run":
+            if set(normalized_command) != _RUN_COMMAND_KEYS:
+                raise DomainError(422, "Invalid normalized command fields")
+            version = normalized_command["version"]
+            if isinstance(version, bool) or not isinstance(version, int) or version != 1:
+                raise DomainError(422, "Unsupported normalized command version")
+            canonical: dict[str, Any] = {
+                "name": "run",
+                "version": 1,
+            }
+            for field_name in ("project_id", "session_id"):
+                value = normalized_command[field_name]
+                if not isinstance(value, str):
+                    raise DomainError(422, "Invalid normalized command UUID")
+                try:
+                    canonical[field_name] = str(UUID(value))
+                except ValueError as exc:
+                    raise DomainError(422, "Invalid normalized command UUID") from exc
+            template_id = normalized_command["template_id"]
+            if not isinstance(template_id, str) or not _TEMPLATE_ID.fullmatch(template_id):
+                raise DomainError(422, "Invalid normalized command template")
+            canonical["template_id"] = template_id
+            return canonical
 
-        canonical: dict[str, Any] = {
-            "name": "run",
-            "version": 1,
-        }
-        for field_name in ("project_id", "session_id"):
-            value = normalized_command[field_name]
-            if not isinstance(value, str):
+        if name == "status":
+            if set(normalized_command) != _STATUS_COMMAND_KEYS:
+                raise DomainError(422, "Invalid normalized command fields")
+            version = normalized_command["version"]
+            if isinstance(version, bool) or not isinstance(version, int) or version != 1:
+                raise DomainError(422, "Unsupported normalized command version")
+            task_id = normalized_command["task_id"]
+            if not isinstance(task_id, str):
                 raise DomainError(422, "Invalid normalized command UUID")
             try:
-                canonical[field_name] = str(UUID(value))
+                canonical_task_id = str(UUID(task_id))
             except ValueError as exc:
                 raise DomainError(422, "Invalid normalized command UUID") from exc
-        template_id = normalized_command["template_id"]
-        if not isinstance(template_id, str) or not _TEMPLATE_ID.fullmatch(template_id):
-            raise DomainError(422, "Invalid normalized command template")
-        canonical["template_id"] = template_id
-        return canonical
+            return {
+                "name": "status",
+                "version": 1,
+                "task_id": canonical_task_id,
+            }
+
+        raise DomainError(422, "Unsupported normalized command")
+
+    def next_recoverable_inbound_id(
+        self,
+        connector_id: UUID,
+        *,
+        excluded_ids: frozenset[UUID] = frozenset(),
+    ) -> UUID | None:
+        """Return the oldest committed command that still needs processing."""
+        statement = select(ChannelInboundMessage.id).where(
+            ChannelInboundMessage.connector_id == connector_id,
+            ChannelInboundMessage.command_status == "received",
+        )
+        if excluded_ids:
+            statement = statement.where(
+                ChannelInboundMessage.id.not_in(excluded_ids)
+            )
+        return self.db.scalar(
+            statement.order_by(
+                ChannelInboundMessage.created_at.asc(),
+                ChannelInboundMessage.id.asc(),
+            ).limit(1)
+        )
+
+    def _process_status_command(
+        self,
+        inbound: ChannelInboundMessage,
+        user: User,
+        canonical: Mapping[str, Any],
+    ) -> InboundProcessingResult:
+        task_id: UUID | None = None
+        result_code = "task_unavailable"
+        try:
+            task = self.task_service.get(user, UUID(canonical["task_id"]))
+        except DomainError as exc:
+            if exc.status_code not in {403, 404}:
+                raise
+        else:
+            task_id = task.id
+            result_code = "status_returned"
+
+        inbound.command_status = "completed"
+        inbound.result_code = result_code
+        inbound.completed_at = utc_now()
+        self.db.flush()
+        self.outbox_service.enqueue_status_response(
+            inbound.id,
+            task_id=task_id,
+        )
+        return InboundProcessingResult(
+            outcome="completed",
+            inbound_id=inbound.id,
+            task_id=task_id,
+            result_code=result_code,
+        )
 
     def _authorize_ingress(
         self,
@@ -338,6 +414,8 @@ class ChannelInboxService:
             canonical = self._normalize_command(normalized_command)  # type: ignore[arg-type]
         except DomainError as exc:
             raise _InboundRejected("invalid_command") from exc
+        if canonical["name"] != "run":
+            raise _InboundRejected("invalid_command")
         template = self._templates.get(canonical["template_id"])
         if template is None:
             raise _InboundRejected("unknown_template")
@@ -401,6 +479,25 @@ class ChannelInboxService:
         # visible to the same transaction before OutboxService loads it.
         self.db.flush()
         if result.outcome == "completed":
+            if result.task_id is not None and result.result_code == "already_linked":
+                existing_response = self.db.scalar(
+                    select(ChannelOutboxMessage.id).where(
+                        ChannelOutboxMessage.source_inbound_message_id
+                        == inbound.id
+                    )
+                )
+                if existing_response is not None:
+                    return
+                task = self.db.get(Task, result.task_id)
+                if task is not None and task.status not in {
+                    "pending_approval",
+                    "queued",
+                }:
+                    self.outbox_service.enqueue_status_response(
+                        inbound.id,
+                        task_id=task.id,
+                    )
+                    return
             self.outbox_service.enqueue_inbound_response(
                 inbound.id,
                 task_id=result.task_id,
@@ -478,7 +575,28 @@ class ChannelInboxService:
                 return result
 
             try:
-                canonical, template = self._resolve_template(inbound.normalized_command)
+                canonical = self._normalize_command(
+                    inbound.normalized_command  # type: ignore[arg-type]
+                )
+            except DomainError:
+                result = self._finish_rejected(
+                    inbound,
+                    outcome="rejected",
+                    result_code="invalid_command",
+                )
+                self._enqueue_terminal_response(inbound, result)
+                self.db.flush()
+                return result
+
+            if canonical["name"] == "status":
+                return self._process_status_command(
+                    inbound,
+                    user,
+                    canonical,
+                )
+
+            try:
+                canonical, template = self._resolve_template(canonical)
             except _InboundRejected as rejected:
                 result = self._finish_rejected(
                     inbound,

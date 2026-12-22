@@ -11,6 +11,7 @@ from uuid import UUID
 from backend.security.credential_store import CredentialStore, get_credential_store
 from backend.services.auth_service import AuthService
 from backend.services.channel_admin_service import ChannelAdminService
+from backend.services.channel_outbox_service import ChannelOutboxService
 from backend.services.errors import DomainError
 from backend.storage.models import User
 
@@ -115,6 +116,12 @@ def register_channel_commands(subparsers: Any) -> None:
         help="permanently revoke a channel identity",
     )
     revoke_binding.add_argument("identity_id", type=_uuid_argument)
+
+    retry_unknown = actions.add_parser(
+        "retry-delivery-unknown",
+        help="manually requeue one outbox message with ambiguous delivery",
+    )
+    retry_unknown.add_argument("outbox_id", type=_uuid_argument)
 
 
 def _authenticate_admin(
@@ -312,6 +319,16 @@ def _execute(
     if action == "revoke-binding":
         identity = service.revoke_identity(operator, args.identity_id)
         return [f"Identity id={identity.id} revoked=true"]
+    if action == "retry-delivery-unknown":
+        retried = ChannelOutboxService(service.db).retry_delivery_unknown(
+            args.outbox_id
+        )
+        if not retried:
+            raise DomainError(
+                409,
+                "Outbox message is not awaiting delivery_unknown retry",
+            )
+        return [f"Outbox id={args.outbox_id} requeued"]
     raise SystemExit("Unknown channel command")
 
 

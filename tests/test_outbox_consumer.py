@@ -10,6 +10,7 @@ from sqlalchemy.orm import sessionmaker
 
 from backend.channels.outbox_consumer import ChannelOutboxConsumer
 from backend.channels.transport import SendReceipt, SenderError
+from backend.channels.wecom_sender import WeComSdkSender
 from backend.services.channel_inbox_service import (
     ChannelInboxService,
     ChannelTaskTemplate,
@@ -26,6 +27,8 @@ from backend.storage.models import (
     ChannelOutboxMessage,
     Project,
     SessionRecord,
+    Task,
+    TaskEvent,
     User,
 )
 
@@ -157,6 +160,75 @@ def _consume(engine, ids, sender, *, owner="consumer-1", clock=lambda: NOW):
     return consumer, asyncio.run(consumer.run_once())
 
 
+def _mark_initial_response_sent(db, ids):
+    outbox = db.get(ChannelOutboxMessage, ids["outbox_id"])
+    outbox.status = "sent"
+    outbox.sent_at = NOW
+    db.commit()
+
+
+def _enqueue_success_outbox(
+    db,
+    ids,
+    *,
+    final_answer,
+    result_summary,
+    final_answer_truncated=False,
+):
+    _mark_initial_response_sent(db, ids)
+    task = db.get(Task, ids["task_id"])
+    task.status = "succeeded"
+    task.result_summary = result_summary
+    task.final_answer = final_answer
+    task.final_answer_truncated = final_answer_truncated
+    task.finished_at = NOW
+    event = TaskEvent(
+        task_id=task.id,
+        sequence=100,
+        event_type="task.succeeded",
+        created_at=NOW,
+    )
+    db.add(event)
+    db.flush()
+    result = ChannelOutboxService(db).enqueue_task_event_notification(event.id)
+    assert result.outcome == "created"
+    assert result.outbox_id is not None
+    db.commit()
+    return result.outbox_id
+
+
+def _enqueue_status_outbox(db, ids, *, task_id, message_id):
+    _mark_initial_response_sent(db, ids)
+    service = ChannelInboxService(
+        db,
+        task_service=TaskService(db, SETTINGS),
+        templates=TEMPLATES,
+    )
+    inbound = service.record_inbound(
+        ids["connector_id"],
+        ids["platform_user_id"],
+        message_id,
+        {
+            "name": "status",
+            "version": 1,
+            "task_id": str(task_id),
+        },
+    )
+    processed = service.process_task_creation(
+        ids["connector_id"],
+        inbound.inbound_id,
+    )
+    assert processed.outcome == "completed"
+    db.commit()
+    outbox = db.scalar(
+        select(ChannelOutboxMessage).where(
+            ChannelOutboxMessage.source_inbound_message_id == inbound.inbound_id
+        )
+    )
+    assert outbox is not None
+    return outbox.id
+
+
 def test_consumer_sends_safe_text_and_marks_sent(
     engine, db, user, project, remote_session
 ):
@@ -179,6 +251,430 @@ def test_consumer_sends_safe_text_and_marks_sent(
     assert outbox.claim_token is None
     assert outbox.sent_at == NOW
     assert "Consumer test template description" not in sender.calls[0][1]
+
+
+@pytest.mark.parametrize(
+    (
+        "final_answer",
+        "result_summary",
+        "final_answer_truncated",
+        "expected",
+        "forbidden",
+    ),
+    [
+        (
+            "persisted final answer",
+            "compact fallback summary",
+            False,
+            ["persisted final answer"],
+            ["compact fallback summary"],
+        ),
+        (
+            None,
+            "compact fallback summary",
+            False,
+            ["compact fallback summary"],
+            [],
+        ),
+        (
+            "",
+            "must not replace empty final answer",
+            False,
+            ["最终答案为空。"],
+            ["must not replace empty final answer"],
+        ),
+        (
+            "stored answer",
+            "summary",
+            True,
+            ["stored answer", "最终答案在保存时已被截断"],
+            [],
+        ),
+    ],
+)
+def test_success_notification_uses_persisted_final_answer_semantics(
+    engine,
+    db,
+    user,
+    project,
+    remote_session,
+    final_answer,
+    result_summary,
+    final_answer_truncated,
+    expected,
+    forbidden,
+):
+    ids = _setup(db, user, project, remote_session)
+    outbox_id = _enqueue_success_outbox(
+        db,
+        ids,
+        final_answer=final_answer,
+        result_summary=result_summary,
+        final_answer_truncated=final_answer_truncated,
+    )
+    sender = FakeSender()
+    _consumer, result = _consume(engine, ids, sender)
+    assert result.outcome == "sent"
+    assert len(sender.calls) == 1
+    text = sender.calls[0][1]
+    assert f"Task ID: {ids['task_id']}" in text
+    for item in expected:
+        assert item in text
+    for item in forbidden:
+        assert item not in text
+    db.expire_all()
+    outbox = db.get(ChannelOutboxMessage, outbox_id)
+    assert outbox is not None and outbox.status == "sent"
+    if final_answer:
+        assert final_answer not in (outbox.payload_summary or "")
+
+
+@pytest.mark.parametrize(
+    ("event_type", "task_status", "expected"),
+    [
+        ("task.started", "running", "任务已开始运行。Task ID:"),
+        ("task.failed", "failed", "任务执行失败。Task ID:"),
+        ("task.cancelled", "cancelled", "任务已取消。Task ID:"),
+        ("task.timed_out", "timed_out", "任务已超时。Task ID:"),
+        ("task.interrupted", "interrupted", "任务已中断。Task ID:"),
+    ],
+)
+def test_non_success_notifications_keep_fixed_status_semantics(
+    engine,
+    db,
+    user,
+    project,
+    remote_session,
+    event_type,
+    task_status,
+    expected,
+):
+    ids = _setup(db, user, project, remote_session)
+    _mark_initial_response_sent(db, ids)
+    task = db.get(Task, ids["task_id"])
+    task.status = task_status
+    task.final_answer = "must not be sent by non-success notification"
+    event = TaskEvent(
+        task_id=task.id,
+        sequence=100,
+        event_type=event_type,
+        created_at=NOW,
+    )
+    db.add(event)
+    db.flush()
+    created = ChannelOutboxService(db).enqueue_task_event_notification(event.id)
+    assert created.outcome == "created"
+    db.commit()
+
+    sender = FakeSender()
+    _consumer, result = _consume(engine, ids, sender)
+    assert result.outcome == "sent"
+    text = sender.calls[0][1]
+    assert text.startswith(expected)
+    assert str(ids["task_id"]) in text
+    assert "must not be sent by non-success notification" not in text
+
+
+def test_long_unicode_markdown_is_truncated_on_character_boundaries(
+    engine,
+    db,
+    user,
+    project,
+    remote_session,
+):
+    ids = _setup(db, user, project, remote_session)
+    answer = (
+        "# 标题\n"
+        + ("中文🙂abc\n" * 3000)
+        + "```python\nprint('tail')\n```"
+    )
+    outbox_id = _enqueue_success_outbox(
+        db,
+        ids,
+        final_answer=answer,
+        result_summary="summary",
+    )
+    sender = FakeSender()
+    _consumer, result = _consume(engine, ids, sender)
+    assert result.outcome == "sent"
+    sent = sender.calls[0][1]
+    encoded = sent.encode("utf-8")
+    assert len(encoded) <= 20_000
+    assert encoded.decode("utf-8") == sent
+    assert sent.startswith("任务已成功完成。")
+    assert "# 标题" in sent
+    assert "完整内容请在 Mobile Web 查看任务详情" in sent
+    assert answer not in sent
+    db.expire_all()
+    outbox = db.get(ChannelOutboxMessage, outbox_id)
+    assert outbox is not None
+    assert "中文" not in (outbox.payload_summary or "")
+
+
+@pytest.mark.parametrize(
+    ("task_status", "expected"),
+    [
+        ("pending_approval", "等待 Owner 在现有 Mobile Web/API 审批"),
+        ("pending", "任务等待执行"),
+        ("queued", "任务已进入执行队列，等待 Worker"),
+        ("running", "任务正在执行"),
+        ("succeeded", "status final answer"),
+        ("failed", "safe failure summary"),
+        ("cancelled", "任务已取消"),
+        ("timed_out", "任务执行超时"),
+        ("interrupted", "任务执行中断"),
+    ],
+)
+def test_status_query_renders_owner_scoped_task_state(
+    engine,
+    db,
+    user,
+    project,
+    remote_session,
+    task_status,
+    expected,
+):
+    ids = _setup(db, user, project, remote_session)
+    task = db.get(Task, ids["task_id"])
+    task.status = task_status
+    task.started_at = NOW if task_status != "pending_approval" else None
+    task.finished_at = (
+        NOW
+        if task_status
+        in {"succeeded", "failed", "cancelled", "timed_out", "interrupted"}
+        else None
+    )
+    if task_status == "succeeded":
+        task.final_answer = "status final answer"
+        task.final_answer_truncated = True
+    if task_status == "failed":
+        task.error_message = "safe failure summary"
+    db.commit()
+    outbox_id = _enqueue_status_outbox(
+        db,
+        ids,
+        task_id=task.id,
+        message_id=f"status-{task_status}",
+    )
+    sender = FakeSender()
+    _consumer, result = _consume(engine, ids, sender)
+    assert result.outcome == "sent"
+    text = sender.calls[0][1]
+    assert f"Task ID: {ids['task_id']}" in text
+    assert f"Task Status: {task_status}" in text
+    assert f"Project ID: {project.id}" in text
+    assert f"Session ID: {remote_session.id}" in text
+    assert "Created At:" in text
+    assert expected in text
+    if task_status == "succeeded":
+        assert "最终答案在保存时已被截断" in text
+    db.expire_all()
+    outbox = db.get(ChannelOutboxMessage, outbox_id)
+    assert outbox is not None and outbox.status == "sent"
+    assert outbox.payload_summary is None
+
+
+@pytest.mark.parametrize(
+    ("final_answer", "result_summary", "expected", "forbidden"),
+    [
+        (
+            None,
+            "status summary fallback",
+            "status summary fallback",
+            "最终答案为空。",
+        ),
+        (
+            "",
+            "status summary must not replace empty answer",
+            "最终答案为空。",
+            "status summary must not replace empty answer",
+        ),
+    ],
+)
+def test_status_query_success_keeps_null_and_empty_semantics(
+    engine,
+    db,
+    user,
+    project,
+    remote_session,
+    final_answer,
+    result_summary,
+    expected,
+    forbidden,
+):
+    ids = _setup(db, user, project, remote_session)
+    task = db.get(Task, ids["task_id"])
+    task.status = "succeeded"
+    task.final_answer = final_answer
+    task.final_answer_truncated = False
+    task.result_summary = result_summary
+    db.commit()
+    _enqueue_status_outbox(
+        db,
+        ids,
+        task_id=task.id,
+        message_id=f"status-success-{final_answer!r}",
+    )
+    sender = FakeSender()
+    _consumer, result = _consume(engine, ids, sender)
+    assert result.outcome == "sent"
+    text = sender.calls[0][1]
+    assert expected in text
+    assert forbidden not in text
+
+
+def test_status_query_for_missing_or_foreign_task_is_indistinguishable(
+    engine,
+    db,
+    user,
+    other_user,
+    project,
+    remote_session,
+):
+    foreign = Task(
+        user=other_user,
+        project=project,
+        session=remote_session,
+        task_type="agent_task",
+        description="foreign status task",
+        status="succeeded",
+        priority=5,
+        final_answer="foreign task answer",
+        policy_decision_required=False,
+    )
+    db.add(foreign)
+    db.commit()
+
+    texts = []
+    for message_id, task_id in (
+        ("foreign-status", foreign.id),
+        ("missing-status", uuid4()),
+    ):
+        ids = _setup(db, user, project, remote_session)
+        outbox_id = _enqueue_status_outbox(
+            db,
+            ids,
+            task_id=task_id,
+            message_id=message_id,
+        )
+        sender = FakeSender()
+        _consumer, result = _consume(engine, ids, sender)
+        assert result.outcome == "sent"
+        texts.append(sender.calls[0][1])
+        db.expire_all()
+        outbox = db.get(ChannelOutboxMessage, outbox_id)
+        assert outbox is not None
+        assert outbox.message_kind == "inbound_task_unavailable"
+        assert outbox.payload_summary is None
+
+    assert texts == ["任务不存在或不可用。", "任务不存在或不可用。"]
+    assert "foreign" not in "".join(texts)
+
+
+def test_success_notification_retry_keeps_outbox_and_does_not_recreate_task(
+    engine,
+    db,
+    user,
+    project,
+    remote_session,
+):
+    ids = _setup(db, user, project, remote_session)
+    outbox_id = _enqueue_success_outbox(
+        db,
+        ids,
+        final_answer="eventual final answer",
+        result_summary="summary",
+    )
+    first_sender = FakeSender(
+        exception=SenderError("request_timeout", retryable=True)
+    )
+    _consumer, first = _consume(engine, ids, first_sender)
+    assert first.outcome == "retry_scheduled"
+    assert first.outbox_id == outbox_id
+    db.expire_all()
+    assert db.get(Task, ids["task_id"]).id == ids["task_id"]
+    assert db.get(ChannelOutboxMessage, outbox_id).status == "pending"
+
+    second_sender = FakeSender()
+    _consumer, second = _consume(
+        engine,
+        ids,
+        second_sender,
+        owner="consumer-retry",
+        clock=lambda: NOW + timedelta(seconds=31),
+    )
+    assert second.outcome == "sent"
+    assert "eventual final answer" in second_sender.calls[0][1]
+    assert db.get(ChannelOutboxMessage, outbox_id).status == "sent"
+    assert len(list(db.scalars(select(Task)))) == 1
+
+
+def test_wecom_ack_timeout_is_delivery_unknown_and_manual_retry_requeues(
+    engine,
+    db,
+    user,
+    project,
+    remote_session,
+):
+    ids = _setup(db, user, project, remote_session)
+    outbox_id = _enqueue_success_outbox(
+        db,
+        ids,
+        final_answer="answer requiring manual retry",
+        result_summary="summary",
+    )
+
+    class TimeoutClient:
+        is_connected = True
+
+        def __init__(self):
+            self.calls = 0
+
+        async def send_message(self, _userid, _body):
+            self.calls += 1
+            raise TimeoutError("synthetic ack timeout")
+
+    timeout_client = TimeoutClient()
+    sender = WeComSdkSender(timeout_client, hard_timeout_seconds=1.0)
+    _consumer, first = _consume(engine, ids, sender)
+    assert first.outcome == "delivery_unknown"
+    assert first.error_code == "delivery_unknown"
+    assert timeout_client.calls == 1
+    db.expire_all()
+    outbox = db.get(ChannelOutboxMessage, outbox_id)
+    assert outbox is not None
+    assert outbox.status == "failed"
+    assert outbox.last_error_code == "delivery_unknown"
+
+    no_resend_sender = FakeSender()
+    _consumer, second = _consume(
+        engine,
+        ids,
+        no_resend_sender,
+        owner="unknown-not-retried",
+        clock=lambda: NOW + timedelta(days=1),
+    )
+    assert second.outcome == "idle"
+    assert no_resend_sender.calls == []
+
+    with sessionmaker(bind=engine, expire_on_commit=False)() as retry_db:
+        assert ChannelOutboxService(retry_db).retry_delivery_unknown(
+            outbox_id
+        ) is True
+        retry_db.commit()
+    retry_sender = FakeSender()
+    _consumer, retried = _consume(
+        engine,
+        ids,
+        retry_sender,
+        owner="manual-retry",
+    )
+    assert retried.outcome == "sent"
+    assert "answer requiring manual retry" in retry_sender.calls[0][1]
+    db.expire_all()
+    retried_outbox = db.get(ChannelOutboxMessage, outbox_id)
+    assert retried_outbox.status == "sent"
+    assert retried_outbox.last_error_code is None
 
 
 def test_text_outbox_is_rejected_before_legacy_markdown_sender(
@@ -636,7 +1132,7 @@ def test_sqlite_busy_waits_in_worker_without_blocking_event_loop(tmp_path):
         engine.dispose()
 
 
-def test_cancelled_claim_thread_cannot_duplicate_claim_before_lease_expiry(
+def test_cancelled_claim_thread_is_not_auto_resent_after_lease_expiry(
     engine,
     db,
     user,
@@ -722,8 +1218,14 @@ def test_cancelled_claim_thread_cannot_duplicate_claim_before_lease_expiry(
         clock=lambda: later,
     )
     takeover_result = asyncio.run(takeover.run_once())
-    assert takeover_result.outcome == "sent"
-    assert len(takeover_sender.calls) == 1
+    assert takeover_result.outcome == "idle"
+    assert takeover_sender.calls == []
+    db.expire_all()
+    unknown = db.get(ChannelOutboxMessage, ids["outbox_id"])
+    assert unknown.status == "failed"
+    assert unknown.last_error_code == "delivery_unknown"
+    assert unknown.claim_owner is None
+    assert unknown.claim_token is None
 
 
 def test_wait_for_database_idle_waits_for_cancelled_claim_thread(

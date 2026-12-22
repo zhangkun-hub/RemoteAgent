@@ -15,7 +15,13 @@ from backend.security.channel_credentials import (
 from backend.security.credential_store import InMemoryCredentialStore
 from backend.security.password import hash_password
 from backend.services.channel_admin_service import ChannelAdminService
-from backend.storage.models import ChannelConnector, ChannelIdentity, User
+from backend.storage.models import (
+    ChannelConnector,
+    ChannelIdentity,
+    ChannelInboundMessage,
+    ChannelOutboxMessage,
+    User,
+)
 from backend.storage.models.base import utc_now
 
 
@@ -235,6 +241,79 @@ def test_channel_cli_lifecycle_never_outputs_secret(
     assert "Bindings: 1" in status
     assert BOT_SECRET not in status
     assert str(get_channel_secret_target(connector_id)) not in status
+
+
+def test_channel_cli_manually_requeues_only_delivery_unknown(
+    channel_env,
+    monkeypatch,
+    capsys,
+):
+    with channel_env.factory() as db:
+        connector = ChannelConnector(
+            channel_type="wecom",
+            enabled=True,
+            bot_id="retry-cli-bot",
+            secret_target=f"RemoteAgent/Channels/WeCom/{uuid4()}",
+        )
+        db.add(connector)
+        db.flush()
+        identity = ChannelIdentity(
+            connector_id=connector.id,
+            platform_user_id="retry-cli-user",
+            user_id=channel_env.target_id,
+        )
+        db.add(identity)
+        db.flush()
+        inbound = ChannelInboundMessage(
+            connector_id=connector.id,
+            identity_id=identity.id,
+            platform_message_id="retry-cli-message",
+            command_status="completed",
+            result_code="task_created",
+        )
+        db.add(inbound)
+        db.flush()
+        outbox = ChannelOutboxMessage(
+            connector_id=connector.id,
+            identity_id=identity.id,
+            message_kind="task_succeeded",
+            message_type="markdown",
+            dedupe_key="manual-retry-cli",
+            source_inbound_message_id=inbound.id,
+            source_task_event_id=None,
+            task_id=None,
+            payload_summary="synthetic-safe-message",
+            status="failed",
+            attempt_count=3,
+            last_error_code="delivery_unknown",
+        )
+        db.add(outbox)
+        db.commit()
+        outbox_id = outbox.id
+
+    _invoke(
+        monkeypatch,
+        "channel-admin",
+        [ADMIN_PASSWORD],
+        ["channel", "retry-delivery-unknown", str(outbox_id)],
+    )
+    output = capsys.readouterr()
+    assert f"Outbox id={outbox_id} requeued" in output.out
+    assert ADMIN_PASSWORD not in output.out + output.err
+    with channel_env.factory() as db:
+        stored = db.get(ChannelOutboxMessage, outbox_id)
+        assert stored.status == "pending"
+        assert stored.attempt_count == 0
+        assert stored.last_error_code is None
+        assert stored.next_attempt_at is None
+    with pytest.raises(SystemExit, match="not awaiting delivery_unknown retry"):
+        _invoke(
+            monkeypatch,
+            "channel-admin",
+            [ADMIN_PASSWORD],
+            ["channel", "retry-delivery-unknown", str(outbox_id)],
+        )
+    capsys.readouterr()
 
 
 def test_channel_cli_rejects_non_admin_bad_password_and_forged_actor(

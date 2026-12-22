@@ -614,6 +614,29 @@ async def test_permanent_failed_message_does_not_block_next_message():
 
 
 @pytest.mark.asyncio
+async def test_delivery_unknown_is_counted_and_does_not_block_next_message():
+    scanner = FakeScanner()
+    consumer = FakeConsumer(
+        results=[
+            ConsumerResult(
+                outcome="delivery_unknown",
+                error_code="delivery_unknown",
+            ),
+            ConsumerResult(outcome="sent"),
+            ConsumerResult(outcome="idle"),
+        ]
+    )
+    runner = OutboxRunner(consumer, scanner, max_messages_per_cycle=5)
+    summary = await runner.run_once()
+    assert summary.outcome == "processed"
+    assert summary.delivery_unknown_count == 1
+    assert summary.sent_count == 1
+    assert summary.failed_count == 0
+    assert summary.consumed_count == 2
+    assert consumer.calls == 3
+
+
+@pytest.mark.asyncio
 async def test_cancelled_run_forever_propagates_cancelled_error():
     runner = OutboxRunner(FakeConsumer(), FakeScanner(), idle_interval=1.0)
     await runner.pause()

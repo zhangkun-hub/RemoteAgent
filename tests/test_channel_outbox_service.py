@@ -376,7 +376,7 @@ def test_task_event_without_channel_link_is_not_applicable(
     assert _count(db, ChannelOutboxMessage) == 0
 
 
-def test_claim_lease_takeover_and_stale_token_cannot_overwrite(
+def test_expired_claim_requires_manual_retry_and_old_token_cannot_overwrite(
     db, engine, user, project, remote_session
 ):
     connector, _identity, service, _inbound, _result = _processed_task(
@@ -416,9 +416,14 @@ def test_claim_lease_takeover_and_stale_token_cannot_overwrite(
             connector.id,
             owner="worker-a",
         )
-    assert second is not None
-    assert second.claim_token != first.claim_token
-    assert second.attempt_count == 2
+    assert second is None
+    with factory() as verify_db:
+        unknown = verify_db.get(ChannelOutboxMessage, first.outbox_id)
+        assert unknown.status == "failed"
+        assert unknown.last_error_code == "delivery_unknown"
+        assert unknown.claim_owner is None
+        assert unknown.claim_token is None
+        assert unknown.attempt_count == 1
 
     with factory() as update_db:
         old_updated = ChannelOutboxService(update_db, clock=clock).mark_sent(
@@ -428,15 +433,18 @@ def test_claim_lease_takeover_and_stale_token_cannot_overwrite(
             platform_request_id="old-request",
         )
     assert old_updated is False
-    with factory() as verify_db:
-        stored = verify_db.get(ChannelOutboxMessage, first.outbox_id)
-        assert stored.status == "sending"
-        assert stored.claim_token == second.claim_token
-        assert stored.attempt_count == 2
-        assert stored.sent_at is None
 
     with factory() as update_db:
-        assert ChannelOutboxService(update_db, clock=clock).mark_sent(
+        retry_service = ChannelOutboxService(update_db, clock=clock)
+        assert retry_service.retry_delivery_unknown(first.outbox_id) is True
+        second = retry_service.claim_next(
+            connector.id,
+            owner="manual-worker",
+        )
+        assert second is not None
+        assert second.claim_token != first.claim_token
+        assert second.attempt_count == 1
+        assert retry_service.mark_sent(
             second.outbox_id,
             owner=second.claim_owner,
             claim_token=second.claim_token,
@@ -521,7 +529,11 @@ def test_retry_backoff_permanent_failure_and_attempt_limit(
     assert "rate_limited" not in failed.last_error_code
 
     assert RETRYABLE_OUTBOX_ERROR_CODES >= {"request_timeout", "rate_limited"}
-    assert PERMANENT_OUTBOX_ERROR_CODES >= {"permission_denied", "recipient_revoked"}
+    assert PERMANENT_OUTBOX_ERROR_CODES >= {
+        "permission_denied",
+        "recipient_revoked",
+        "delivery_unknown",
+    }
     with factory() as session:
         with pytest.raises(ValueError, match="Invalid outbox error code"):
             ChannelOutboxService(session).schedule_retry(

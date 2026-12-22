@@ -56,6 +56,7 @@ PERMANENT_OUTBOX_ERROR_CODES = frozenset(
         "credential_invalid",
         "bot_unavailable",
         "unsupported_message_format",
+        "delivery_unknown",
         "permission_denied",
         "unknown_platform_error",
     }
@@ -323,6 +324,53 @@ class ChannelOutboxService:
         )
         return self._insert_or_duplicate(outbox)
 
+    def enqueue_status_response(
+        self,
+        inbound_id: UUID,
+        *,
+        task_id: UUID | None,
+        message_type: str = "markdown",
+    ) -> OutboxEnqueueResult:
+        """Queue a task-status response without copying task content to Outbox."""
+        self._require_caller_transaction()
+        inbound = self.db.scalar(
+            select(ChannelInboundMessage)
+            .where(ChannelInboundMessage.id == inbound_id)
+            .execution_options(populate_existing=True)
+        )
+        if inbound is None:
+            raise DomainError(404, "Channel inbound message not found")
+        message_type = self._validate_connector_message_type(
+            inbound.connector_id,
+            message_type,
+        )
+        if inbound.command_status != "completed":
+            raise DomainError(409, "Inbound status query is not complete")
+        identity = self.db.get(ChannelIdentity, inbound.identity_id)
+        if identity is None or identity.connector_id != inbound.connector_id:
+            raise DomainError(409, "Inbound identity relationship is inconsistent")
+
+        if task_id is None:
+            message_kind = "inbound_task_unavailable"
+        else:
+            task = self.db.get(Task, task_id)
+            if task is None or task.user_id != identity.user_id:
+                raise DomainError(409, "Inbound status task relationship is inconsistent")
+            message_kind = "inbound_status_response"
+
+        outbox = ChannelOutboxMessage(
+            connector_id=inbound.connector_id,
+            identity_id=inbound.identity_id,
+            message_kind=message_kind,
+            message_type=message_type,
+            dedupe_key=f"inbound-response:{inbound.id}",
+            source_inbound_message_id=inbound.id,
+            source_task_event_id=None,
+            task_id=task_id,
+            payload_summary=None,
+        )
+        return self._insert_or_duplicate(outbox)
+
     def enqueue_task_event_notification(
         self,
         task_event_id: UUID,
@@ -394,7 +442,6 @@ class ChannelOutboxService:
                     ChannelOutboxMessage.status == "sending",
                     ChannelOutboxMessage.lease_expires_at.is_not(None),
                     ChannelOutboxMessage.lease_expires_at <= now,
-                    ChannelOutboxMessage.attempt_count >= self.max_attempts,
                 )
                 .values(
                     status="failed",
@@ -402,7 +449,7 @@ class ChannelOutboxService:
                     claim_token=None,
                     lease_expires_at=None,
                     next_attempt_at=None,
-                    last_error_code="lease_expired_attempts_exhausted",
+                    last_error_code="delivery_unknown",
                     updated_at=now,
                 )
             )
@@ -424,18 +471,11 @@ class ChannelOutboxService:
                 )
             )
 
-            due = or_(
-                and_(
-                    ChannelOutboxMessage.status == "pending",
-                    or_(
-                        ChannelOutboxMessage.next_attempt_at.is_(None),
-                        ChannelOutboxMessage.next_attempt_at <= now,
-                    ),
-                ),
-                and_(
-                    ChannelOutboxMessage.status == "sending",
-                    ChannelOutboxMessage.lease_expires_at.is_not(None),
-                    ChannelOutboxMessage.lease_expires_at <= now,
+            due = and_(
+                ChannelOutboxMessage.status == "pending",
+                or_(
+                    ChannelOutboxMessage.next_attempt_at.is_(None),
+                    ChannelOutboxMessage.next_attempt_at <= now,
                 ),
             )
             candidates = list(
@@ -674,3 +714,29 @@ class ChannelOutboxService:
             if changed.rowcount != 1:
                 raise RuntimeError("Locked outbox claim changed unexpectedly")
             return True
+
+    def retry_delivery_unknown(self, outbox_id: UUID) -> bool:
+        """Manually requeue one message whose external delivery is ambiguous."""
+        with transaction(self.db):
+            now = self._now()
+            changed = self.db.execute(
+                update(ChannelOutboxMessage)
+                .where(
+                    ChannelOutboxMessage.id == outbox_id,
+                    ChannelOutboxMessage.status == "failed",
+                    ChannelOutboxMessage.last_error_code == "delivery_unknown",
+                )
+                .values(
+                    status="pending",
+                    claim_owner=None,
+                    claim_token=None,
+                    lease_expires_at=None,
+                    next_attempt_at=None,
+                    attempt_count=0,
+                    platform_request_id=None,
+                    last_error_code=None,
+                    sent_at=None,
+                    updated_at=now,
+                )
+            )
+            return changed.rowcount == 1

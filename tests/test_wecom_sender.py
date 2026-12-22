@@ -103,9 +103,30 @@ def test_nonzero_ack_is_unknown_permanent_without_raw_platform_text(capsys):
         asyncio.run(sender.send_markdown("wecom-user", "安全摘要"))
     assert error.value.error_code == "unknown_platform_error"
     assert error.value.retryable is False
+    assert error.value.delivery_unknown is False
     assert str(error.value) == "unknown_platform_error"
     captured = capsys.readouterr()
     assert "RAW_PLATFORM_DETAIL" not in captured.out + captured.err
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        None,
+        {},
+        {"errcode": False},
+        {"errcode": "0"},
+    ],
+)
+def test_malformed_or_missing_ack_is_delivery_unknown(response):
+    client = FakeWeComClient(response=response)
+    sender = WeComSdkSender(client)
+    with pytest.raises(SenderError) as error:
+        asyncio.run(sender.send_markdown("user", "safe"))
+    assert error.value.error_code == "delivery_unknown"
+    assert error.value.retryable is False
+    assert error.value.delivery_unknown is True
+    assert sender.requires_reset is True
 
 
 def test_sdk_timeout_and_outer_timeout_mark_transport_for_reset():
@@ -114,8 +135,9 @@ def test_sdk_timeout_and_outer_timeout_mark_transport_for_reset():
         sdk_sender = WeComSdkSender(sdk_timeout_client)
         with pytest.raises(SenderError) as sdk_error:
             await sdk_sender.send_markdown("user", "safe")
-        assert sdk_error.value.error_code == "request_timeout"
-        assert sdk_error.value.retryable is True
+        assert sdk_error.value.error_code == "delivery_unknown"
+        assert sdk_error.value.retryable is False
+        assert sdk_error.value.delivery_unknown is True
         assert sdk_sender.requires_reset is True
 
         with pytest.raises(SenderError) as reused:
@@ -130,8 +152,9 @@ def test_sdk_timeout_and_outer_timeout_mark_transport_for_reset():
         slow_sender = WeComSdkSender(slow_client, hard_timeout_seconds=0.01)
         with pytest.raises(SenderError) as timeout:
             await slow_sender.send_markdown("user", "safe")
-        assert timeout.value.error_code == "request_timeout"
-        assert timeout.value.retryable is True
+        assert timeout.value.error_code == "delivery_unknown"
+        assert timeout.value.retryable is False
+        assert timeout.value.delivery_unknown is True
         assert slow_sender.requires_reset is True
 
     asyncio.run(scenario())
@@ -146,6 +169,7 @@ def test_disconnected_client_is_not_called_and_transport_is_unusable():
                 await sender.send_markdown("user", "safe")
             assert error.value.error_code == "network_unavailable"
             assert error.value.retryable is True
+            assert error.value.delivery_unknown is False
         assert client.calls == []
         assert sender.requires_reset is True
 
@@ -163,20 +187,55 @@ def test_message_length_is_checked_in_utf8_bytes_without_truncation():
     assert client.calls == []
 
 
-def test_unknown_sdk_exception_is_sanitized_and_never_retried(capsys):
+def test_unknown_sdk_exception_marks_delivery_unknown_without_retaining_text(capsys):
     raw = "SDK_RAW_SECRET_TEXT_MUST_NOT_BE_RETAINED"
     client = FakeWeComClient(exception=RuntimeError(raw))
     sender = WeComSdkSender(client)
     with pytest.raises(SenderError) as error:
         asyncio.run(sender.send_markdown("user", "safe"))
-    assert error.value.error_code == "unknown_platform_error"
+    assert error.value.error_code == "delivery_unknown"
     assert error.value.retryable is False
+    assert error.value.delivery_unknown is True
     assert raw not in str(error.value)
     assert error.value.__cause__ is None
     captured = capsys.readouterr()
     assert raw not in captured.out + captured.err
     assert sender.requires_reset is True
     assert "secret" not in inspect.signature(WeComSdkSender).parameters
+
+
+@pytest.mark.parametrize(
+    ("exception", "expected_code", "retryable", "delivery_unknown"),
+    [
+        (
+            RuntimeError(
+                "Reply ack error: errcode=40001, errmsg=explicit rejection"
+            ),
+            "unknown_platform_error",
+            False,
+            False,
+        ),
+        (
+            RuntimeError("WebSocket not connected, unable to send data"),
+            "network_unavailable",
+            True,
+            False,
+        ),
+    ],
+)
+def test_sender_distinguishes_explicit_failures_from_ambiguous_timeouts(
+    exception,
+    expected_code,
+    retryable,
+    delivery_unknown,
+):
+    client = FakeWeComClient(exception=exception)
+    sender = WeComSdkSender(client)
+    with pytest.raises(SenderError) as error:
+        asyncio.run(sender.send_markdown("user", "safe"))
+    assert error.value.error_code == expected_code
+    assert error.value.retryable is retryable
+    assert error.value.delivery_unknown is delivery_unknown
 
 
 def test_cancellation_propagates_and_marks_transport_for_reset():
@@ -221,7 +280,8 @@ def test_waiting_sender_does_not_call_client_after_first_timeout():
         second = asyncio.create_task(sender.send_markdown("user", "second"))
         with pytest.raises(SenderError) as first_error:
             await first
-        assert first_error.value.error_code == "request_timeout"
+        assert first_error.value.error_code == "delivery_unknown"
+        assert first_error.value.delivery_unknown is True
         with pytest.raises(SenderError) as second_error:
             await second
         assert second_error.value.error_code == "network_unavailable"
