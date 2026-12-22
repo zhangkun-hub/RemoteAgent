@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+import logging
 import os
 from pathlib import Path
 import sys
@@ -28,9 +29,19 @@ from backend.channels.connector_supervisor import (
     WorkerProcessStartError,
     WorkerProcessStatus,
 )
+from backend.logging_config import resolve_connector_log_path
 from backend.process.identity import process_identity_matches, process_started_at
 from backend.process.windows_job import WindowsJobInitializationError
 from backend.settings import Settings
+
+
+@pytest.fixture(autouse=True)
+def _enable_connector_process_logger(monkeypatch):
+    logger = logging.getLogger(
+        "backend.channels.connector_process_controller"
+    )
+    monkeypatch.setattr(logger, "disabled", False)
+    monkeypatch.setattr(logger, "propagate", True)
 
 
 class FakeJob:
@@ -267,8 +278,50 @@ def test_create_worker_binds_identity_after_job_membership_and_resume():
         "RemoteAgent.Connector.test.1",
     ]
     assert cwd == "D:/RemoteAgent"
-    assert env == {"SYSTEMROOT": "C:/Windows"}
+    assert env["SYSTEMROOT"] == "C:/Windows"
+    assert env["REMOTE_AGENT_LOG_FILE"] == str(
+        resolve_connector_log_path(connector_id)
+    )
     assert controller._workers[generation].process is backend.process
+
+
+def test_create_worker_forces_fixed_connector_log_path_and_logs_pid(caplog):
+    backend = FakeBackend()
+    parent_environment = {
+        "SYSTEMROOT": "C:/Windows",
+        "REMOTE_AGENT_LOG_FILE": r"C:\untrusted\worker.log",
+    }
+    controller = WindowsConnectorProcessController(
+        backend=backend,
+        cleanup_timeout_seconds=0.1,
+        environment_factory=lambda: parent_environment,
+        working_directory="D:/RemoteAgent",
+    )
+    connector_id = uuid4()
+    generation = uuid4()
+
+    with caplog.at_level(
+        "INFO",
+        logger="backend.channels.connector_process_controller",
+    ):
+        process = controller.create_worker(
+            connector_id=connector_id,
+            worker_generation=generation,
+            control_pipe_name="RemoteAgent.Connector.test.log",
+        )
+
+    expected_path = str(resolve_connector_log_path(connector_id))
+    child_environment = backend.created[0][2]
+    assert child_environment["REMOTE_AGENT_LOG_FILE"] == expected_path
+    assert parent_environment["REMOTE_AGENT_LOG_FILE"] == (
+        r"C:\untrusted\worker.log"
+    )
+    assert (
+        f"connector_id={connector_id}" in caplog.text
+        and f"worker_generation={generation}" in caplog.text
+        and f"pid={process.process_id}" in caplog.text
+        and f"log_file={expected_path}" in caplog.text
+    )
 
 
 @pytest.mark.parametrize(
@@ -697,6 +750,7 @@ def test_inspect_uses_held_handles_and_failure_is_observable():
     assert controller.inspect(process) == WorkerProcessStatus(
         root_exited=True,
         active_processes=0,
+        exit_code=7,
     )
     backend.job.active_processes = lambda: (_ for _ in ()).throw(
         RuntimeError("job query failed")

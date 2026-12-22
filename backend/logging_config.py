@@ -5,9 +5,11 @@ import os
 import re
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from uuid import UUID
 
 
 DEFAULT_LOG_PATH = Path(__file__).resolve().parents[1] / "logs" / "remote_agent.log"
+DEFAULT_CONNECTOR_LOG_DIR = DEFAULT_LOG_PATH.parent / "connectors"
 PID_PLACEHOLDER = "{pid}"
 
 
@@ -81,3 +83,76 @@ def configure_logging(
         handler.setFormatter(formatter)
         handler.addFilter(redaction_filter)
         root_logger.addHandler(handler)
+
+
+def resolve_connector_log_path(connector_id: UUID) -> Path:
+    """Return the fixed log path for one valid Connector UUID."""
+    if not isinstance(connector_id, UUID):
+        raise ValueError("connector_id must be a UUID")
+    base_dir = DEFAULT_CONNECTOR_LOG_DIR
+    if not base_dir.is_absolute():
+        base_dir = base_dir.absolute()
+    return base_dir / f"connector-{connector_id.hex}.log"
+
+
+def _authorized_connector_log_path(
+    connector_id: UUID,
+    configured_path: str | None,
+) -> Path | None:
+    expected = resolve_connector_log_path(connector_id)
+    if not isinstance(configured_path, str) or not configured_path.strip():
+        return None
+    try:
+        candidate = Path(configured_path).expanduser().resolve(strict=False)
+    except (OSError, ValueError):
+        return None
+    if os.path.normcase(str(candidate)) != os.path.normcase(str(expected)):
+        return None
+    return expected
+
+
+def configure_connector_worker_logging(
+    connector_id: UUID,
+    configured_path: str | None,
+    *,
+    level: str = "INFO",
+) -> bool:
+    """Configure bounded file logging without affecting Worker lifecycle.
+
+    Only the deterministic path derived from the parent-provided Connector
+    UUID is accepted. Missing, unexpected, or unusable paths leave the Worker
+    with a NullHandler and a False return value.
+    """
+    root_logger = logging.getLogger()
+    expected_path = _authorized_connector_log_path(
+        connector_id,
+        configured_path,
+    )
+    if expected_path is None:
+        close_logging_handlers()
+        root_logger.setLevel(getattr(logging, level.upper(), logging.INFO))
+        root_logger.addHandler(logging.NullHandler())
+        return False
+    try:
+        configure_logging(level, str(expected_path))
+    except Exception:
+        close_logging_handlers()
+        root_logger.setLevel(getattr(logging, level.upper(), logging.INFO))
+        root_logger.addHandler(logging.NullHandler())
+        return False
+    return True
+
+
+def close_logging_handlers() -> None:
+    """Flush and close current root handlers without overriding callers."""
+    root_logger = logging.getLogger()
+    for handler in list(root_logger.handlers):
+        root_logger.removeHandler(handler)
+        try:
+            handler.flush()
+        except BaseException:
+            pass
+        try:
+            handler.close()
+        except BaseException:
+            pass

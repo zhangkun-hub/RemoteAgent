@@ -8,15 +8,21 @@ import sys
 from contextlib import contextmanager
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
+import backend.logging_config as logging_config_module
 import backend.settings as settings_module
 from backend.logging_config import (
+    DEFAULT_CONNECTOR_LOG_DIR,
     DEFAULT_LOG_PATH,
     PID_PLACEHOLDER,
     SecretRedactionFilter,
+    close_logging_handlers,
+    configure_connector_worker_logging,
     configure_logging,
+    resolve_connector_log_path,
     resolve_log_path,
 )
 from backend.settings import Settings, get_settings
@@ -24,6 +30,17 @@ from backend.settings import Settings, get_settings
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
+
+
+@pytest.fixture(autouse=True)
+def _enable_worker_entry_loggers(monkeypatch):
+    for name in (
+        "backend.channels.main",
+        "backend.channels.connector_worker",
+    ):
+        logger = logging.getLogger(name)
+        monkeypatch.setattr(logger, "disabled", False)
+        monkeypatch.setattr(logger, "propagate", True)
 
 
 @contextmanager
@@ -152,6 +169,227 @@ def test_configure_logging_uses_temporary_file_and_existing_behavior(tmp_path):
         assert root_logger.level == logging.WARNING
 
 
+def test_connector_log_path_is_fixed_and_uuid_bound(monkeypatch, tmp_path):
+    expected_dir = tmp_path / "connectors"
+    monkeypatch.setattr(
+        logging_config_module,
+        "DEFAULT_CONNECTOR_LOG_DIR",
+        expected_dir,
+    )
+    connector_id = uuid4()
+
+    resolved = resolve_connector_log_path(connector_id)
+
+    assert resolved == expected_dir.resolve() / f"connector-{connector_id.hex}.log"
+    assert DEFAULT_CONNECTOR_LOG_DIR.name == "connectors"
+    with pytest.raises(ValueError, match="connector_id must be a UUID"):
+        resolve_connector_log_path("not-a-uuid")
+
+
+def test_connector_log_uses_existing_rotation_and_redacts_secrets(
+    monkeypatch,
+    tmp_path,
+):
+    monkeypatch.setattr(
+        logging_config_module,
+        "DEFAULT_CONNECTOR_LOG_DIR",
+        tmp_path / "connectors",
+    )
+    connector_id = uuid4()
+    log_path = resolve_connector_log_path(connector_id)
+
+    with isolated_root_logger() as root_logger:
+        assert configure_connector_worker_logging(
+            connector_id,
+            str(log_path),
+        )
+        file_handlers = [
+            handler
+            for handler in root_logger.handlers
+            if isinstance(handler, RotatingFileHandler)
+        ]
+        assert len(file_handlers) == 1
+        handler = file_handlers[0]
+        assert handler.maxBytes == 5_000_000
+        assert handler.backupCount == 3
+
+        configure_connector_worker_logging(connector_id, str(log_path))
+        assert len(
+            [
+                item
+                for item in root_logger.handlers
+                if isinstance(item, RotatingFileHandler)
+            ]
+        ) == 1
+
+        logging.getLogger("backend.test.connector").info(
+            "secret=synthetic-wecom-secret "
+            "token=synthetic-token visible"
+        )
+        handler.flush()
+        stream = handler.stream
+        content = log_path.read_text(encoding="utf-8")
+        assert "synthetic-wecom-secret" not in content
+        assert "synthetic-token" not in content
+        assert "[REDACTED]" in content
+
+        close_logging_handlers()
+        assert stream.closed is True
+        assert root_logger.handlers == []
+        moved_path = tmp_path / "connector-closed.log"
+        os.replace(log_path, moved_path)
+        assert moved_path.is_file()
+
+
+def test_connector_log_restart_reuses_same_file(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        logging_config_module,
+        "DEFAULT_CONNECTOR_LOG_DIR",
+        tmp_path / "connectors",
+    )
+    connector_id = uuid4()
+    log_path = resolve_connector_log_path(connector_id)
+
+    for message in ("first-start", "second-start"):
+        with isolated_root_logger():
+            assert configure_connector_worker_logging(
+                connector_id,
+                str(log_path),
+            )
+            logging.getLogger("backend.test.restart").info(message)
+            close_logging_handlers()
+
+    content = log_path.read_text(encoding="utf-8")
+    assert "first-start" in content
+    assert "second-start" in content
+
+
+def test_connector_log_rotates_at_five_megabytes(
+    monkeypatch,
+    tmp_path,
+):
+    monkeypatch.setattr(
+        logging_config_module,
+        "DEFAULT_CONNECTOR_LOG_DIR",
+        tmp_path / "connectors",
+    )
+    connector_id = uuid4()
+    log_path = resolve_connector_log_path(connector_id)
+
+    with isolated_root_logger() as root_logger:
+        assert configure_connector_worker_logging(
+            connector_id,
+            str(log_path),
+        )
+        handler = next(
+            item
+            for item in root_logger.handlers
+            if isinstance(item, RotatingFileHandler)
+        )
+        for _ in range(3):
+            logging.getLogger("backend.test.rotation").info("%s", "x" * 2_000_000)
+        close_logging_handlers()
+
+    assert handler.maxBytes == 5_000_000
+    assert handler.backupCount == 3
+    assert log_path.is_file()
+    assert Path(f"{log_path}.1").is_file()
+
+
+@pytest.mark.parametrize("configured_path", [None, "untrusted"])
+def test_connector_log_rejects_paths_outside_fixed_uuid_target(
+    monkeypatch,
+    tmp_path,
+    configured_path,
+):
+    monkeypatch.setattr(
+        logging_config_module,
+        "DEFAULT_CONNECTOR_LOG_DIR",
+        tmp_path / "connectors",
+    )
+    connector_id = uuid4()
+    untrusted_path = tmp_path / "untrusted" / "worker.log"
+    configured = (
+        str(untrusted_path)
+        if configured_path == "untrusted"
+        else configured_path
+    )
+
+    with isolated_root_logger() as root_logger:
+        assert configure_connector_worker_logging(
+            connector_id,
+            configured,
+        ) is False
+        assert not untrusted_path.exists()
+        assert any(
+            isinstance(handler, logging.NullHandler)
+            for handler in root_logger.handlers
+        )
+        logging.getLogger("backend.test.rejected").error(
+            "secret=synthetic-secret"
+        )
+        close_logging_handlers()
+
+    assert not untrusted_path.exists()
+
+
+def test_logging_handler_failures_do_not_escape_or_override_cleanup():
+    class FailingHandler(logging.Handler):
+        def emit(self, record):
+            raise RuntimeError("synthetic-log-write-failure")
+
+        def flush(self):
+            raise RuntimeError("synthetic-log-flush-failure")
+
+        def close(self):
+            raise RuntimeError("synthetic-log-close-failure")
+
+    with isolated_root_logger() as root_logger:
+        handler = FailingHandler()
+        root_logger.addHandler(handler)
+        logging.getLogger("backend.test.failure").info(
+            "this write failure must not propagate"
+        )
+        close_logging_handlers()
+        assert root_logger.handlers == []
+
+
+def test_connector_log_rotation_failure_does_not_escape(
+    monkeypatch,
+    tmp_path,
+):
+    monkeypatch.setattr(
+        logging_config_module,
+        "DEFAULT_CONNECTOR_LOG_DIR",
+        tmp_path / "connectors",
+    )
+    connector_id = uuid4()
+
+    with isolated_root_logger() as root_logger:
+        assert configure_connector_worker_logging(
+            connector_id,
+            str(resolve_connector_log_path(connector_id)),
+        )
+        handler = next(
+            item
+            for item in root_logger.handlers
+            if isinstance(item, RotatingFileHandler)
+        )
+        handler.maxBytes = 10
+
+        def fail_rotation(*_args, **_kwargs):
+            raise OSError("synthetic-rotation-failure")
+
+        handler.rotate = fail_rotation
+        logging.getLogger("backend.test.rotation-failure").info(
+            "record-longer-than-ten-bytes"
+        )
+        logging.getLogger("backend.test.rotation-failure").info(
+            "second-record"
+        )
+        close_logging_handlers()
+
+
 def test_existing_handler_is_preserved_and_no_file_handler_is_added(tmp_path):
     class CaptureHandler(logging.Handler):
         def emit(self, record):
@@ -259,3 +497,153 @@ print(json.dumps({
     assert child_path.name == f"remote_agent-{child['pid']}.log"
     assert child_handlers == [child_path]
     assert DEFAULT_LOG_PATH.resolve() not in {parent_path, *child_handlers}
+
+
+def test_worker_package_entry_does_not_eagerly_load_business_modules():
+    code = """
+import sys
+import backend.channels.main
+business = (
+    "backend.channels.connector",
+    "backend.channels.connector_worker",
+    "backend.channels.outbox_consumer",
+    "backend.channels.transport",
+    "backend.channels.wecom_sender",
+)
+print(",".join(name for name in business if name in sys.modules))
+"""
+    completed = subprocess.run(
+        [sys.executable, "-B", "-c", code],
+        cwd=PROJECT_ROOT,
+        text=True,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=15,
+        check=True,
+    )
+
+    assert completed.stdout.strip() == ""
+
+
+def test_worker_main_configures_logging_before_worker_factory(
+    monkeypatch,
+    tmp_path,
+):
+    import backend.channels.connector_worker as connector_worker_module
+    import backend.channels.main as worker_main
+
+    monkeypatch.setattr(
+        logging_config_module,
+        "DEFAULT_CONNECTOR_LOG_DIR",
+        tmp_path / "connectors",
+    )
+    connector_id = uuid4()
+    generation = uuid4()
+    log_path = resolve_connector_log_path(connector_id)
+    monkeypatch.setenv("REMOTE_AGENT_LOG_FILE", str(log_path))
+    monkeypatch.setattr(worker_main.signal, "signal", lambda *_args: None)
+    observed = {}
+
+    class FakeWorker:
+        async def run(self):
+            return 0
+
+        def request_stop(self):
+            return None
+
+    def create_worker(config, *, session_factory, settings):
+        observed["config"] = config
+        observed["log_exists"] = log_path.is_file()
+        observed["started_logged"] = (
+            "connector_worker_process_started" in log_path.read_text(
+                encoding="utf-8"
+            )
+        )
+        return FakeWorker()
+
+    monkeypatch.setattr(
+        connector_worker_module,
+        "create_connector_worker",
+        create_worker,
+    )
+
+    with isolated_root_logger():
+        code = worker_main.main(
+            [
+                "--connector-id",
+                str(connector_id),
+                "--worker-generation",
+                str(generation),
+                "--control-pipe",
+                "RemoteAgent.Connector.log-test",
+            ]
+        )
+
+    assert code == 0
+    assert observed["config"].connector_id == connector_id
+    assert observed["log_exists"] is True
+    assert observed["started_logged"] is True
+    content = log_path.read_text(encoding="utf-8")
+    assert "connector_worker_process_started" in content
+    assert "connector_worker_process_initialized" in content
+    assert "connector_worker_process_exited" in content
+    assert f"connector_id={connector_id}" in content
+    assert f"worker_generation={generation}" in content
+    assert "pid=" in content
+
+
+def test_worker_main_continues_when_log_creation_fails(
+    monkeypatch,
+    tmp_path,
+):
+    import backend.channels.connector_worker as connector_worker_module
+    import backend.channels.main as worker_main
+
+    blocked_log_dir = tmp_path / "connectors"
+    blocked_log_dir.write_text("not-a-directory", encoding="utf-8")
+    monkeypatch.setattr(
+        logging_config_module,
+        "DEFAULT_CONNECTOR_LOG_DIR",
+        blocked_log_dir,
+    )
+    connector_id = uuid4()
+    generation = uuid4()
+    monkeypatch.setenv(
+        "REMOTE_AGENT_LOG_FILE",
+        str(resolve_connector_log_path(connector_id)),
+    )
+    monkeypatch.setattr(worker_main.signal, "signal", lambda *_args: None)
+    called = {"create": 0, "run": 0}
+
+    class FakeWorker:
+        async def run(self):
+            called["run"] += 1
+            return 0
+
+        def request_stop(self):
+            return None
+
+    def create_worker(config, *, session_factory, settings):
+        called["create"] += 1
+        return FakeWorker()
+
+    monkeypatch.setattr(
+        connector_worker_module,
+        "create_connector_worker",
+        create_worker,
+    )
+
+    with isolated_root_logger():
+        code = worker_main.main(
+            [
+                "--connector-id",
+                str(connector_id),
+                "--worker-generation",
+                str(generation),
+                "--control-pipe",
+                "RemoteAgent.Connector.log-failure-test",
+            ]
+        )
+
+    assert code == 0
+    assert called == {"create": 1, "run": 1}

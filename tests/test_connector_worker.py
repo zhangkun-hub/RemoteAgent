@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime
 import json
+import logging
 import threading
 from types import SimpleNamespace
 from uuid import uuid4
@@ -35,6 +36,7 @@ from backend.channels.main import (
 )
 from backend.channels.connector import GenerationCallbacks
 from backend.channels.outbox_runner import OutboxRunner
+from backend.channels.safe_logger import SafeSdkLogger
 from backend.channels.transport import SendReceipt
 from backend.channels.wecom_client import (
     WeComClientHandle,
@@ -48,6 +50,13 @@ from backend.process.windows_mutex import (
     LeaseErrorCode,
     WindowsNamedLeaseError,
 )
+
+
+@pytest.fixture(autouse=True)
+def _enable_connector_worker_logger(monkeypatch):
+    logger = logging.getLogger("backend.channels.connector_worker")
+    monkeypatch.setattr(logger, "disabled", False)
+    monkeypatch.setattr(logger, "propagate", True)
 
 
 class RecordingTransport:
@@ -224,7 +233,13 @@ def _worker_harness(
 
 
 @pytest.mark.asyncio
-async def test_worker_reports_running_only_after_runtime_and_drains_stop():
+async def test_worker_reports_running_only_after_runtime_and_drains_stop(
+    caplog,
+):
+    caplog.set_level(
+        logging.INFO,
+        logger="backend.channels.connector_worker",
+    )
     allow_running = asyncio.Event()
     cleanup_release = asyncio.Event()
     runtime = FakeRuntime(
@@ -278,6 +293,16 @@ async def test_worker_reports_running_only_after_runtime_and_drains_stop():
         for message in transport.messages
         if message["message_type"] == "report_state"
     ][-2:] == ["STOPPING", "STOPPED"]
+    for event_name in (
+        "connector_worker_started",
+        "connector_worker_initialized",
+        "connector_worker_runtime_initialized",
+        "connector_worker_stopped",
+    ):
+        assert event_name in caplog.text
+    assert f"connector_id={worker.config.connector_id}" in caplog.text
+    assert f"worker_generation={worker.config.worker_generation}" in caplog.text
+    assert "pid=4242" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -355,7 +380,12 @@ async def test_worker_exits_before_runtime_when_registration_is_rejected():
 async def test_runtime_failures_report_fixed_codes_and_nonzero_exit(
     failure_code,
     exit_code,
+    caplog,
 ):
+    caplog.set_level(
+        logging.WARNING,
+        logger="backend.channels.connector_worker",
+    )
     runtime = FakeRuntime(immediate_failure=failure_code)
     worker, control_state, _transport, runtime = _worker_harness(runtime)
 
@@ -365,6 +395,9 @@ async def test_runtime_failures_report_fixed_codes_and_nonzero_exit(
     assert worker.test_lease.close_calls == 1
     assert control_state.failure_code == failure_code.value
     assert control_state.reported_state == "FAILED"
+    assert "connector_worker_runtime_failed" in caplog.text
+    assert f"code={failure_code.value}" in caplog.text
+    assert "pid=4242" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -533,7 +566,11 @@ async def test_worker_other_lease_acquisition_failure_is_not_conflict():
 
 
 @pytest.mark.asyncio
-async def test_worker_runtime_factory_failure_still_closes_lease():
+async def test_worker_runtime_factory_failure_still_closes_lease(caplog):
+    caplog.set_level(
+        logging.WARNING,
+        logger="backend.channels.connector_worker",
+    )
     lease = FakeLease(uuid4(), uuid4())
 
     def runtime_factory():
@@ -553,6 +590,8 @@ async def test_worker_runtime_factory_failure_still_closes_lease():
     assert code is ConnectorWorkerExitCode.STARTUP_FAILED
     assert lease.close_calls == 1
     assert control_state.failure_code == "sdk_unavailable"
+    assert "connector_worker_initialization_failed" in caplog.text
+    assert "code=sdk_unavailable" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -826,7 +865,9 @@ class TrackingCredentialStore:
         return False
 
 
-def test_runtime_builder_injects_fake_sdk_and_credentials_without_reading_secret():
+def test_runtime_builder_injects_fake_sdk_and_credentials_without_reading_secret(
+    caplog,
+):
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine, expire_on_commit=False)
@@ -866,6 +907,26 @@ def test_runtime_builder_injects_fake_sdk_and_credentials_without_reading_secret
     assert client_factory._credential_store is store
     assert client_factory._sdk_loader is sdk_loader
     assert store.get_calls == 0
+    assert callable(client_factory._logger_sink)
+    caplog.set_level(
+        logging.INFO,
+        logger="backend.channels.connector_worker",
+    )
+    safe_logger = SafeSdkLogger(client_factory._logger_sink)
+    safe_logger.warn(
+        "Authentication failed "
+        "secret=synthetic-wecom-secret raw-frame=do-not-log"
+    )
+    safe_logger.info("arbitrary SDK message token=synthetic-token")
+    client_factory._logger_sink(
+        "raw-frame secret=synthetic-direct-secret"
+    )
+    assert "connector_wecom_sdk_event" in caplog.text
+    assert "event=authentication_failure" in caplog.text
+    assert "synthetic-wecom-secret" not in caplog.text
+    assert "raw-frame=do-not-log" not in caplog.text
+    assert "synthetic-token" not in caplog.text
+    assert "synthetic-direct-secret" not in caplog.text
 
     class Sender:
         is_connected = True

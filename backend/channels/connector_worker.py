@@ -29,6 +29,7 @@ from backend.channels.connector_control import (
 from backend.channels.inbox_runner import InboxRunner
 from backend.channels.outbox_consumer import ChannelOutboxConsumer
 from backend.channels.outbox_runner import OutboxRunner
+from backend.channels.safe_logger import SAFE_LOG_EVENTS
 from backend.channels.task_event_scanner import ChannelTaskEventScanner
 from backend.channels.wecom_client import (
     WeComClientFactory,
@@ -412,11 +413,26 @@ class ConnectorWorker:
                 error,
                 default=ConnectorFailureCode.RUNTIME_FAILED,
             )
+            logger.warning(
+                "connector_worker_initialization_failed "
+                "connector_id=%s worker_generation=%s pid=%s code=%s",
+                self.config.connector_id,
+                self.config.worker_generation,
+                self.process_id,
+                code.value,
+            )
             return _WorkerRuntimeOutcome(
                 exit_code=ConnectorWorkerExitCode.STARTUP_FAILED,
                 failure_code=code,
             )
 
+        logger.info(
+            "connector_worker_runtime_initialized "
+            "connector_id=%s worker_generation=%s pid=%s",
+            self.config.connector_id,
+            self.config.worker_generation,
+            self.process_id,
+        )
         with self._runtime_lock:
             self._runtime = runtime
         if self._stop_requested.is_set():
@@ -533,7 +549,11 @@ class ConnectorWorker:
                 outcome.failure_code,
             )
             logger.warning(
-                "connector_worker_runtime_failed code=%s",
+                "connector_worker_runtime_failed connector_id=%s "
+                "worker_generation=%s pid=%s code=%s",
+                self.config.connector_id,
+                self.config.worker_generation,
+                self.process_id,
                 outcome.failure_code.value,
             )
             return outcome.exit_code
@@ -543,17 +563,44 @@ class ConnectorWorker:
                 ConnectorReportedState.STOPPED.value,
             )
             if not reported:
+                logger.warning(
+                    "connector_worker_stop_report_failed connector_id=%s "
+                    "worker_generation=%s pid=%s code=%s",
+                    self.config.connector_id,
+                    self.config.worker_generation,
+                    self.process_id,
+                    ConnectorFailureCode.IPC_UNAVAILABLE.value,
+                )
                 return ConnectorWorkerExitCode.IPC_UNAVAILABLE
+        logger.info(
+            "connector_worker_stopped connector_id=%s "
+            "worker_generation=%s pid=%s exit_code=%s",
+            self.config.connector_id,
+            self.config.worker_generation,
+            self.process_id,
+            int(outcome.exit_code),
+        )
         return outcome.exit_code
 
     async def run(self) -> ConnectorWorkerExitCode:
         if self._started:
             raise RuntimeError("ConnectorWorker can only run once")
         self._started = True
+        logger.info(
+            "connector_worker_started connector_id=%s "
+            "worker_generation=%s pid=%s",
+            self.config.connector_id,
+            self.config.worker_generation,
+            self.process_id,
+        )
         expected = self._expected_identity()
         if expected is None:
             logger.warning(
-                "connector_worker_exit code=%s",
+                "connector_worker_exit connector_id=%s "
+                "worker_generation=%s pid=%s code=%s",
+                self.config.connector_id,
+                self.config.worker_generation,
+                self.process_id,
                 ConnectorWorkerExitCode.PROCESS_IDENTITY_UNAVAILABLE.value,
             )
             return ConnectorWorkerExitCode.PROCESS_IDENTITY_UNAVAILABLE
@@ -567,12 +614,31 @@ class ConnectorWorker:
             await asyncio.to_thread(control.register)
         except ConnectorControlRejected as error:
             logger.warning(
-                "connector_worker_registration_rejected code=%s",
+                "connector_worker_registration_rejected "
+                "connector_id=%s worker_generation=%s pid=%s code=%s",
+                self.config.connector_id,
+                self.config.worker_generation,
+                self.process_id,
                 error.code,
             )
             return ConnectorWorkerExitCode.REGISTRATION_REJECTED
         except ConnectorControlUnavailable:
+            logger.warning(
+                "connector_worker_registration_failed connector_id=%s "
+                "worker_generation=%s pid=%s code=%s",
+                self.config.connector_id,
+                self.config.worker_generation,
+                self.process_id,
+                ConnectorFailureCode.IPC_UNAVAILABLE.value,
+            )
             return ConnectorWorkerExitCode.IPC_UNAVAILABLE
+        logger.info(
+            "connector_worker_registered connector_id=%s "
+            "worker_generation=%s pid=%s",
+            self.config.connector_id,
+            self.config.worker_generation,
+            self.process_id,
+        )
 
         try:
             lease = await asyncio.to_thread(
@@ -597,7 +663,11 @@ class ConnectorWorker:
             )
             await self._report_failure_safely(control, code)
             logger.warning(
-                "connector_worker_lease_acquisition_failed code=%s",
+                "connector_worker_lease_acquisition_failed "
+                "connector_id=%s worker_generation=%s pid=%s code=%s",
+                self.config.connector_id,
+                self.config.worker_generation,
+                self.process_id,
                 code.value,
             )
             return exit_code
@@ -605,11 +675,22 @@ class ConnectorWorker:
             code = ConnectorFailureCode.WORKER_LEASE_ACQUISITION_FAILED
             await self._report_failure_safely(control, code)
             logger.warning(
-                "connector_worker_lease_acquisition_failed code=%s",
+                "connector_worker_lease_acquisition_failed "
+                "connector_id=%s worker_generation=%s pid=%s code=%s",
+                self.config.connector_id,
+                self.config.worker_generation,
+                self.process_id,
                 code.value,
             )
             return ConnectorWorkerExitCode.LEASE_ACQUISITION_FAILED
 
+        logger.info(
+            "connector_worker_initialized connector_id=%s "
+            "worker_generation=%s pid=%s",
+            self.config.connector_id,
+            self.config.worker_generation,
+            self.process_id,
+        )
         try:
             outcome = await self._run_runtime_outcome(control)
         except BaseException:
@@ -644,7 +725,11 @@ class ConnectorWorker:
                 ConnectorFailureCode.WORKER_LEASE_RELEASE_FAILED,
             )
             logger.warning(
-                "connector_worker_lease_release_failed code=%s",
+                "connector_worker_lease_release_failed connector_id=%s "
+                "worker_generation=%s pid=%s code=%s",
+                self.config.connector_id,
+                self.config.worker_generation,
+                self.process_id,
                 ConnectorFailureCode.WORKER_LEASE_RELEASE_FAILED.value,
             )
             return ConnectorWorkerExitCode.LEASE_RELEASE_FAILED
@@ -708,11 +793,24 @@ def build_connector_runtime(
         settings=settings,
     )
 
+    def log_sdk_event(event_code: str) -> None:
+        if event_code not in SAFE_LOG_EVENTS:
+            return
+        logger.info(
+            "connector_wecom_sdk_event connector_id=%s "
+            "worker_generation=%s pid=%s event=%s",
+            connector_id,
+            worker_generation,
+            os.getpid(),
+            event_code,
+        )
+
     def factory_builder(callbacks):
         return WeComClientFactory(
             session_factory,
             credential_store=credential_store,
             sdk_loader=sdk_loader,
+            logger_sink=log_sdk_event,
             client_configure=callbacks.configure_client,
         )
 

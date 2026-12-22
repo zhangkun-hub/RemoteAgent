@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from uuid import uuid4
 
 import pytest
@@ -11,6 +12,13 @@ from backend.channels.wecom_client import (
     WeComClientSetupError,
 )
 from backend.channels.wecom_sender import WeComSdkSender
+
+
+@pytest.fixture(autouse=True)
+def _enable_connector_logger(monkeypatch):
+    logger = logging.getLogger("backend.channels.connector")
+    monkeypatch.setattr(logger, "disabled", False)
+    monkeypatch.setattr(logger, "propagate", True)
 
 
 class FakeClient:
@@ -203,7 +211,11 @@ def _runtime(
 
 
 @pytest.mark.asyncio
-async def test_normal_start_reaches_running_then_stops_cleanly():
+async def test_normal_start_reaches_running_then_stops_cleanly(caplog):
+    caplog.set_level(
+        "INFO",
+        logger="backend.channels.connector",
+    )
     factory = FakeFactory(create_block=True)
     runtime, records, events = _runtime([factory])
     run_task = asyncio.create_task(runtime.run())
@@ -230,6 +242,9 @@ async def test_normal_start_reaches_running_then_stops_cleanly():
     assert runner.run_finished is True
     assert factory.handles[0].closed is True
     assert factory.close_calls == 1
+    assert f"connector_id={runtime._connector_id}" in caplog.text
+    for state in ("CONNECTING", "RUNNING", "STOPPING", "STOPPED"):
+        assert f"state={state}" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -250,7 +265,13 @@ async def test_authentication_failure_never_enters_running():
 
 
 @pytest.mark.asyncio
-async def test_retryable_factory_failures_use_capped_backoff_then_rebuild():
+async def test_retryable_factory_failures_use_capped_backoff_then_rebuild(
+    caplog,
+):
+    caplog.set_level(
+        "INFO",
+        logger="backend.channels.connector",
+    )
     factories = [
         FakeFactory(
             create_error=WeComClientSetupError(
@@ -281,6 +302,9 @@ async def test_retryable_factory_failures_use_capped_backoff_then_rebuild():
 
     runtime.request_stop()
     assert await asyncio.wait_for(run_task, timeout=1.0) is ConnectorState.STOPPED
+    assert "connector_reconnect_scheduled" in caplog.text
+    assert "attempt=1 delay_seconds=1.0" in caplog.text
+    assert "attempt=2 delay_seconds=2.0" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -337,7 +361,13 @@ async def test_factory_cancel_cleanup_timeout_enters_failed():
 
 
 @pytest.mark.asyncio
-async def test_running_faults_latch_first_code_and_old_generation_is_ignored():
+async def test_running_faults_latch_first_code_and_old_generation_is_ignored(
+    caplog,
+):
+    caplog.set_level(
+        "INFO",
+        logger="backend.channels.connector",
+    )
     factories = [FakeFactory(create_block=True), FakeFactory(create_block=True)]
     runtime, records, events = _runtime(factories)
     run_task = asyncio.create_task(runtime.run())
@@ -365,6 +395,10 @@ async def test_running_faults_latch_first_code_and_old_generation_is_ignored():
 
     runtime.request_stop()
     assert await asyncio.wait_for(run_task, timeout=1.0) is ConnectorState.STOPPED
+    assert "connector_fault" in caplog.text
+    assert "code=disconnected" in caplog.text
+    assert "code=heartbeat_timeout" not in caplog.text
+    assert "connector_reconnect_scheduled" in caplog.text
 
 
 @pytest.mark.asyncio

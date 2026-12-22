@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
 import re
 import subprocess
@@ -25,6 +26,7 @@ from backend.channels.connector_supervisor import (
     WorkerProcessStartError,
     WorkerProcessStatus,
 )
+from backend.logging_config import resolve_connector_log_path
 from backend.process.windows_job import (
     _ProcessInformation,
     WindowsJob,
@@ -64,6 +66,7 @@ _ENVIRONMENT_ALLOWLIST = frozenset(
         "WINDIR",
     }
 )
+logger = logging.getLogger(__name__)
 
 
 class ConnectorProcessControllerError(RuntimeError):
@@ -499,6 +502,10 @@ class WindowsConnectorProcessController:
         try:
             job = self._backend.create_job()
             owned = _OwnedWorker(worker_generation, job)
+            worker_environment = dict(self._environment_factory())
+            worker_environment["REMOTE_AGENT_LOG_FILE"] = str(
+                resolve_connector_log_path(connector_id)
+            )
             self._backend.create_suspended_process(
                 job,
                 owned,
@@ -508,7 +515,7 @@ class WindowsConnectorProcessController:
                     control_pipe_name,
                 ),
                 cwd=self._working_directory,
-                env=self._environment_factory(),
+                env=worker_environment,
             )
             if owned.process is None:
                 raise ConnectorProcessControllerError(
@@ -537,6 +544,14 @@ class WindowsConnectorProcessController:
             )
             with self._state_lock:
                 self._workers[worker_generation] = owned
+            logger.info(
+                "connector_worker_process_started "
+                "connector_id=%s worker_generation=%s pid=%s log_file=%s",
+                connector_id,
+                worker_generation,
+                managed.process_id,
+                worker_environment["REMOTE_AGENT_LOG_FILE"],
+            )
             return managed
         except BaseException as error:
             with self._state_lock:
@@ -769,11 +784,13 @@ class WindowsConnectorProcessController:
     def _inspect_locked(owned: _OwnedWorker) -> WorkerProcessStatus:
         if owned.process is None or owned.job_closed:
             raise ConnectorProcessControllerError("worker_not_observable")
-        exited = owned.process.poll() is not None
+        exit_code = owned.process.poll()
+        exited = exit_code is not None
         active = owned.job.active_processes()
         return WorkerProcessStatus(
             root_exited=exited,
             active_processes=active,
+            exit_code=exit_code,
         )
 
     def release_worker(self, process: ManagedWorkerProcess) -> None:

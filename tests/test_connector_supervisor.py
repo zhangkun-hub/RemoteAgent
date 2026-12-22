@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+import logging
 import threading
 from uuid import UUID, uuid4
 
@@ -25,6 +26,13 @@ from backend.channels.connector_supervisor import (
     WorkerProcessStartError,
     WorkerProcessStatus,
 )
+
+
+@pytest.fixture(autouse=True)
+def _enable_connector_supervisor_logger(monkeypatch):
+    logger = logging.getLogger("backend.channels.connector_supervisor")
+    monkeypatch.setattr(logger, "disabled", False)
+    monkeypatch.setattr(logger, "propagate", True)
 
 
 class InMemoryControlTransport:
@@ -109,6 +117,7 @@ class FakeProcessController:
             self._status[process_id] = [
                 False,
                 1,
+                None,
             ]
             self._exit_events[process_id] = threading.Event()
             self._stop_events[process_id] = threading.Event()
@@ -144,9 +153,19 @@ class FakeProcessController:
             return
         self.complete_exit(process)
 
-    def complete_exit(self, process, *, active_processes=0):
+    def complete_exit(
+        self,
+        process,
+        *,
+        active_processes=0,
+        exit_code=0,
+    ):
         with self._lock:
-            self._status[process.process_id] = [True, active_processes]
+            self._status[process.process_id] = [
+                True,
+                active_processes,
+                exit_code,
+            ]
             self._exit_events[process.process_id].set()
 
     def inspect(self, process):
@@ -155,11 +174,12 @@ class FakeProcessController:
         if self.active_error is not None:
             raise self.active_error
         with self._lock:
-            root_exited, active = self._status[process.process_id]
+            root_exited, active, exit_code = self._status[process.process_id]
             self.inspect_calls += 1
         return WorkerProcessStatus(
             root_exited=root_exited,
             active_processes=active,
+            exit_code=exit_code,
         )
 
     def release_worker(self, process):
@@ -451,7 +471,11 @@ class SupervisorHarness:
             server.close()
 
 
-def test_normal_start_running_and_normal_stop_with_confirmed_cleanup():
+def test_normal_start_running_and_normal_stop_with_confirmed_cleanup(caplog):
+    caplog.set_level(
+        "INFO",
+        logger="backend.channels.connector_supervisor",
+    )
     connector_id = uuid4()
     generation = uuid4()
     controller = FakeProcessController(auto_exit_on_stop=True)
@@ -490,6 +514,11 @@ def test_normal_start_running_and_normal_stop_with_confirmed_cleanup():
         assert controller.force_calls == 0
         assert controller.release_calls == 1
         assert harness.servers[0].state.closed is True
+        assert f"connector_id={connector_id}" in caplog.text
+        assert "pid=5000" in caplog.text
+        assert "state=RUNNING" in caplog.text
+        assert "state=STOPPED" in caplog.text
+        assert "cleanup_confirmed=True" in caplog.text
     finally:
         harness.cleanup()
 
@@ -898,7 +927,11 @@ def test_registration_timeout_fails_and_forces_cleanup():
     assert snapshot.cleanup_confirmed is True
 
 
-def test_initializing_failure_reports_fixed_code_and_cleans_process():
+def test_initializing_failure_reports_fixed_code_and_cleans_process(caplog):
+    caplog.set_level(
+        "INFO",
+        logger="backend.channels.connector_supervisor",
+    )
     connector_id = uuid4()
     controller = FakeProcessController(auto_exit_on_stop=True)
     harness = SupervisorHarness(controller)
@@ -924,9 +957,17 @@ def test_initializing_failure_reports_fixed_code_and_cleans_process():
     )
     assert snapshot.cleanup_confirmed is True
     assert controller.force_calls == 0
+    assert f"connector_id={connector_id}" in caplog.text
+    assert "pid=5000" in caplog.text
+    assert "failure_code=credential_unavailable" in caplog.text
+    assert "state=FAILED" in caplog.text
 
 
-def test_running_worker_unexpected_exit_is_detected_by_parent_poll():
+def test_running_worker_unexpected_exit_is_detected_by_parent_poll(caplog):
+    caplog.set_level(
+        "INFO",
+        logger="backend.channels.connector_supervisor",
+    )
     connector_id = uuid4()
     controller = FakeProcessController(auto_exit_on_stop=True)
     harness = SupervisorHarness(controller)
@@ -934,7 +975,7 @@ def test_running_worker_unexpected_exit_is_detected_by_parent_poll():
     try:
         assert harness.service.start_worker(connector_id) is ConnectorSupervisorState.RUNNING
         process = controller.processes[0]
-        controller.complete_exit(process)
+        controller.complete_exit(process, exit_code=37)
 
         state = harness.service.poll_worker(connector_id)
         snapshot = harness.service.snapshot(connector_id)
@@ -950,6 +991,9 @@ def test_running_worker_unexpected_exit_is_detected_by_parent_poll():
     )
     assert snapshot.cleanup_confirmed is True
     assert harness.servers[0].state.closed is True
+    assert "failure_code=worker_exited" in caplog.text
+    assert "exit_code=37" in caplog.text
+    assert "state=FAILED" in caplog.text
 
 
 def test_stop_timeout_forces_termination_and_confirms_before_stopped():

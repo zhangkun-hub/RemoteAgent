@@ -7,6 +7,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
+import logging
 import math
 from typing import Any, Protocol
 from uuid import UUID
@@ -27,6 +28,9 @@ from backend.channels.inbound_staging import (
     decode_staged_frame,
 )
 from backend.channels.wecom_sender import WeComSdkSender
+
+
+logger = logging.getLogger(__name__)
 
 
 class ConnectorState(StrEnum):
@@ -308,8 +312,32 @@ class ConnectorRuntime:
             raise RuntimeError(
                 f"Invalid connector transition {self._state} -> {next_state}"
             )
+        previous_state = self._state
         self._state = next_state
         self._state_history.append(next_state)
+        logger.info(
+            "connector_state_changed connector_id=%s generation=%s "
+            "previous_state=%s state=%s",
+            self._connector_id,
+            self.generation,
+            previous_state.value,
+            next_state.value,
+        )
+
+    def _log_reconnect_scheduled(
+        self,
+        generation: int | None,
+        retry_attempt: int,
+        delay: float,
+    ) -> None:
+        logger.info(
+            "connector_reconnect_scheduled connector_id=%s generation=%s "
+            "attempt=%s delay_seconds=%s",
+            self._connector_id,
+            generation,
+            retry_attempt,
+            delay,
+        )
 
     def _signal_loop(self, callback: Callable[..., None], *args: Any) -> None:
         loop = self._loop
@@ -339,6 +367,12 @@ class ConnectorRuntime:
             return
         if current.fault_code is None:
             current.fault_code = fault_code
+            logger.warning(
+                "connector_fault connector_id=%s generation=%s code=%s",
+                self._connector_id,
+                generation,
+                fault_code,
+            )
             self._wakeup.set()
 
     def _runner_done(
@@ -1218,6 +1252,11 @@ class ConnectorRuntime:
                     self._reset_backoff_initial * (2 ** (retry_attempt - 1)),
                     self._reset_backoff_max,
                 )
+                self._log_reconnect_scheduled(
+                    generation_number,
+                    retry_attempt,
+                    delay,
+                )
                 await self._backoff(delay)
                 if self._stop_requested:
                     self._transition(ConnectorState.STOPPING)
@@ -1246,6 +1285,11 @@ class ConnectorRuntime:
                 delay = min(
                     self._reset_backoff_initial * (2 ** (retry_attempt - 1)),
                     self._reset_backoff_max,
+                )
+                self._log_reconnect_scheduled(
+                    generation_number,
+                    retry_attempt,
+                    delay,
                 )
                 await self._backoff(delay)
                 if self._stop_requested:
@@ -1300,6 +1344,11 @@ class ConnectorRuntime:
             delay = min(
                 self._reset_backoff_initial * (2 ** (retry_attempt - 1)),
                 self._reset_backoff_max,
+            )
+            self._log_reconnect_scheduled(
+                generation_number,
+                retry_attempt,
+                delay,
             )
             await self._backoff(delay)
             if self._stop_requested:

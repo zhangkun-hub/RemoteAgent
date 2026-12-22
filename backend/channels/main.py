@@ -5,21 +5,22 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 import re
 import signal
 import sys
 from collections.abc import Sequence
 from uuid import UUID
 
-from backend.channels.connector_worker import (
-    ConnectorWorkerConfig,
-    ConnectorWorkerExitCode,
-    create_connector_worker,
+from backend.logging_config import (
+    close_logging_handlers,
+    configure_connector_worker_logging,
 )
 
 
 logger = logging.getLogger(__name__)
 _PIPE_NAME = re.compile(r"[A-Za-z0-9._-]{1,200}")
+_INTERNAL_ERROR = 25
 
 
 def _uuid_argument(value: str) -> UUID:
@@ -59,12 +60,17 @@ def build_argument_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def parse_worker_config(
+def _parse_worker_arguments(
     argv: Sequence[str] | None = None,
-) -> ConnectorWorkerConfig:
-    namespace = build_argument_parser().parse_args(
+) -> argparse.Namespace:
+    return build_argument_parser().parse_args(
         list(argv) if argv is not None else None
     )
+
+
+def _config_from_arguments(namespace: argparse.Namespace):
+    from backend.channels.connector_worker import ConnectorWorkerConfig
+
     return ConnectorWorkerConfig(
         connector_id=namespace.connector_id,
         worker_generation=namespace.worker_generation,
@@ -72,43 +78,102 @@ def parse_worker_config(
     )
 
 
+def parse_worker_config(
+    argv: Sequence[str] | None = None,
+):
+    return _config_from_arguments(_parse_worker_arguments(argv))
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    config = parse_worker_config(argv)
+    namespace = _parse_worker_arguments(argv)
+    connector_id = namespace.connector_id
+    worker_generation = namespace.worker_generation
+    configure_connector_worker_logging(
+        connector_id,
+        os.environ.get("REMOTE_AGENT_LOG_FILE"),
+        level="INFO",
+    )
+    logger.info(
+        "connector_worker_process_started connector_id=%s "
+        "worker_generation=%s pid=%s",
+        connector_id,
+        worker_generation,
+        os.getpid(),
+    )
+    exit_code = _INTERNAL_ERROR
     try:
-        from backend.settings import get_settings
-        from backend.storage.database import SessionLocal
+        try:
+            from backend.channels.connector_worker import (
+                ConnectorWorkerExitCode,
+                create_connector_worker,
+            )
+            from backend.settings import get_settings
+            from backend.storage.database import SessionLocal
 
-        settings = get_settings()
-        worker = create_connector_worker(
-            config,
-            session_factory=SessionLocal,
-            settings=settings,
+            config = _config_from_arguments(namespace)
+            settings = get_settings()
+            worker = create_connector_worker(
+                config,
+                session_factory=SessionLocal,
+                settings=settings,
+            )
+            logger.info(
+                "connector_worker_process_initialized connector_id=%s "
+                "worker_generation=%s pid=%s",
+                connector_id,
+                worker_generation,
+                os.getpid(),
+            )
+        except Exception:
+            logger.error(
+                "connector_worker_initialization_failed connector_id=%s "
+                "worker_generation=%s pid=%s code=%s",
+                connector_id,
+                worker_generation,
+                os.getpid(),
+                _INTERNAL_ERROR,
+            )
+        else:
+            def request_stop(_signum, _frame) -> None:
+                worker.request_stop()
+
+            try:
+                for signum in (signal.SIGINT, signal.SIGTERM):
+                    signal.signal(signum, request_stop)
+                if hasattr(signal, "SIGBREAK"):
+                    signal.signal(signal.SIGBREAK, request_stop)
+                exit_code = int(asyncio.run(worker.run()))
+            except KeyboardInterrupt:
+                exit_code = int(ConnectorWorkerExitCode.INTERNAL_ERROR)
+                logger.error(
+                    "connector_worker_process_interrupted connector_id=%s "
+                    "worker_generation=%s pid=%s exit_code=%s",
+                    connector_id,
+                    worker_generation,
+                    os.getpid(),
+                    exit_code,
+                )
+            except Exception:
+                exit_code = _INTERNAL_ERROR
+                logger.error(
+                    "connector_worker_process_failed connector_id=%s "
+                    "worker_generation=%s pid=%s exit_code=%s",
+                    connector_id,
+                    worker_generation,
+                    os.getpid(),
+                    exit_code,
+                )
+    finally:
+        logger.info(
+            "connector_worker_process_exited connector_id=%s "
+            "worker_generation=%s pid=%s exit_code=%s",
+            connector_id,
+            worker_generation,
+            os.getpid(),
+            exit_code,
         )
-    except Exception:
-        logger.error(
-            "connector_worker_exit code=%s",
-            ConnectorWorkerExitCode.INTERNAL_ERROR.value,
-        )
-        return int(ConnectorWorkerExitCode.INTERNAL_ERROR)
-
-    def request_stop(_signum, _frame) -> None:
-        worker.request_stop()
-
-    for signum in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(signum, request_stop)
-    if hasattr(signal, "SIGBREAK"):
-        signal.signal(signal.SIGBREAK, request_stop)
-
-    try:
-        return int(asyncio.run(worker.run()))
-    except KeyboardInterrupt:
-        logger.error(
-            "connector_worker_exit code=%s",
-            ConnectorWorkerExitCode.INTERNAL_ERROR.value,
-        )
-        return int(ConnectorWorkerExitCode.INTERNAL_ERROR)
-    except Exception:
-        return int(ConnectorWorkerExitCode.INTERNAL_ERROR)
+        close_logging_handlers()
+    return exit_code
 
 
 if __name__ == "__main__":

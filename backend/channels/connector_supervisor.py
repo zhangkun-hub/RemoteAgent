@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 import math
+import logging
 import threading
 import time
 from typing import Any, Protocol
@@ -22,6 +23,8 @@ from backend.channels.connector_control import (
     ConnectorExpectedIdentity,
     ConnectorProtocolCode,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class ConnectorSupervisorState(StrEnum):
@@ -116,6 +119,7 @@ class ManagedWorkerProcess:
 class WorkerProcessStatus:
     root_exited: bool
     active_processes: int
+    exit_code: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.root_exited, bool):
@@ -128,6 +132,12 @@ class WorkerProcessStatus:
             raise ValueError(
                 "active_processes must be a non-negative integer"
             )
+        if self.exit_code is not None and (
+            isinstance(self.exit_code, bool)
+            or not isinstance(self.exit_code, int)
+            or self.exit_code < 0
+        ):
+            raise ValueError("exit_code must be a non-negative integer or None")
 
 
 class WorkerProcessController(Protocol):
@@ -195,6 +205,7 @@ class _Generation:
     control: ConnectorControlLike | None = None
     process: ManagedWorkerProcess | None = None
     failure_code: str | None = None
+    last_exit_code: int | None = None
     stop_requested: bool = False
     control_stop_signaled: bool = False
     controller_stop_signaled: bool = False
@@ -299,6 +310,23 @@ class ConnectorSupervisorService:
             )
         record.state = next_state
         record.state_history.append(next_state)
+        process_id = (
+            record.process.process_id
+            if record.process is not None
+            else None
+        )
+        logger.info(
+            "connector_supervisor_state "
+            "connector_id=%s worker_generation=%s pid=%s state=%s "
+            "failure_code=%s exit_code=%s cleanup_confirmed=%s",
+            record.connector_id,
+            record.generation,
+            process_id,
+            next_state.value,
+            record.failure_code,
+            record.last_exit_code,
+            record.cleanup_confirmed,
+        )
         self._condition.notify_all()
 
     def snapshot(self, connector_id: UUID) -> ConnectorSupervisorSnapshot:
@@ -365,6 +393,9 @@ class ConnectorSupervisorService:
             return None
         if not isinstance(status, WorkerProcessStatus):
             return None
+        if status.exit_code is not None:
+            with self._condition:
+                record.last_exit_code = status.exit_code
         return status.root_exited, status.active_processes
 
     def _confirmed_exit(self, record: _Generation) -> bool:
@@ -396,14 +427,14 @@ class ConnectorSupervisorService:
                 process,
                 timeout_seconds=self._force_timeout,
             )
-            status = self._controller.inspect(process)
+            status = self._read_process_status(record)
         except Exception:
             return False
         return bool(
             exited
-            and isinstance(status, WorkerProcessStatus)
-            and status.root_exited
-            and status.active_processes == 0
+            and status is not None
+            and status[0] is True
+            and status[1] == 0
         )
 
     def _finish_cleanup_locked(
