@@ -48,6 +48,34 @@ from backend.storage.models import ChannelConnector
 
 logger = logging.getLogger(__name__)
 _PIPE_NAME = re.compile(r"[A-Za-z0-9._-]{1,200}")
+_INBOX_RESULT_EVENTS = {
+    "accepted": "inbound_command_accepted",
+    "invalid_command": "invalid_command",
+    "inbound_unauthorized": "inbound_unauthorized",
+    "database_busy": "database_busy",
+    "internal_error": "internal_error",
+    "worker_unavailable": "worker_unavailable",
+    "message_identifier_conflict": "message_identifier_conflict",
+    "inbound_conflict": "inbound_conflict",
+    "connector_unavailable": "connector_unavailable",
+    "invalid_frame": "invalid_frame",
+    "unsupported_command": "unsupported_command",
+    "unsupported_message_type": "unsupported_message_type",
+    "unsupported_chat_type": "unsupported_chat_type",
+    "bot_mismatch": "bot_mismatch",
+    "invalid_message_id": "invalid_message_id",
+    "invalid_sender": "invalid_sender",
+    "invalid_text": "invalid_text",
+    "queue_full": "queue_full",
+    "stale_connection": "stale_connection",
+    "connection_unavailable": "connection_unavailable",
+}
+_INBOX_EVENT_NAMES = frozenset(
+    {
+        "inbound_text_frame_received",
+        *_INBOX_RESULT_EVENTS.values(),
+    }
+)
 
 
 class ConnectorWorkerExitCode(IntEnum):
@@ -786,11 +814,38 @@ def build_connector_runtime(
 ) -> ConnectorRuntime:
     """Build the production runtime while keeping SDK and credentials injectable."""
     expected_bot_id = _load_connector_bot_id(connector_id, session_factory)
+
+    def log_inbox_event(event_name: str) -> None:
+        if event_name not in _INBOX_EVENT_NAMES:
+            return
+        try:
+            logger.info(
+                "connector_inbox_event connector_id=%s "
+                "worker_generation=%s pid=%s event=%s",
+                connector_id,
+                worker_generation,
+                os.getpid(),
+                event_name,
+            )
+        except Exception:
+            pass
+
+    def inbox_event_sink(code: str) -> None:
+        if not isinstance(code, str):
+            return
+        event_name = _INBOX_RESULT_EVENTS.get(code)
+        if event_name is not None:
+            log_inbox_event(event_name)
+
+    def observe_text_frame(_frame: object) -> None:
+        log_inbox_event("inbound_text_frame_received")
+
     inbox_runner = InboxRunner(
         session_factory,
         connector_id,
         expected_bot_id,
         settings=settings,
+        event_sink=inbox_event_sink,
     )
 
     def log_sdk_event(event_code: str) -> None:
@@ -806,12 +861,16 @@ def build_connector_runtime(
         )
 
     def factory_builder(callbacks):
+        def configure_client(client: Any) -> None:
+            client.on("message.text", observe_text_frame)
+            callbacks.configure_client(client)
+
         return WeComClientFactory(
             session_factory,
             credential_store=credential_store,
             sdk_loader=sdk_loader,
             logger_sink=log_sdk_event,
-            client_configure=callbacks.configure_client,
+            client_configure=configure_client,
         )
 
     def outbox_runner_builder(generation, _handle, sender):

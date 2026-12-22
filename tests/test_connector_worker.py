@@ -944,6 +944,148 @@ def test_runtime_builder_injects_fake_sdk_and_credentials_without_reading_secret
     engine.dispose()
 
 
+def test_runtime_builder_logs_fixed_inbound_events_without_message_content(
+    caplog,
+    monkeypatch,
+):
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    connector_id = uuid4()
+    worker_generation = uuid4()
+    connector_bot_id = "connector-worker-bot"
+    with factory() as db:
+        db.add(
+            ChannelConnector(
+                id=connector_id,
+                channel_type="wecom",
+                enabled=True,
+                bot_id=connector_bot_id,
+                secret_target=get_channel_secret_target(connector_id),
+            )
+        )
+        db.commit()
+
+    runtime = build_connector_runtime(
+        connector_id,
+        worker_generation=worker_generation,
+        session_factory=factory,
+        settings=Settings(),
+        credential_store=TrackingCredentialStore(),
+        sdk_loader=lambda: (object, object),
+    )
+    callbacks = GenerationCallbacks(
+        generation=1,
+        staging=InboundStagingQueue(),
+        _request_reset=lambda _code: None,
+    )
+    client_factory = runtime._factory_builder(callbacks)
+
+    class Client:
+        is_connected = True
+
+        def __init__(self):
+            self.handlers = {}
+
+        def on(self, event_name, callback):
+            self.handlers.setdefault(event_name, []).append(callback)
+
+        def emit(self, event_name, *args):
+            for callback in self.handlers.get(event_name, []):
+                callback(*args)
+
+    def frame(message_id: str, content: str):
+        return {
+            "cmd": "aibot_msg_callback",
+            "headers": {"req_id": f"req-{message_id}"},
+            "body": {
+                "msgid": message_id,
+                "aibotid": connector_bot_id,
+                "chattype": "single",
+                "from": {"userid": "ZhangKun"},
+                "msgtype": "text",
+                "text": {"content": content},
+            },
+        }
+
+    client = Client()
+    client_factory._client_configure(client)
+    assert len(client.handlers["message.text"]) == 2
+    message_marker = "SYNTHETIC_PRIVATE_MESSAGE_BODY"
+    inbox = runtime._inbox_runner
+    token = inbox.activate_connection(
+        WeComClientHandle(connector_id=connector_id, client=client)
+    )
+
+    caplog.set_level(
+        logging.INFO,
+        logger="backend.channels.connector_worker",
+    )
+    client.emit(
+        "message.text",
+        frame("platform-message-1", message_marker),
+    )
+    rejected = inbox.submit_frame(
+        token,
+        frame("platform-message-2", message_marker),
+    )
+    assert rejected.accepted is False
+    assert rejected.code == "invalid_command"
+
+    accepted = inbox.submit_frame(
+        token,
+        frame("platform-message-3", f"/status {uuid4()}"),
+    )
+    assert accepted.accepted is True
+
+    event_sink = inbox._event_sink
+    assert callable(event_sink)
+    for code in (
+        "inbound_unauthorized",
+        "database_busy",
+        "internal_error",
+        "unsupported_chat_type",
+    ):
+        event_sink(code)
+    event_sink("synthetic_unknown_event_marker")
+
+    for event_name in (
+        "inbound_text_frame_received",
+        "invalid_command",
+        "inbound_command_accepted",
+        "inbound_unauthorized",
+        "database_busy",
+        "internal_error",
+        "unsupported_chat_type",
+    ):
+        assert f"event={event_name}" in caplog.text
+    assert caplog.text.count("event=inbound_text_frame_received") == 1
+    assert caplog.text.count("event=invalid_command") == 1
+    assert caplog.text.count("event=inbound_command_accepted") == 1
+    assert f"connector_id={connector_id}" in caplog.text
+    assert f"worker_generation={worker_generation}" in caplog.text
+    assert "pid=" in caplog.text
+    assert message_marker not in caplog.text
+    assert "synthetic_unknown_event_marker" not in caplog.text
+
+    import backend.channels.connector_worker as worker_module
+
+    def fail_log(*_args, **_kwargs):
+        raise OSError("synthetic-log-failure")
+
+    monkeypatch.setattr(worker_module.logger, "info", fail_log)
+    assert inbox.submit_frame(
+        token,
+        frame("platform-message-4", message_marker),
+    ).code == "invalid_command"
+    client.emit(
+        "message.text",
+        frame("platform-message-5", message_marker),
+    )
+    event_sink("database_busy")
+    engine.dispose()
+
+
 def test_runtime_builder_reports_disabled_connector_with_fixed_code():
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(engine)
