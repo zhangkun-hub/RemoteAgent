@@ -31,6 +31,7 @@ from backend.storage.models.base import utc_now
 PREVIOUS_REVISION = "a8f3c2d9e4b1"
 CHANNEL_REVISION = "c1a7e6d4b902"
 WECOM_APP_REVISION = "4b2f8c7d9e1a"
+HEAD_REVISION = "2f6b9c4d8e1a"
 
 
 def _migrate(engine, revision: str, *, downgrade: bool = False) -> None:
@@ -82,27 +83,35 @@ def test_channel_schema_migration_and_constraints(tmp_path: Path):
                 title="schema-session",
                 status="active",
             )
-            task = Task(
-                session=remote_session,
-                project=project,
-                user=user,
-                agent_type="codex",
-                task_type="agent_task",
-                description="existing schema task",
-                status="pending_approval",
-                priority=5,
-            )
-            db.add_all([user, project, remote_session, task])
+            db.add_all([user, project, remote_session])
             db.flush()
+            task_id = uuid4()
+            db.execute(
+                text(
+                    "INSERT INTO tasks "
+                    "(id, session_id, project_id, user_id, agent_type, task_type, "
+                    "description, status, priority, created_at, updated_at) "
+                    "VALUES (:id, :session_id, :project_id, :user_id, 'codex', "
+                    "'agent_task', 'existing schema task', 'pending_approval', 5, "
+                    ":now, :now)"
+                ),
+                {
+                    "id": task_id.hex,
+                    "session_id": remote_session.id.hex,
+                    "project_id": project.id.hex,
+                    "user_id": user.id.hex,
+                    "now": utc_now().replace(tzinfo=None),
+                },
+            )
             approval = Approval(
-                task_id=task.id,
+                task_id=task_id,
                 approval_type="task_execution",
                 status="pending",
                 requested_by=user.id,
-                request_details={"task_id": str(task.id)},
+                request_details={"task_id": str(task_id)},
             )
             task_event = TaskEvent(
-                task_id=task.id,
+                task_id=task_id,
                 sequence=1,
                 event_type="task.created",
                 content="Existing event",
@@ -113,7 +122,6 @@ def test_channel_schema_migration_and_constraints(tmp_path: Path):
             user_id = user.id
             project_id = project.id
             session_id = remote_session.id
-            task_id = task.id
             approval_id = approval.id
             task_event_id = task_event.id
 
@@ -479,7 +487,7 @@ def test_channel_schema_migration_and_constraints(tmp_path: Path):
                 connection.execute(
                     text("SELECT version_num FROM alembic_version")
                 ).scalar_one()
-                == WECOM_APP_REVISION
+                == HEAD_REVISION
             )
 
         with Session(engine, expire_on_commit=False) as db:
@@ -1097,7 +1105,7 @@ def test_channel_schema_migration_and_constraints(tmp_path: Path):
                 connection.execute(
                     text("SELECT version_num FROM alembic_version")
                 ).scalar_one()
-                    == WECOM_APP_REVISION
+                    == HEAD_REVISION
             )
     finally:
         engine.dispose()

@@ -1016,6 +1016,9 @@ def _session(
     }
 
 
+_FINAL_ANSWER_UNSET = object()
+
+
 def _task(
     task_id: str,
     project_id: str,
@@ -1026,8 +1029,10 @@ def _task(
     result_summary: str | None = None,
     error_message: str | None = None,
     exit_code: int | None = None,
+    final_answer: object = _FINAL_ANSWER_UNSET,
+    final_answer_truncated: bool = False,
 ) -> dict:
-    return {
+    payload = {
         "id": task_id,
         "session_id": session_id,
         "project_id": project_id,
@@ -1051,6 +1056,10 @@ def _task(
         "created_at": "2026-12-19T12:00:00Z",
         "updated_at": "2026-12-19T12:00:00Z",
     }
+    if final_answer is not _FINAL_ANSWER_UNSET:
+        payload["final_answer"] = final_answer
+        payload["final_answer_truncated"] = final_answer_truncated
+    return payload
 
 
 def _approval(
@@ -4026,6 +4035,156 @@ def test_task_results_and_execution_result_fields_are_structured_and_filtered():
         "expanded": "true",
         "toggleText": "收起技术详情",
     }
+
+
+def test_task_detail_shows_final_answer_empty_answer_and_null_summary_fallback():
+    cases = (
+        (
+            "complete-final-answer",
+            "succeeded",
+            "Complete persisted answer",
+            False,
+            "Fallback summary must not appear",
+            ["最终答案", "Complete persisted answer"],
+            ["结果摘要", "Fallback summary must not appear"],
+        ),
+        (
+            "",
+            "succeeded",
+            "",
+            False,
+            "Fallback summary must not appear",
+            ["最终答案", "最终答案为空。"],
+            ["结果摘要", "Fallback summary must not appear"],
+        ),
+        (
+            None,
+            "succeeded",
+            None,
+            False,
+            "Historical summary fallback",
+            ["结果摘要", "Historical summary fallback"],
+            ["最终答案"],
+        ),
+    )
+    for answer, status, persisted, truncated, summary, expected, hidden in cases:
+        task = _task(
+            "task-1",
+            "project-1",
+            "session-1",
+            "Final answer task",
+            status=status,
+            result_summary=summary,
+            final_answer=persisted,
+            final_answer_truncated=truncated,
+        )
+        result = _run_frontend(
+            [
+                _authenticated_me(),
+                _projects_response([]),
+                _history_response([task]),
+                _json_response(200, task),
+                _json_response(
+                    200,
+                    [_event(1, "task.created", task_id="task-1")],
+                ),
+            ],
+            """
+            const e = test.elements;
+            e["history-list"].children[0].children[1].dispatch("click");
+            await test.waitFor(
+              () =>
+                e["task-detail-load-status"].dataset.state === "ready" &&
+                e["task-events-status"].dataset.state === "ready",
+              "task final answer",
+            );
+            return e["task-detail-body"].textContent;
+            """,
+        )
+        body = result["result"]
+        for item in expected:
+            assert item in body
+        for item in hidden:
+            assert item not in body
+
+
+def test_long_final_answer_is_safe_expandable_copyable_and_marks_truncation():
+    answer = "<img src=x onerror=window.__xss_test__=true>" + ("A" * 1900)
+    task = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        "Long final answer",
+        status="succeeded",
+        result_summary="Summary fallback must not replace final answer",
+        final_answer=answer,
+        final_answer_truncated=True,
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _history_response([task]),
+            _json_response(200, task),
+            _json_response(
+                200,
+                [_event(1, "task.created", task_id="task-1")],
+            ),
+        ],
+        """
+        const e = test.elements;
+        e["history-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () =>
+            e["task-detail-load-status"].dataset.state === "ready" &&
+            e["task-events-status"].dataset.state === "ready",
+          "long final answer",
+        );
+        const nodes = [];
+        const visit = (node) => {
+          nodes.push(node);
+          for (const child of node.children || []) visit(child);
+        };
+        visit(e["task-detail-body"]);
+        const toggle = nodes.find(
+          (node) =>
+            node.textContent === "展开全部",
+        );
+        const copy = nodes.find(
+          (node) =>
+            node.getAttribute("aria-label") === "复制最终答案",
+        );
+        const content = nodes.find(
+          (node) =>
+            node.className === "detail-content-text" &&
+            node.textContent.includes("<img"),
+        );
+        toggle.dispatch("click");
+        copy.dispatch("click");
+        await test.waitFor(
+          () => test.clipboardCalls.length === 1,
+          "final answer copy",
+        );
+        return {
+          body: e["task-detail-body"].textContent,
+          collapsed: content.dataset.collapsed,
+          expanded: toggle.getAttribute("aria-expanded"),
+          clipboard: test.clipboardCalls[0],
+          xss: Boolean(window.__xss_test__),
+        };
+        """,
+    )
+    payload = result["result"]
+    assert answer in payload["body"]
+    assert "Summary fallback must not replace final answer" not in payload["body"]
+    assert (
+        "Final answer was truncated; the displayed content is incomplete."
+        in payload["body"]
+    )
+    assert payload["collapsed"] == "false"
+    assert payload["expanded"] == "true"
+    assert payload["clipboard"] == answer
+    assert payload["xss"] is False
 
 
 def test_multiple_validation_reports_render_known_statuses_and_ignore_invalid_fields():

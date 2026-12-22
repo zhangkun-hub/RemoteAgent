@@ -219,6 +219,264 @@ def test_worker_registers_heartbeats_executes_and_stops(file_store):
 
 
 @pytest.mark.parametrize(
+    ("adapter_answer", "adapter_truncated", "expected_answer", "expected_truncated"),
+    [
+        ("complete persisted answer", False, "complete persisted answer", False),
+        (None, False, None, False),
+        ("", False, "", False),
+        ("already capped", True, "already capped", True),
+    ],
+)
+def test_worker_finalization_persists_final_answer_values(
+    file_store,
+    adapter_answer,
+    adapter_truncated,
+    expected_answer,
+    expected_truncated,
+):
+    _engine, factory = file_store
+    task_id, *_ = add_task(factory)
+
+    class ResultAdapter(MockAdapter):
+        def execute(self, _task, *, emit, cancellation_requested, process_supervisor):
+            return AdapterResult(
+                True,
+                "summary unchanged",
+                exit_code=0,
+                final_answer=adapter_answer,
+                final_answer_truncated=adapter_truncated,
+            )
+
+    worker = make_worker(
+        factory,
+        Settings(worker_heartbeat_interval=0.1, worker_stale_after=1),
+        f"final-answer-{uuid4().hex}",
+        adapter=ResultAdapter(),
+    )
+    worker.start()
+    try:
+        assert worker.run_once() is True
+    finally:
+        worker.stop()
+        worker._shutdown()
+    with factory() as db:
+        task = db.get(Task, task_id)
+        assert task.status == "succeeded"
+        assert task.result_summary == "summary unchanged"
+        assert task.final_answer == expected_answer
+        assert task.final_answer_truncated is expected_truncated
+
+
+def test_worker_finalization_caps_overlong_final_answer(file_store):
+    _engine, factory = file_store
+    task_id, *_ = add_task(factory)
+    overlong = "x" * 100_001
+
+    class OverlongAdapter(MockAdapter):
+        def execute(self, _task, *, emit, cancellation_requested, process_supervisor):
+            return AdapterResult(
+                True,
+                "summary",
+                exit_code=0,
+                final_answer=overlong,
+                final_answer_truncated=False,
+            )
+
+    worker = make_worker(
+        factory,
+        Settings(worker_heartbeat_interval=0.1, worker_stale_after=1),
+        f"overlong-{uuid4().hex}",
+        adapter=OverlongAdapter(),
+    )
+    worker.start()
+    try:
+        assert worker.run_once() is True
+    finally:
+        worker.stop()
+        worker._shutdown()
+    with factory() as db:
+        task = db.get(Task, task_id)
+        assert task.final_answer == overlong[:100_000]
+        assert len(task.final_answer) == 100_000
+        assert task.final_answer_truncated is True
+
+
+def test_cancelled_finalization_clears_answer_and_repeated_finish_keeps_first(file_store):
+    _engine, factory = file_store
+    task_id, *_ = add_task(factory)
+    worker = make_worker(
+        factory,
+        Settings(worker_heartbeat_interval=0.1, worker_stale_after=1),
+        f"finish-idempotency-{uuid4().hex}",
+    )
+    with factory() as db:
+        TaskStateMachine(db).transition(task_id, "running", "task.started")
+        task = db.get(Task, task_id)
+        append_event(db, task, "task.cancel_requested")
+        db.add(
+            WorkerRecord(
+                worker_id=worker.worker_id,
+                instance_id=worker.instance_id,
+                status="running",
+                current_task_id=task_id,
+                last_heartbeat=utc_now(),
+            )
+        )
+        db.commit()
+
+    result = AdapterResult(
+        True,
+        "summary",
+        exit_code=0,
+        final_answer="must be cleared by cancelled status",
+        final_answer_truncated=True,
+    )
+    worker._finish(
+        task_id,
+        "succeeded",
+        "task.succeeded",
+        content="done",
+        result_summary="summary",
+        execution_result=result,
+    )
+    with factory() as db:
+        task = db.get(Task, task_id)
+        assert task.status == "cancelled"
+        assert task.final_answer is None
+        assert task.final_answer_truncated is False
+
+    success_task_id, *_ = add_task(factory)
+    with factory() as db:
+        TaskStateMachine(db).transition(
+            success_task_id,
+            "running",
+            "task.started",
+        )
+        record = db.scalar(
+            select(WorkerRecord).where(
+                WorkerRecord.worker_id == worker.worker_id,
+                WorkerRecord.instance_id == worker.instance_id,
+            )
+        )
+        record.status = "running"
+        record.current_task_id = success_task_id
+        record.last_heartbeat = utc_now()
+        db.commit()
+    first = AdapterResult(
+        True,
+        "first",
+        exit_code=0,
+        final_answer="first persisted answer",
+    )
+    second = AdapterResult(
+        True,
+        "second",
+        exit_code=0,
+        final_answer="second must not overwrite",
+        final_answer_truncated=True,
+    )
+    worker._finish(
+        success_task_id,
+        "succeeded",
+        "task.succeeded",
+        content="first",
+        result_summary="first",
+        execution_result=first,
+    )
+    worker._finish(
+        success_task_id,
+        "failed",
+        "task.failed",
+        content="second",
+        result_summary="second",
+        execution_result=second,
+    )
+    with factory() as db:
+        task = db.get(Task, success_task_id)
+        assert task.status == "succeeded"
+        assert task.final_answer == "first persisted answer"
+        assert task.final_answer_truncated is False
+        events = list(
+            db.scalars(
+                select(TaskEvent).where(
+                    TaskEvent.task_id == success_task_id,
+                    TaskEvent.event_type.in_(
+                        ["task.succeeded", "task.failed"]
+                    ),
+                )
+            )
+        )
+        assert len(events) == 1
+
+
+def test_finalization_without_execution_result_clears_only_cancelled_answer(file_store):
+    _engine, factory = file_store
+    worker = make_worker(
+        factory,
+        Settings(worker_heartbeat_interval=0.1, worker_stale_after=1),
+        f"missing-result-{uuid4().hex}",
+    )
+
+    cancelled_task_id, *_ = add_task(factory)
+    failed_task_id, *_ = add_task(factory)
+    with factory() as db:
+        TaskStateMachine(db).transition(
+            cancelled_task_id,
+            "running",
+            "task.started",
+        )
+        cancelled_task = db.get(Task, cancelled_task_id)
+        cancelled_task.final_answer = "stale answer from an invalid transition"
+        cancelled_task.final_answer_truncated = True
+        TaskStateMachine(db).transition(
+            failed_task_id,
+            "running",
+            "task.started",
+        )
+        db.add(
+            WorkerRecord(
+                worker_id=worker.worker_id,
+                instance_id=worker.instance_id,
+                status="running",
+                current_task_id=cancelled_task_id,
+                last_heartbeat=utc_now(),
+            )
+        )
+        db.commit()
+
+    worker._finish(
+        cancelled_task_id,
+        "cancelled",
+        "task.cancelled",
+        content="cancelled",
+    )
+    with factory() as db:
+        cancelled_task = db.get(Task, cancelled_task_id)
+        assert cancelled_task.status == "cancelled"
+        assert cancelled_task.final_answer is None
+        assert cancelled_task.final_answer_truncated is False
+        record = db.scalar(
+            select(WorkerRecord).where(WorkerRecord.worker_id == worker.worker_id)
+        )
+        record.status = "running"
+        record.current_task_id = failed_task_id
+        db.commit()
+
+    worker._finish(
+        failed_task_id,
+        "failed",
+        "task.failed",
+        content="failed without an adapter result",
+        error_message="adapter failed before returning a result",
+    )
+    with factory() as db:
+        failed_task = db.get(Task, failed_task_id)
+        assert failed_task.status == "failed"
+        assert failed_task.final_answer is None
+        assert failed_task.final_answer_truncated is False
+
+
+@pytest.mark.parametrize(
     ("mode", "expected"),
     [("failure", "failed"), ("exception", "failed"), ("timeout", "timed_out")],
 )

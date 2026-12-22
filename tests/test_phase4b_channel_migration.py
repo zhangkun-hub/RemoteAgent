@@ -246,7 +246,7 @@ def test_upgrade_preserves_wecom_and_defaults_outbox_to_markdown(
     try:
         _migrate(engine, BASE_CHANNEL_REVISION)
         connector_id, outbox_id = _seed_old_channel_data(engine)
-        _migrate(engine, "head")
+        _migrate(engine, WECOM_APP_REVISION)
 
         with Session(engine, expire_on_commit=False) as db:
             connector = db.get(ChannelConnector, connector_id)
@@ -275,7 +275,7 @@ def test_downgrade_guards_before_any_ddl(tmp_path, guard):
     try:
         _migrate(engine, BASE_CHANNEL_REVISION)
         connector_id, outbox_id = _seed_old_channel_data(engine)
-        _migrate(engine, "head")
+        _migrate(engine, WECOM_APP_REVISION)
         with Session(engine, expire_on_commit=False) as db:
             if guard == "wecom_app":
                 db.add(
@@ -347,13 +347,13 @@ def test_downgrade_reupgrade_without_new_domain_data(tmp_path):
     try:
         _migrate(engine, BASE_CHANNEL_REVISION)
         connector_id, outbox_id = _seed_old_channel_data(engine)
-        _migrate(engine, "head")
+        _migrate(engine, WECOM_APP_REVISION)
         _migrate(engine, BASE_CHANNEL_REVISION, downgrade=True)
         with engine.connect() as connection:
             assert connection.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one() == BASE_CHANNEL_REVISION
-        _migrate(engine, "head")
+        _migrate(engine, WECOM_APP_REVISION)
         with Session(engine, expire_on_commit=False) as db:
             connector = db.get(ChannelConnector, connector_id)
             outbox = db.get(ChannelOutboxMessage, outbox_id)
@@ -378,7 +378,7 @@ def test_migration_preserves_original_foreign_keys_off_setting(tmp_path):
     try:
         _migrate(engine, BASE_CHANNEL_REVISION)
         _seed_old_channel_data(engine)
-        _migrate(engine, "head")
+        _migrate(engine, WECOM_APP_REVISION)
         with engine.connect() as connection:
             assert connection.execute(
                 text("PRAGMA foreign_keys")
@@ -426,7 +426,7 @@ def test_upgrade_failure_rolls_back_all_ddl_and_can_retry(
                     RuntimeError,
                     match="injected after connector batch",
                 ):
-                    _migrate(engine, "head")
+                    _migrate(engine, WECOM_APP_REVISION)
         elif failure_point == "outbox_rebuild":
 
             def fail_during_outbox_rebuild(
@@ -451,7 +451,7 @@ def test_upgrade_failure_rolls_back_all_ddl_and_can_retry(
                     RuntimeError,
                     match="injected during outbox rebuild",
                 ):
-                    _migrate(engine, "head")
+                    _migrate(engine, WECOM_APP_REVISION)
             finally:
                 event.remove(
                     engine,
@@ -473,11 +473,11 @@ def test_upgrade_failure_rolls_back_all_ddl_and_can_retry(
                     RuntimeError,
                     match="injected after callback table creation",
                 ):
-                    _migrate(engine, "head")
+                    _migrate(engine, WECOM_APP_REVISION)
 
         assert _database_snapshot(engine) == before
 
-        _migrate(engine, "head")
+        _migrate(engine, WECOM_APP_REVISION)
         _assert_upgrade_applied(engine, connector_id, outbox_id)
     finally:
         engine.dispose()
@@ -496,7 +496,7 @@ def test_downgrade_failure_rolls_back_all_ddl_and_can_retry(
     try:
         _migrate(engine, BASE_CHANNEL_REVISION)
         connector_id, outbox_id = _seed_old_channel_data(engine)
-        _migrate(engine, "head")
+        _migrate(engine, WECOM_APP_REVISION)
         before = _database_snapshot(engine)
         original = alembic_op.batch_alter_table
 
@@ -613,7 +613,7 @@ def test_supplied_connection_restores_foreign_keys_before_return(
             raw = connection.connection.driver_connection
             assert raw.execute("PRAGMA foreign_keys").fetchone()[0] == expected
 
-            _migrate_connection(connection, "head")
+            _migrate_connection(connection, WECOM_APP_REVISION)
             assert raw.execute("PRAGMA foreign_keys").fetchone()[0] == expected
             assert raw.execute("PRAGMA foreign_key_check").fetchall() == []
 
@@ -624,7 +624,7 @@ def test_supplied_connection_restores_foreign_keys_before_return(
             )
             assert raw.execute("PRAGMA foreign_keys").fetchone()[0] == expected
 
-            _migrate_connection(connection, "head")
+            _migrate_connection(connection, WECOM_APP_REVISION)
             assert raw.execute("PRAGMA foreign_keys").fetchone()[0] == expected
 
         with engine.connect() as reused:
@@ -654,7 +654,7 @@ def test_multi_revision_restores_before_next_revision(tmp_path):
         _migrate(engine, "a8f3c2d9e4b1")
         with engine.connect() as connection:
             raw = connection.connection.driver_connection
-            _migrate_connection(connection, "head")
+            _migrate_connection(connection, WECOM_APP_REVISION)
             assert raw.execute("PRAGMA foreign_keys").fetchone()[0] == 1
 
             trace = []
@@ -710,7 +710,7 @@ def test_existing_physical_transaction_is_rejected_unchanged(tmp_path):
                 RuntimeError,
                 match="existing physical transaction",
             ):
-                _migrate_connection(connection, "head")
+                _migrate_connection(connection, WECOM_APP_REVISION)
 
             assert raw.in_transaction is True
             assert raw.execute("PRAGMA foreign_keys").fetchone()[0] == 1
@@ -763,7 +763,7 @@ def test_existing_sqlalchemy_transaction_is_rejected_unchanged(tmp_path):
                 RuntimeError,
                 match="existing SQLAlchemy transaction",
             ):
-                _migrate_connection(connection, "head")
+                _migrate_connection(connection, WECOM_APP_REVISION)
 
             assert connection.in_transaction() is True
             assert connection.execute(
@@ -818,7 +818,7 @@ def test_revision_update_failure_rolls_back_and_can_retry(tmp_path):
                 RuntimeError,
                 match="injected revision update failure",
             ):
-                _migrate(engine, "head")
+                _migrate(engine, WECOM_APP_REVISION)
         finally:
             event.remove(
                 engine,
@@ -827,7 +827,7 @@ def test_revision_update_failure_rolls_back_and_can_retry(tmp_path):
             )
 
         assert _database_snapshot(engine) == before
-        _migrate(engine, "head")
+        _migrate(engine, WECOM_APP_REVISION)
         _assert_upgrade_applied(engine, connector_id, outbox_id)
     finally:
         engine.dispose()
@@ -848,7 +848,7 @@ def test_commit_stage_failure_rolls_back_and_can_retry(tmp_path):
         event.listen(engine, "commit", fail_commit)
         try:
             with pytest.raises(RuntimeError) as caught:
-                _migrate(engine, "head")
+                _migrate(engine, WECOM_APP_REVISION)
         finally:
             event.remove(engine, "commit", fail_commit)
 
@@ -859,7 +859,7 @@ def test_commit_stage_failure_rolls_back_and_can_retry(tmp_path):
         assert caught.value.original_error is commit_error
         assert caught.value.connection_invalidated is False
         assert _database_snapshot(engine) == before
-        _migrate(engine, "head")
+        _migrate(engine, WECOM_APP_REVISION)
         _assert_upgrade_applied(engine, connector_id, outbox_id)
     finally:
         engine.dispose()
@@ -919,7 +919,7 @@ def test_commit_preflight_foreign_key_check_rolls_back(tmp_path):
                 RuntimeError,
                 match="foreign_key_check failed",
             ):
-                _migrate(engine, "head")
+                _migrate(engine, WECOM_APP_REVISION)
         finally:
             event.remove(
                 engine,
@@ -929,7 +929,7 @@ def test_commit_preflight_foreign_key_check_rolls_back(tmp_path):
 
         assert injected is True
         assert _database_snapshot(engine) == before
-        _migrate(engine, "head")
+        _migrate(engine, WECOM_APP_REVISION)
         _assert_upgrade_applied(engine, connector_id, outbox_id)
     finally:
         engine.dispose()
@@ -987,7 +987,7 @@ def test_restore_failure_reports_committed_migration_and_invalidates(tmp_path):
                 RuntimeError,
                 match="migration committed but foreign_keys restoration failed",
             ):
-                _migrate(engine, "head")
+                _migrate(engine, WECOM_APP_REVISION)
         finally:
             event.remove(
                 engine,
@@ -1063,7 +1063,7 @@ def test_restore_failure_reports_rolled_back_migration_and_invalidates(
                     "foreign_keys restoration failed"
                 ),
             ):
-                _migrate(engine, "head")
+                _migrate(engine, WECOM_APP_REVISION)
         finally:
             event.remove(
                 engine,
@@ -1170,7 +1170,7 @@ def test_rollback_failure_after_migration_error_invalidates_connection(
             with engine.connect() as connection:
                 raw = connection.connection.driver_connection
                 with pytest.raises(RuntimeError) as caught:
-                    _migrate_connection(connection, "head")
+                    _migrate_connection(connection, WECOM_APP_REVISION)
 
                 assert caught.value.error_code == (
                     "transaction_state_unconfirmed"
@@ -1241,7 +1241,7 @@ def test_commit_and_rollback_failure_reports_unconfirmed_and_invalidates(
             with engine.connect() as connection:
                 raw = connection.connection.driver_connection
                 with pytest.raises(RuntimeError) as caught:
-                    _migrate_connection(connection, "head")
+                    _migrate_connection(connection, WECOM_APP_REVISION)
 
                 assert caught.value.error_code == (
                     "transaction_state_unconfirmed"
@@ -1314,7 +1314,7 @@ def test_connection_isolation_failure_is_not_reported_as_success(
                         fail_invalidate,
                     )
                     with pytest.raises(RuntimeError) as caught:
-                        _migrate_connection(connection, "head")
+                        _migrate_connection(connection, WECOM_APP_REVISION)
 
                 assert caught.value.error_code == (
                     "transaction_state_unconfirmed"
@@ -1409,7 +1409,7 @@ def test_commit_after_physical_success_is_unconfirmed(
             with engine.connect() as connection:
                 raw = connection.connection.driver_connection
                 with pytest.raises(RuntimeError) as caught:
-                    _migrate_connection(connection, "head")
+                    _migrate_connection(connection, WECOM_APP_REVISION)
 
                 assert caught.value.error_code == (
                     "transaction_state_unconfirmed"
@@ -1490,7 +1490,7 @@ def test_invalidation_then_raise_records_actual_invalidated_state(
                         invalidate_then_raise,
                     )
                     with pytest.raises(RuntimeError) as caught:
-                        _migrate_connection(connection, "head")
+                        _migrate_connection(connection, WECOM_APP_REVISION)
 
                 assert caught.value.transaction_state == "unconfirmed"
                 assert caught.value.connection_invalidated is True
@@ -1558,7 +1558,7 @@ def test_unreadable_isolation_state_is_reported_unconfirmed(
                         property(unreadable_invalidated),
                     )
                     with pytest.raises(RuntimeError) as caught:
-                        _migrate_connection(connection, "head")
+                        _migrate_connection(connection, WECOM_APP_REVISION)
 
                 assert caught.value.transaction_state == "unconfirmed"
                 assert caught.value.connection_invalidated is None

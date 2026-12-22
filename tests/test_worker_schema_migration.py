@@ -11,12 +11,13 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
-from backend.storage.models import Base, Project, SessionRecord, Task, User, Worker
+from backend.storage.models import Base, Project, SessionRecord, User, Worker
 from backend.storage.models.base import utc_now
 
 
 PREVIOUS_REVISION = "e663574735dd"
 WORKER_REVISION = "a8f3c2d9e4b1"
+HISTORICAL_TASK_COLUMNS = {"final_answer", "final_answer_truncated"}
 
 
 def _migrate(engine, revision: str, *, downgrade: bool = False) -> None:
@@ -36,7 +37,10 @@ def _worker_metadata_context(connection):
     def include_object(_object, name, _type, _reflected, _compare_to):
         return not (
             isinstance(name, str)
-            and name.startswith(("channel_", "ix_channel_", "uq_channel_"))
+            and (
+                name.startswith(("channel_", "ix_channel_", "uq_channel_"))
+                or (_type == "column" and name in HISTORICAL_TASK_COLUMNS)
+            )
         )
 
     return MigrationContext.configure(
@@ -339,28 +343,31 @@ def test_worker_schema_migration_and_constraints():
                 status="active",
             )
             remote_session = SessionRecord(user=user, project=project, title="test", status="active")
-            task = Task(
-                session=remote_session,
-                project=project,
-                user=user,
-                task_type="agent_task",
-                description="schema migration test",
-                status="queued",
-                priority=5,
-            )
-            second_task = Task(
-                session=remote_session,
-                project=project,
-                user=user,
-                task_type="agent_task",
-                description="second schema migration test",
-                status="queued",
-                priority=5,
-            )
-            db.add_all([user, project, remote_session, task, second_task])
+            db.add_all([user, project, remote_session])
             db.flush()
-            task_id = task.id
-            second_task_id = second_task.id
+            task_id = uuid4()
+            second_task_id = uuid4()
+            for legacy_task_id, description in (
+                (task_id, "schema migration test"),
+                (second_task_id, "second schema migration test"),
+            ):
+                db.execute(
+                    text(
+                        "INSERT INTO tasks "
+                        "(id, session_id, project_id, user_id, task_type, "
+                        "description, status, priority, created_at, updated_at) "
+                        "VALUES (:id, :session_id, :project_id, :user_id, "
+                        "'agent_task', :description, 'queued', 5, :now, :now)"
+                    ),
+                    {
+                        "id": legacy_task_id.hex,
+                        "session_id": remote_session.id.hex,
+                        "project_id": project.id.hex,
+                        "user_id": user.id.hex,
+                        "description": description,
+                        "now": now.replace(tzinfo=None),
+                    },
+                )
             first_instance_id = uuid4()
             first = Worker(
                 worker_id="worker-a",
@@ -368,7 +375,7 @@ def test_worker_schema_migration_and_constraints():
                 process_id=4321,
                 process_started_at=now,
                 status="running",
-                current_task=task,
+                current_task_id=task_id,
                 started_at=now,
             )
             second = Worker(
@@ -382,8 +389,11 @@ def test_worker_schema_migration_and_constraints():
             assert first.instance_id == first_instance_id
             assert first.process_started_at == now
             assert second.process_id is None and second.process_started_at is None
-            assert first.current_task.id == task_id
-            assert task.workers[0].worker_id == "worker-a"
+            assert first.current_task_id == task_id
+            assert (
+                db.query(Worker).filter_by(current_task_id=task_id).one().worker_id
+                == "worker-a"
+            )
             third.current_task_id = second_task_id
             db.commit()
 

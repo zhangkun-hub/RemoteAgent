@@ -747,7 +747,10 @@ def test_pending_survives_finish_exhaustion_and_resumes(file_store):
         assert adapter.calls == 1
         assert worker._pending_finalization is None
         with factory() as db:
-            assert db.get(Task, task_id).status == "succeeded"
+            task = db.get(Task, task_id)
+            assert task.status == "succeeded"
+            assert task.final_answer == "x"
+            assert task.final_answer_truncated is False
             record = db.scalar(
                 select(WorkerRecord).where(WorkerRecord.worker_id == worker.worker_id)
             )

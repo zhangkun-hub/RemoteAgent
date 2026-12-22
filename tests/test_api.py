@@ -80,10 +80,14 @@ def test_task_and_approval_api_flow(db, user, project, remote_session, monkeypat
                 return created, events, approvals, decided, final_task
         created, events, approvals, decided, final_task = asyncio.run(request())
         assert created.status_code == 201 and created.json()["status"] == "pending_approval"
+        assert "final_answer" not in created.json()
+        assert "final_answer_truncated" not in created.json()
         assert [event["sequence"] for event in events.json()] == [1, 2, 3]
         assert approvals.status_code == 200 and len(approvals.json()) == 1
         assert decided.status_code == 200 and decided.json()["status"] == "approved"
         assert final_task.json()["status"] == "queued"
+        assert final_task.json()["final_answer"] is None
+        assert final_task.json()["final_answer_truncated"] is False
     finally:
         app.dependency_overrides.clear()
 
@@ -106,6 +110,130 @@ def _development_override(user, db, monkeypatch):
         db.commit()
 
     app.dependency_overrides[get_db] = override_db
+
+
+def test_task_detail_returns_final_answer_but_list_omits_it(
+    db, user, project, remote_session, monkeypatch
+):
+    _development_override(user, db, monkeypatch)
+    task = Task(
+        user=user,
+        project=project,
+        session=remote_session,
+        task_type="agent_task",
+        description="Persist answer",
+        status="succeeded",
+        priority=5,
+        queued_at=utc_now(),
+        started_at=utc_now(),
+        finished_at=utc_now(),
+        result_summary="compact summary",
+        final_answer="complete " * 500,
+        final_answer_truncated=True,
+        policy_decision_required=False,
+    )
+    historical = Task(
+        user=user,
+        project=project,
+        session=remote_session,
+        task_type="agent_task",
+        description="Historical task",
+        status="failed",
+        priority=5,
+        queued_at=utc_now(),
+        started_at=utc_now(),
+        finished_at=utc_now(),
+        result_summary="historical summary",
+        policy_decision_required=False,
+    )
+    running = Task(
+        user=user,
+        project=project,
+        session=remote_session,
+        task_type="agent_task",
+        description="Running cancel response",
+        status="running",
+        priority=5,
+        queued_at=utc_now(),
+        started_at=utc_now(),
+        final_answer="not returned by compact cancel response",
+        policy_decision_required=False,
+    )
+    db.add_all([task, historical, running])
+    db.commit()
+    try:
+        async def request():
+            async with AsyncClient(
+                transport=ASGITransport(app=app),
+                base_url="http://test",
+            ) as client:
+                me = await client.get("/api/auth/me")
+                headers = {"X-CSRF-Token": me.json()["csrf_token"]}
+                detail = await client.get(f"/api/tasks/{task.id}")
+                history = await client.get(f"/api/tasks/{historical.id}")
+                listed = await client.get("/api/tasks?limit=100")
+                cancelled = await client.post(
+                    f"/api/tasks/{running.id}/cancel",
+                    headers=headers,
+                )
+                return detail, history, listed, cancelled
+
+        detail, history, listed, cancelled = asyncio.run(request())
+        assert detail.status_code == 200
+        assert detail.json()["final_answer"] == task.final_answer
+        assert detail.json()["final_answer_truncated"] is True
+        assert history.status_code == 200
+        assert history.json()["final_answer"] is None
+        assert history.json()["final_answer_truncated"] is False
+        assert history.json()["result_summary"] == "historical summary"
+        assert listed.status_code == 200
+        assert all(
+            "final_answer" not in item
+            and "final_answer_truncated" not in item
+            for item in listed.json()
+        )
+        assert cancelled.status_code == 200
+        assert cancelled.json()["status"] == "running"
+        assert "final_answer" not in cancelled.json()
+        assert "final_answer_truncated" not in cancelled.json()
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_task_detail_final_answer_preserves_owner_isolation(
+    db, user, other_user, project, remote_session, monkeypatch
+):
+    _development_override(user, db, monkeypatch)
+    task = Task(
+        user=user,
+        project=project,
+        session=remote_session,
+        task_type="agent_task",
+        description="Private answer",
+        status="succeeded",
+        priority=5,
+        queued_at=utc_now(),
+        started_at=utc_now(),
+        finished_at=utc_now(),
+        final_answer="private final answer",
+        policy_decision_required=False,
+    )
+    db.add(task)
+    db.commit()
+    app.dependency_overrides[get_current_user] = lambda: other_user
+    try:
+        async def request():
+            async with AsyncClient(
+                transport=ASGITransport(app=app),
+                base_url="http://test",
+            ) as client:
+                return await client.get(f"/api/tasks/{task.id}")
+
+        response = asyncio.run(request())
+        assert response.status_code == 404
+        assert "private final answer" not in response.text
+    finally:
+        app.dependency_overrides.clear()
 
 
 def test_events_api_returns_validation_spec_metadata(db, user, project, remote_session, monkeypatch):
