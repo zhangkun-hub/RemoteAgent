@@ -173,13 +173,25 @@ def test_secret_redaction_filter_still_redacts_assignments():
         logging.INFO,
         __file__,
         1,
-        "password=synthetic-secret token=synthetic-token",
+        (
+            "password=synthetic-secret "
+            'token="synthetic-token" '
+            '{"bot_id": "synthetic-bot", "secret": "synthetic-wecom"} '
+            "api_key:'synthetic-api-key'"
+        ),
         (),
         None,
     )
     assert redaction.filter(record) is True
-    assert "synthetic-secret" not in record.getMessage()
-    assert "synthetic-token" not in record.getMessage()
+    message = record.getMessage()
+    for value in (
+        "synthetic-secret",
+        "synthetic-token",
+        "synthetic-bot",
+        "synthetic-wecom",
+        "synthetic-api-key",
+    ):
+        assert value not in message
 
 
 def test_pytest_process_uses_temporary_log_template():

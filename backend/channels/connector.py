@@ -71,6 +71,7 @@ _STAGING_BUSINESS_REJECTION_CODES = frozenset(
 )
 
 _TERMINAL_STATES = frozenset({ConnectorState.STOPPED, ConnectorState.FAILED})
+_STARTUP_RECOVERY_BATCH_LIMIT = 100
 _ALLOWED_TRANSITIONS = {
     ConnectorState.STARTING: {
         ConnectorState.INITIALIZING,
@@ -731,14 +732,18 @@ class ConnectorRuntime:
                 result = await runner.run_once()
                 if generation.inbox_closing:
                     if generation.staging_remaining:
-                        if result.outcome not in {"empty", "retryable"}:
+                        if result.outcome not in {
+                            "empty",
+                            "retryable",
+                            "deferred",
+                        }:
                             continue
                     elif result.outcome == "empty":
                         return
                     if self._staging_deadline_expired(generation):
                         self._drop_staging_remaining(generation)
                         return
-                if result.outcome in {"empty", "retryable"}:
+                if result.outcome in {"empty", "retryable", "deferred"}:
                     idle_interval = self._inbox_idle_interval
                     deadline = generation.staging_deadline
                     if generation.inbox_closing and deadline is not None:
@@ -1090,6 +1095,18 @@ class ConnectorRuntime:
         self._stop_requested = True
         current = self._current_generation
         if current is None:
+            if self._inbox_runner is not None:
+                try:
+                    await asyncio.wait_for(
+                        self._inbox_runner.wait_until_idle(),
+                        timeout=self._shutdown_timeout_seconds,
+                    )
+                except asyncio.CancelledError:
+                    self._fail_uncertain_cancel_cleanup(None)
+                    raise
+                except Exception:
+                    self._fail_uncertain_cancel_cleanup(None)
+                    return
             self._finish_cancelled_stop()
             return
         cleaned = await self._drain_generation(current)
@@ -1119,6 +1136,18 @@ class ConnectorRuntime:
             raise
 
     async def _run_loop(self) -> ConnectorState:
+        if self._inbox_runner is not None:
+            for _ in range(_STARTUP_RECOVERY_BATCH_LIMIT):
+                if self._stop_requested:
+                    break
+                recovered = await self._inbox_runner.recover_persisted_once()
+                if recovered.outcome not in {
+                    "completed",
+                    "rejected",
+                    "failed",
+                    "not_claimed",
+                }:
+                    break
         retry_attempt = 0
 
         while True:

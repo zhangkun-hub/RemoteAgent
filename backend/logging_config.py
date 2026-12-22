@@ -14,8 +14,14 @@ PID_PLACEHOLDER = "{pid}"
 class SecretRedactionFilter(logging.Filter):
     """Redact common credential assignments before writing log records."""
 
+    _secret_key = (
+        r"(?:access[_-]?token|refresh[_-]?token|id[_-]?token|"
+        r"token|password|passwd|pwd|client[_-]?secret|secret|"
+        r"api[_-]?key|bot[_-]?id)"
+    )
     _secret_pattern = re.compile(
-        r"(?i)(\b(?:token|password|secret|api[_-]?key)\b\s*[=:]\s*)[^\s,;]+"
+        rf"(?i)((?<![A-Za-z0-9_-])[\"']?{_secret_key}[\"']?\s*[=:]\s*)"
+        r"(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;}\]]+)"
     )
 
     def filter(self, record: logging.LogRecord) -> bool:

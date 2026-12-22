@@ -625,6 +625,126 @@ def test_missing_sdk_is_fixed_error_and_module_imports_without_aibot(
     assert result.stdout.strip() == "WeComClientFactory"
 
 
+def test_official_sdk_1_0_2_public_interface_matches_factory():
+    import importlib.metadata
+    import inspect
+
+    from aibot import WSClient, WSClientOptions
+
+    assert importlib.metadata.version("wecom-aibot-python-sdk") == "1.0.2"
+    option_parameters = inspect.signature(WSClientOptions).parameters
+    assert {
+        "bot_id",
+        "secret",
+        "logger",
+        "max_reconnect_attempts",
+    } <= set(option_parameters)
+    assert {"self", "chatid", "body"} <= set(
+        inspect.signature(WSClient.send_message).parameters
+    )
+    assert isinstance(
+        inspect.getattr_static(WSClient, "is_connected"),
+        property,
+    )
+    assert {"self", "event", "f"} <= set(
+        inspect.signature(WSClient.on).parameters
+    )
+    assert wecom_client_module._default_sdk_loader() == (
+        WSClient,
+        WSClientOptions,
+    )
+
+    options = WSClientOptions(
+        bot_id="synthetic-audit-bot",
+        secret="synthetic-audit-secret",
+        logger=SafeSdkLogger(),
+        max_reconnect_attempts=0,
+    )
+    client = WSClient(options)
+    for event_name in (
+        "authenticated",
+        "message.text",
+        "error",
+        "disconnected",
+    ):
+        client.on(event_name, lambda *_args: None)
+    assert client.is_connected is False
+
+
+def test_debug_factory_startup_suppresses_websocket_loggers_and_redacts_frames(
+    channel_env,
+    monkeypatch,
+):
+    import io
+    import logging
+
+    from backend.channels.safe_logger import SDK_DEPENDENCY_LOGGERS
+    from backend.logging_config import SecretRedactionFilter
+
+    async def fake_authenticate(_self, _client, _safe_logger):
+        return None
+
+    monkeypatch.setattr(
+        WeComClientFactory,
+        "_authenticate",
+        fake_authenticate,
+    )
+    root = logging.getLogger()
+    original_handlers = list(root.handlers)
+    original_root_level = root.level
+    original_dependency_levels = {
+        name: logging.getLogger(name).level
+        for name in SDK_DEPENDENCY_LOGGERS
+    }
+    output = io.StringIO()
+    handler = logging.StreamHandler(output)
+    handler.addFilter(SecretRedactionFilter())
+    root.handlers = [handler]
+    root.setLevel(logging.DEBUG)
+    try:
+        async def scenario():
+            factory = WeComClientFactory(
+                channel_env.session_factory,
+                credential_store=channel_env.store,
+                auth_timeout_seconds=0.05,
+                cleanup_timeout_seconds=0.05,
+            )
+            handle = await factory.create(channel_env.connector_id)
+            try:
+                for name in SDK_DEPENDENCY_LOGGERS:
+                    assert (
+                        logging.getLogger(name).getEffectiveLevel()
+                        > logging.DEBUG
+                    )
+
+                # Simulate an unprotected dependency debug frame after startup:
+                # the application-level redaction filter must still protect it.
+                protocol_logger = logging.getLogger("websockets.protocol")
+                protocol_logger.setLevel(logging.DEBUG)
+                protocol_logger.debug(
+                    "> TEXT %s",
+                    '{"bot_id": "synthetic-bot", '
+                    '"secret": "synthetic-wecom-secret"}',
+                )
+                logging.getLogger("remoteagent.wecom.test").info(
+                    "wecom service ready"
+                )
+            finally:
+                await factory.close(handle)
+
+        asyncio.run(scenario())
+    finally:
+        for name, level in original_dependency_levels.items():
+            logging.getLogger(name).setLevel(level)
+        root.handlers = original_handlers
+        root.setLevel(original_root_level)
+
+    rendered = output.getvalue()
+    assert "synthetic-bot" not in rendered
+    assert "synthetic-wecom-secret" not in rendered
+    assert "wecom service ready" in rendered
+
+
 @pytest.mark.parametrize(
     "behavior_name",
     [

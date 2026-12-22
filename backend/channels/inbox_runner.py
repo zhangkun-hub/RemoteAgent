@@ -8,8 +8,11 @@ from dataclasses import dataclass
 import re
 import sqlite3
 import threading
+import time
 from typing import Any
 from uuid import UUID
+
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from backend.channels.commands import CommandParseError, parse_command
 from backend.channels.inbound import (
@@ -37,6 +40,9 @@ _TERMINAL_DUPLICATE_CODES = {
     "failed": "already_failed",
     "rejected": "already_rejected",
 }
+_TRANSIENT_RECOVERY_BACKOFF = (1.0, 2.0, 4.0, 8.0, 15.0, 30.0)
+_DETERMINISTIC_RECOVERY_BACKOFF = (5.0, 30.0, 120.0, 300.0)
+_RECOVERY_LIVE_BURST_LIMIT = 4
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -83,6 +89,14 @@ class _QueuedInboxEntry:
         )
 
 
+@dataclass(slots=True)
+class _RecoveryDeferral:
+    next_attempt_at: float
+    attempts: int
+    error_code: str
+    requires_review: bool = False
+
+
 class InboxRunner:
     def __init__(
         self,
@@ -94,6 +108,7 @@ class InboxRunner:
         settings: Settings | None = None,
         queue_capacity: int = 100,
         event_sink: Callable[[str], None] | None = None,
+        recovery_clock: Callable[[], float] | None = None,
     ) -> None:
         if (
             isinstance(queue_capacity, bool)
@@ -101,11 +116,13 @@ class InboxRunner:
             or not 1 <= queue_capacity <= 10_000
         ):
             raise ValueError("Invalid inbound queue capacity")
+        self._connector_id = connector_id
         self._adapter = WeComInboundAdapter(connector_id, expected_bot_id)
         self._session_factory = session_factory
         self._templates = dict(templates) if templates is not None else None
         self._settings = settings
         self._event_sink = event_sink
+        self._recovery_clock = recovery_clock or time.monotonic
         self._state_lock = threading.Lock()
         self._generation = 0
         self._active_token: InboundConnectionToken | None = None
@@ -119,6 +136,11 @@ class InboxRunner:
         self._inflight_generation: int | None = None
         self._inflight_task: asyncio.Task[InboxWorkerSummary] | None = None
         self._stale_generation_dropped = 0
+        self._recovery_deferrals: dict[UUID, _RecoveryDeferral] = {}
+        self._recovery_query_next_attempt = 0.0
+        self._recovery_query_attempts = 0
+        self._recovery_query_error_code: str | None = None
+        self._live_since_recovery = 0
 
     @property
     def stale_generation_dropped_count(self) -> int:
@@ -354,6 +376,199 @@ class InboxRunner:
                 connector_id,
                 inbound_id,
             )
+
+    def _active_recovery_deferrals(self, now: float) -> frozenset[UUID]:
+        return frozenset(
+            inbound_id
+            for inbound_id, state in self._recovery_deferrals.items()
+            if state.next_attempt_at > now
+        )
+
+    def _defer_recovery(
+        self,
+        inbound_id: UUID,
+        error: BaseException,
+        *,
+        now: float,
+    ) -> InboxWorkerSummary:
+        previous = self._recovery_deferrals.get(inbound_id)
+        attempts = 1 if previous is None else previous.attempts + 1
+        busy = self._is_sqlite_busy(error)
+        transient = busy or isinstance(
+            error,
+            (
+                OperationalError,
+                sqlite3.OperationalError,
+                OSError,
+                TimeoutError,
+            ),
+        )
+        deterministic = isinstance(
+            error,
+            (DomainError, IntegrityError, ValueError, TypeError, KeyError),
+        )
+        if transient:
+            delay = _TRANSIENT_RECOVERY_BACKOFF[
+                min(attempts - 1, len(_TRANSIENT_RECOVERY_BACKOFF) - 1)
+            ]
+            error_code = "database_busy" if busy else "recovery_retryable"
+            requires_review = False
+        elif deterministic:
+            review_threshold = len(_DETERMINISTIC_RECOVERY_BACKOFF)
+            requires_review = attempts >= review_threshold
+            delay = _DETERMINISTIC_RECOVERY_BACKOFF[
+                min(attempts - 1, review_threshold - 1)
+            ]
+            error_code = (
+                "recovery_requires_review"
+                if requires_review
+                else "recovery_deferred"
+            )
+        else:
+            requires_review = True
+            delay = float("inf")
+            error_code = "recovery_requires_review"
+        self._recovery_deferrals[inbound_id] = _RecoveryDeferral(
+            next_attempt_at=(
+                float("inf") if requires_review and not transient else now + delay
+            ),
+            attempts=attempts,
+            error_code=error_code,
+            requires_review=requires_review,
+        )
+        return InboxWorkerSummary(
+            outcome="deferred",
+            inbound_id=inbound_id,
+            result_code=error_code,
+            retryable=not requires_review or transient,
+        )
+
+    def _defer_recovery_lookup(
+        self,
+        error: BaseException,
+        *,
+        now: float,
+    ) -> InboxWorkerSummary:
+        self._recovery_query_attempts += 1
+        busy = self._is_sqlite_busy(error)
+        transient = busy or isinstance(
+            error,
+            (
+                OperationalError,
+                sqlite3.OperationalError,
+                OSError,
+                TimeoutError,
+            ),
+        )
+        if transient:
+            delay = _TRANSIENT_RECOVERY_BACKOFF[
+                min(
+                    self._recovery_query_attempts - 1,
+                    len(_TRANSIENT_RECOVERY_BACKOFF) - 1,
+                )
+            ]
+            error_code = "database_busy" if busy else "recovery_retryable"
+        else:
+            delay = float("inf")
+            error_code = "recovery_requires_review"
+        self._recovery_query_next_attempt = (
+            float("inf") if delay == float("inf") else now + delay
+        )
+        self._recovery_query_error_code = error_code
+        return InboxWorkerSummary(
+            outcome="deferred",
+            inbound_id=None,
+            result_code=error_code,
+            retryable=delay != float("inf"),
+        )
+
+    def _recover_next_persisted(self) -> InboxWorkerSummary:
+        now = self._recovery_clock()
+        if now < self._recovery_query_next_attempt:
+            return InboxWorkerSummary(
+                outcome="deferred",
+                inbound_id=None,
+                result_code=self._recovery_query_error_code,
+                retryable=(
+                    self._recovery_query_error_code
+                    != "recovery_requires_review"
+                ),
+            )
+        try:
+            with self._session_factory() as db:
+                inbound_id = self._new_inbox_service(
+                    db
+                ).next_recoverable_inbound_id(
+                    self._connector_id,
+                    excluded_ids=self._active_recovery_deferrals(now),
+                )
+        except Exception as error:
+            return self._defer_recovery_lookup(error, now=now)
+        self._recovery_query_attempts = 0
+        self._recovery_query_next_attempt = 0.0
+        self._recovery_query_error_code = None
+        if inbound_id is None:
+            return InboxWorkerSummary(
+                outcome="empty",
+                inbound_id=None,
+                result_code=None,
+                retryable=False,
+            )
+
+        try:
+            processed = self._process_task_creation(
+                self._connector_id,
+                inbound_id,
+            )
+        except Exception as error:
+            return self._defer_recovery(
+                inbound_id,
+                error,
+                now=self._recovery_clock(),
+            )
+
+        self._recovery_deferrals.pop(inbound_id, None)
+        if processed.outcome == "not_claimed":
+            return InboxWorkerSummary(
+                outcome="not_claimed",
+                inbound_id=inbound_id,
+                result_code="not_claimed",
+                retryable=False,
+            )
+        if processed.outcome in {"completed", "rejected", "failed"}:
+            return InboxWorkerSummary(
+                outcome=processed.outcome,
+                inbound_id=inbound_id,
+                result_code=self._safe_result_code(processed.result_code),
+                retryable=False,
+            )
+        return self._defer_recovery(
+            inbound_id,
+            RuntimeError("unknown recovery outcome"),
+            now=self._recovery_clock(),
+        )
+
+    async def _run_persisted_recovery(self) -> InboxWorkerSummary:
+        try:
+            return await asyncio.to_thread(self._recover_next_persisted)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return InboxWorkerSummary(
+                outcome="deferred",
+                inbound_id=None,
+                result_code="recovery_worker_unavailable",
+                retryable=True,
+            )
+
+    async def recover_persisted_once(self) -> InboxRunResult:
+        """Run one persisted recovery step before live transport work."""
+        task = self._inflight_task
+        if task is None:
+            task = asyncio.create_task(self._run_persisted_recovery())
+            self._inflight_task = task
+        summary = await self._await_inflight(task)
+        return InboxRunResult.from_summary(summary)
 
     @staticmethod
     def _is_sqlite_busy(error: BaseException) -> bool:
@@ -611,19 +826,68 @@ class InboxRunner:
     async def run_once(self) -> InboxRunResult:
         task = self._inflight_task
         if task is None:
-            entry = self._take_next_entry()
-            if entry is None:
-                return InboxRunResult(
-                    outcome="empty",
-                    inbound_id=None,
-                    result_code=None,
-                    retryable=False,
+            fairness_attempted = False
+            recovery_summary: InboxWorkerSummary | None = None
+            has_live_work = (
+                self._pending_item is not None or not self._queue.empty()
+            )
+            if (
+                has_live_work
+                and self._live_since_recovery >= _RECOVERY_LIVE_BURST_LIMIT
+            ):
+                fairness_attempted = True
+                task = asyncio.create_task(
+                    self._run_persisted_recovery()
                 )
-            item, generation = entry
-            self._inflight_item = item
-            self._inflight_generation = generation
-            task = asyncio.create_task(self._run_worker(item))
-            self._inflight_task = task
+                self._inflight_task = task
+                recovery_summary = await self._await_inflight(task)
+                self._live_since_recovery = 0
+                if recovery_summary.outcome not in {
+                    "empty",
+                    "deferred",
+                    "retryable",
+                    "not_claimed",
+                }:
+                    self._emit(
+                        recovery_summary.result_code
+                        or recovery_summary.outcome
+                    )
+                    return InboxRunResult.from_summary(recovery_summary)
+                task = None
+
+            if task is None:
+                entry = self._take_next_entry()
+                if entry is None:
+                    if fairness_attempted:
+                        assert recovery_summary is not None
+                        self._emit(
+                            recovery_summary.result_code
+                            or recovery_summary.outcome
+                        )
+                        return InboxRunResult.from_summary(
+                            recovery_summary
+                        )
+                    self._live_since_recovery = 0
+                    task = asyncio.create_task(
+                        self._run_persisted_recovery()
+                    )
+                    self._inflight_task = task
+                else:
+                    if (
+                        recovery_summary is not None
+                        and recovery_summary.outcome
+                        in {"deferred", "retryable"}
+                    ):
+                        self._emit(
+                            recovery_summary.result_code
+                            or recovery_summary.outcome
+                        )
+                    item, generation = entry
+                    self._inflight_item = item
+                    self._inflight_generation = generation
+                    self._live_since_recovery += 1
+                    task = asyncio.create_task(self._run_worker(item))
+                    self._inflight_task = task
 
         summary = await self._await_inflight(task)
         self._emit(summary.result_code or summary.outcome)

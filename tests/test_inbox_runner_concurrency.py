@@ -497,3 +497,66 @@ async def test_cancel_after_record_commit_keeps_worker_and_recovers(
     assert calls == 1
     assert _scalar_count(base_env.session_factory, Task) == 1
     assert _scalar_count(base_env.session_factory, ChannelOutboxMessage) == 1
+
+
+@pytest.mark.asyncio
+async def test_two_runners_concurrently_recover_one_persisted_message(
+    base_env,
+    monkeypatch,
+):
+    with base_env.session_factory() as db:
+        recorded = ChannelInboxService(
+            db,
+            task_service=TaskService(db, SETTINGS),
+        ).record_inbound(
+            base_env.connector_id,
+            base_env.platform_user_id,
+            "concurrent-persisted-recovery",
+            {
+                "name": "run",
+                "version": 1,
+                "project_id": str(base_env.project_id),
+                "session_id": str(base_env.session_id),
+                "template_id": "inspect_project",
+            },
+        )
+
+    barrier = threading.Barrier(2)
+    original = ChannelInboxService.next_recoverable_inbound_id
+
+    def synchronized_lookup(
+        self,
+        connector_id,
+        *,
+        excluded_ids=frozenset(),
+    ):
+        result = original(
+            self,
+            connector_id,
+            excluded_ids=excluded_ids,
+        )
+        barrier.wait(timeout=5.0)
+        return result
+
+    monkeypatch.setattr(
+        ChannelInboxService,
+        "next_recoverable_inbound_id",
+        synchronized_lookup,
+    )
+    first = _runner(base_env)
+    second = _runner(base_env)
+    results = await asyncio.wait_for(
+        asyncio.gather(first.run_once(), second.run_once()),
+        timeout=3.0,
+    )
+    assert any(item.outcome == "completed" for item in results)
+    assert all(
+        item.outcome in {"completed", "not_claimed", "retryable"}
+        for item in results
+    )
+    with base_env.session_factory() as db:
+        inbound = db.get(ChannelInboundMessage, recorded.inbound_id)
+        assert inbound.command_status == "completed"
+    assert _scalar_count(base_env.session_factory, Task) == 1
+    assert _scalar_count(base_env.session_factory, ChannelTaskLink) == 1
+    assert _scalar_count(base_env.session_factory, ChannelOutboxMessage) == 1

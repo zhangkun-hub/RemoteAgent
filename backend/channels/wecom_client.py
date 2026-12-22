@@ -9,7 +9,10 @@ from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID
 
-from backend.channels.safe_logger import SafeSdkLogger
+from backend.channels.safe_logger import (
+    SafeSdkLogger,
+    suppress_sdk_dependency_logging,
+)
 from backend.security.channel_credentials import (
     get_channel_secret,
     get_channel_secret_target,
@@ -53,6 +56,7 @@ class _ConnectorConfiguration:
 
 
 def _default_sdk_loader() -> tuple[type[Any], type[Any]]:
+    suppress_sdk_dependency_logging()
     from aibot import WSClient, WSClientOptions
 
     return WSClient, WSClientOptions
