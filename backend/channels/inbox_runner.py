@@ -70,6 +70,19 @@ class InboxRunResult:
         )
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _QueuedInboxEntry:
+    item: QueuedInboundCommand
+    generation: int | None
+
+    def __repr__(self) -> str:
+        return (
+            "QueuedInboxEntry("
+            f"generation={self.generation}, "
+            "item=<redacted>)"
+        )
+
+
 class InboxRunner:
     def __init__(
         self,
@@ -97,12 +110,19 @@ class InboxRunner:
         self._generation = 0
         self._active_token: InboundConnectionToken | None = None
         self._active_handle: WeComClientHandle | None = None
-        self._queue: asyncio.Queue[QueuedInboundCommand] = asyncio.Queue(
-            maxsize=queue_capacity
-        )
+        self._queue: asyncio.Queue[
+            _QueuedInboxEntry | QueuedInboundCommand
+        ] = asyncio.Queue(maxsize=queue_capacity)
         self._pending_item: QueuedInboundCommand | None = None
+        self._pending_generation: int | None = None
         self._inflight_item: QueuedInboundCommand | None = None
+        self._inflight_generation: int | None = None
         self._inflight_task: asyncio.Task[InboxWorkerSummary] | None = None
+        self._stale_generation_dropped = 0
+
+    @property
+    def stale_generation_dropped_count(self) -> int:
+        return self._stale_generation_dropped
 
     def _emit(self, code: str) -> None:
         if self._event_sink is None:
@@ -130,27 +150,92 @@ class InboxRunner:
         if handle is None or getattr(handle, "client", None) is None:
             raise ValueError("A WeCom client handle is required")
         with self._state_lock:
+            if self._inflight_task is not None:
+                raise RuntimeError(
+                    "Cannot activate a connection while inbox work is in flight"
+                )
             self._generation += 1
             token = InboundConnectionToken(self._generation)
+            dropped = self._discard_generations_locked(
+                {self._generation},
+                include_pending=True,
+            )
             self._active_token = token
             self._active_handle = handle
-            return token
+        if dropped:
+            self._emit("stale_generation_dropped")
+        return token
 
-    def invalidate_connection(self, token: InboundConnectionToken) -> None:
+    def invalidate_connection(
+        self,
+        token: InboundConnectionToken,
+        *,
+        discard_queued: bool = False,
+    ) -> int:
+        dropped = 0
         with self._state_lock:
             if self._active_token == token:
+                if discard_queued:
+                    dropped = self._discard_generations_locked(
+                        {token.generation},
+                        include_pending=True,
+                    )
                 self._active_token = None
                 self._active_handle = None
+        if dropped:
+            self._emit("stale_generation_dropped")
+        return dropped
+
+    def _discard_generations_locked(
+        self,
+        kept_generations: set[int],
+        *,
+        include_pending: bool,
+    ) -> int:
+        dropped = 0
+        retained: list[_QueuedInboundEntry | QueuedInboundCommand] = []
+        while not self._queue.empty():
+            entry = self._queue.get_nowait()
+            generation = (
+                entry.generation
+                if isinstance(entry, _QueuedInboxEntry)
+                else None
+            )
+            if (
+                generation is not None
+                and generation not in kept_generations
+            ):
+                dropped += 1
+                continue
+            retained.append(entry)
+        for entry in retained:
+            self._queue.put_nowait(entry)
+        if (
+            include_pending
+            and self._pending_item is not None
+            and self._pending_generation is not None
+            and self._pending_generation not in kept_generations
+        ):
+            self._pending_item = None
+            self._pending_generation = None
+            dropped += 1
+        self._stale_generation_dropped += dropped
+        return dropped
 
     def _connection_state(
         self,
         token: InboundConnectionToken,
+        *,
+        require_connected: bool = True,
     ) -> str | None:
         with self._state_lock:
-            if self._active_token != token:
+            if (
+                self._active_token != token
+                or self._active_handle is None
+            ):
                 return "stale_connection"
             handle = self._active_handle
-        if not self._handle_is_available(handle):
+        if require_connected and not self._handle_is_available(handle):
             return "connection_unavailable"
         return None
 
@@ -163,8 +248,35 @@ class InboxRunner:
         token: InboundConnectionToken,
         frame: object,
     ) -> InboundSubmitResult:
+        return self._submit_frame(
+            token,
+            frame,
+            require_connected=True,
+        )
+
+    def submit_staged_frame(
+        self,
+        token: InboundConnectionToken,
+        frame: object,
+    ) -> InboundSubmitResult:
+        return self._submit_frame(
+            token,
+            frame,
+            require_connected=False,
+        )
+
+    def _submit_frame(
+        self,
+        token: InboundConnectionToken,
+        frame: object,
+        *,
+        require_connected: bool,
+    ) -> InboundSubmitResult:
         try:
-            connection_failure = self._connection_state(token)
+            connection_failure = self._connection_state(
+                token,
+                require_connected=require_connected,
+            )
             if connection_failure is not None:
                 return self._submit_rejected(connection_failure)
 
@@ -185,13 +297,21 @@ class InboxRunner:
             with self._state_lock:
                 if self._active_token != token:
                     code = "stale_connection"
-                elif not self._handle_is_available(self._active_handle):
+                elif (
+                    require_connected
+                    and not self._handle_is_available(self._active_handle)
+                ):
                     code = "connection_unavailable"
                 elif self._queue.full():
                     code = "queue_full"
                 else:
                     try:
-                        self._queue.put_nowait(item)
+                        self._queue.put_nowait(
+                            _QueuedInboxEntry(
+                                item=item,
+                                generation=token.generation,
+                            )
+                        )
                     except asyncio.QueueFull:
                         code = "queue_full"
                     else:
@@ -390,38 +510,121 @@ class InboxRunner:
                 retryable=False,
             )
 
-    def _take_next_item(self) -> QueuedInboundCommand | None:
+    def _active_generation(self) -> int | None:
+        with self._state_lock:
+            token = self._active_token
+            return token.generation if token is not None else None
+
+    def _take_next_entry(
+        self,
+    ) -> tuple[QueuedInboundCommand, int | None] | None:
+        active_generation = self._active_generation()
         if self._pending_item is not None:
             item = self._pending_item
+            generation = self._pending_generation
             self._pending_item = None
-            return item
-        try:
-            return self._queue.get_nowait()
-        except asyncio.QueueEmpty:
+            self._pending_generation = None
+            if (
+                active_generation is not None
+                and generation is not None
+                and generation != active_generation
+            ):
+                self._stale_generation_dropped += 1
+                self._emit("stale_generation_dropped")
+            else:
+                return item, generation
+
+        dropped = 0
+        while True:
+            try:
+                entry = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if isinstance(entry, _QueuedInboxEntry):
+                item = entry.item
+                generation = entry.generation
+            else:
+                item = entry
+                generation = None
+            if (
+                active_generation is not None
+                and generation is not None
+                and generation != active_generation
+            ):
+                dropped += 1
+                continue
+            if dropped:
+                self._stale_generation_dropped += dropped
+                self._emit("stale_generation_dropped")
+            return item, generation
+        if dropped:
+            self._stale_generation_dropped += dropped
+            self._emit("stale_generation_dropped")
+        return None
+
+    def _take_next_item(self) -> QueuedInboundCommand | None:
+        entry = self._take_next_entry()
+        if entry is None:
             return None
+        return entry[0]
+
+    async def _await_inflight(
+        self,
+        task: asyncio.Task[InboxWorkerSummary],
+    ) -> InboxWorkerSummary:
+        try:
+            summary = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            raise
+        except BaseException:
+            if self._inflight_task is task and task.done():
+                self._inflight_task = None
+                self._inflight_item = None
+                self._inflight_generation = None
+            raise
+        if self._inflight_task is task:
+            item = self._inflight_item
+            generation = self._inflight_generation
+            self._inflight_task = None
+            self._inflight_item = None
+            self._inflight_generation = None
+            if summary.retryable and item is not None:
+                active_generation = self._active_generation()
+                if (
+                    active_generation is not None
+                    and generation is not None
+                    and generation != active_generation
+                ):
+                    self._stale_generation_dropped += 1
+                    self._emit("stale_generation_dropped")
+                elif self._pending_item is None:
+                    self._pending_item = item
+                    self._pending_generation = generation
+        return summary
+
+    async def wait_until_idle(self) -> None:
+        task = self._inflight_task
+        if task is None:
+            return
+        await self._await_inflight(task)
 
     async def run_once(self) -> InboxRunResult:
         task = self._inflight_task
         if task is None:
-            item = self._take_next_item()
-            if item is None:
+            entry = self._take_next_entry()
+            if entry is None:
                 return InboxRunResult(
                     outcome="empty",
                     inbound_id=None,
                     result_code=None,
                     retryable=False,
                 )
+            item, generation = entry
             self._inflight_item = item
+            self._inflight_generation = generation
             task = asyncio.create_task(self._run_worker(item))
             self._inflight_task = task
 
-        summary = await asyncio.shield(task)
-        if self._inflight_task is task:
-            item = self._inflight_item
-            self._inflight_task = None
-            self._inflight_item = None
-            if summary.retryable and item is not None:
-                if self._pending_item is None:
-                    self._pending_item = item
+        summary = await self._await_inflight(task)
         self._emit(summary.result_code or summary.outcome)
         return InboxRunResult.from_summary(summary)

@@ -75,7 +75,7 @@ class OutboxRunner:
         self._busy_delay = self._busy_base
         self._clock = clock
         self._next_scan_at = 0.0
-        self._condition = asyncio.Condition()
+        self._wakeup = asyncio.Event()
         self._control_lock = asyncio.Lock()
         self._revision = 0
         self._scheduling_enabled = True
@@ -250,63 +250,82 @@ class OutboxRunner:
             delay = self._idle_interval
         return replace(summary, delay_seconds=delay)
 
-    async def _signal_change(self) -> None:
-        async with self._condition:
-            self._revision += 1
-            self._condition.notify_all()
+    def _signal_change(self) -> None:
+        self._revision += 1
+        self._wakeup.set()
 
     async def _wait_for_change(self, revision: int, delay: float) -> None:
         if delay <= 0:
             return
-        async with self._condition:
-            if self._revision != revision or self._stop_requested:
-                return
-            try:
-                await asyncio.wait_for(self._condition.wait(), timeout=delay)
-            except TimeoutError:
-                pass
+        self._wakeup.clear()
+        if self._revision != revision or self._stop_requested:
+            return
+        try:
+            await asyncio.wait_for(self._wakeup.wait(), timeout=delay)
+        except TimeoutError:
+            pass
 
-    async def _wait_cycle_and_database(self) -> None:
+    async def _wait_cycle_and_database(
+        self,
+        *,
+        propagate_errors: bool = True,
+    ) -> None:
         task = self._cycle_task
         if task is not None:
             try:
                 await asyncio.shield(task)
             except asyncio.CancelledError:
                 raise
-            except BaseException:
+            except Exception:
                 if self._cycle_task is task and task.done():
                     self._cycle_task = None
+                if propagate_errors:
+                    raise
+            else:
+                if self._cycle_task is task and task.done():
+                    self._cycle_task = None
+        try:
+            await self._consumer.wait_for_database_idle()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            if propagate_errors:
                 raise
-            if self._cycle_task is task and task.done():
-                self._cycle_task = None
-        await self._consumer.wait_for_database_idle()
 
     async def wait_until_idle(self) -> None:
-        await self._wait_cycle_and_database()
+        await self._wait_cycle_and_database(propagate_errors=True)
 
     async def pause(self) -> None:
         async with self._control_lock:
-            async with self._condition:
-                self._scheduling_enabled = False
-                self._revision += 1
-                self._condition.notify_all()
-            await self._wait_cycle_and_database()
+            self._scheduling_enabled = False
+            self._signal_change()
+            await self._wait_cycle_and_database(propagate_errors=True)
 
     async def resume(self) -> None:
         async with self._control_lock:
             if self._stop_requested:
                 return
-            async with self._condition:
-                self._scheduling_enabled = True
-                self._revision += 1
-                self._condition.notify_all()
+            self._scheduling_enabled = True
+            self._signal_change()
 
-    async def stop(self) -> None:
+    def request_stop(self) -> None:
+        """Revoke future scheduling on the runner event loop without awaiting."""
         self._stop_requested = True
         self._scheduling_enabled = False
-        await self._signal_change()
+        self._signal_change()
+
+    async def shutdown(self) -> None:
+        """Drain the current cycle and Consumer DB task without replaying errors.
+
+        This does not own or await the outer ``run_forever()`` task; its owner
+        must await that task separately after shutdown completes.
+        """
+        self.request_stop()
         async with self._control_lock:
-            await self._wait_cycle_and_database()
+            await self._wait_cycle_and_database(propagate_errors=False)
+
+    async def stop(self) -> None:
+        await self.shutdown()
 
     async def run_forever(self) -> None:
         if self._running:
@@ -314,15 +333,20 @@ class OutboxRunner:
         self._running = True
         try:
             while True:
-                async with self._condition:
-                    while (
-                        not self._stop_requested
-                        and not self._scheduling_enabled
+                while (
+                    not self._stop_requested
+                    and not self._scheduling_enabled
+                ):
+                    self._wakeup.clear()
+                    if (
+                        self._stop_requested
+                        or self._scheduling_enabled
                     ):
-                        await self._condition.wait()
-                    if self._stop_requested:
-                        return
-                    revision = self._revision
+                        break
+                    await self._wakeup.wait()
+                if self._stop_requested:
+                    return
+                revision = self._revision
 
                 summary = await self.run_once()
                 if self._stop_requested:

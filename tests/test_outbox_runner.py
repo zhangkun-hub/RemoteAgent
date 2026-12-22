@@ -75,6 +75,7 @@ class FakeConsumer:
         self.drain_entered = asyncio.Event()
         self.drain_release = asyncio.Event()
         self.block_drain = False
+        self.drain_error: BaseException | None = None
 
     async def run_once(self):
         self.calls += 1
@@ -96,6 +97,8 @@ class FakeConsumer:
         if self.block_drain:
             self.drain_entered.set()
             await self.drain_release.wait()
+        if self.drain_error is not None:
+            raise self.drain_error
 
 
 def _busy_error():
@@ -430,6 +433,8 @@ async def test_stop_timeout_keeps_cycle_running_and_later_drain_finishes():
 
     consumer.release.set()
     await asyncio.wait_for(runner.stop(), timeout=1.0)
+    await asyncio.wait_for(runner.shutdown(), timeout=1.0)
+    await asyncio.wait_for(runner.stop(), timeout=1.0)
     summary = await asyncio.wait_for(cycle, timeout=1.0)
     assert summary.sent_count == 1
     assert consumer.calls == 1
@@ -617,6 +622,120 @@ async def test_cancelled_run_forever_propagates_cancelled_error():
     running.cancel()
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(running, timeout=0.5)
+
+
+@pytest.mark.asyncio
+async def test_request_stop_is_synchronous_idempotent_and_wakes_paused_runner():
+    scanner = FakeScanner()
+    consumer = FakeConsumer()
+    runner = OutboxRunner(consumer, scanner, idle_interval=30.0)
+    await runner.pause()
+    running = asyncio.create_task(runner.run_forever())
+    await asyncio.sleep(0)
+
+    runner.request_stop()
+    assert runner._stop_requested is True
+    assert runner._scheduling_enabled is False
+    runner.request_stop()
+    runner.request_stop()
+
+    await asyncio.wait_for(running, timeout=0.2)
+    assert running.cancelled() is False
+    assert scanner.calls == 0
+    assert consumer.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_request_stop_blocks_new_cycle_scanner_and_claim():
+    scanner = FakeScanner(scanned=2, created=2)
+    consumer = FakeConsumer(results=[ConsumerResult(outcome="sent")])
+    runner = OutboxRunner(consumer, scanner, max_messages_per_cycle=4)
+
+    runner.request_stop()
+    paused = await runner.run_once()
+    assert paused.outcome == "paused"
+    assert scanner.calls == 0
+    assert consumer.calls == 0
+
+    blocked_scanner = FakeScanner(scanned=1, created=1)
+    blocked_scanner.block = True
+    blocked_consumer = FakeConsumer(results=[ConsumerResult(outcome="sent")])
+    blocked = OutboxRunner(
+        blocked_consumer,
+        blocked_scanner,
+        max_messages_per_cycle=4,
+    )
+    cycle = asyncio.create_task(blocked.run_once())
+    assert await asyncio.wait_for(
+        asyncio.to_thread(blocked_scanner.entered.wait, 1.0),
+        timeout=0.5,
+    )
+
+    blocked.request_stop()
+    blocked_scanner.release.set()
+    summary = await asyncio.wait_for(cycle, timeout=1.0)
+    assert summary.outcome == "paused"
+    assert summary.scanned_count == 1
+    assert summary.created_count == 1
+    assert summary.consumed_count == 0
+    assert blocked_consumer.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_repeated_and_concurrent_shutdown_naturally_drains_current_send():
+    scanner = FakeScanner()
+    consumer = FakeConsumer(results=[ConsumerResult(outcome="sent")])
+    consumer.block = True
+    runner = OutboxRunner(
+        consumer,
+        scanner,
+        max_messages_per_cycle=4,
+    )
+    running = asyncio.create_task(runner.run_forever())
+    try:
+        await asyncio.wait_for(consumer.entered.wait(), timeout=0.5)
+        runner.request_stop()
+        first = asyncio.create_task(runner.shutdown())
+        second = asyncio.create_task(runner.stop())
+        await asyncio.sleep(0)
+        assert first.done() is False
+        assert second.done() is False
+        consumer.release.set()
+
+        await asyncio.wait_for(
+            asyncio.gather(first, second, running),
+            timeout=1.0,
+        )
+        await asyncio.wait_for(runner.shutdown(), timeout=0.2)
+        await asyncio.wait_for(runner.stop(), timeout=0.2)
+        assert consumer.calls == 1
+        assert consumer.max_active == 1
+        assert running.cancelled() is False
+    finally:
+        consumer.release.set()
+        if not running.done():
+            runner.request_stop()
+            await asyncio.wait_for(running, timeout=1.0)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_does_not_repeat_historical_cycle_or_database_errors():
+    error = RuntimeError("historical outbox database failure")
+    scanner = FakeScanner()
+    consumer = FakeConsumer(results=[error])
+    runner = OutboxRunner(consumer, scanner, idle_interval=0.05)
+    running = asyncio.create_task(runner.run_forever())
+
+    with pytest.raises(RuntimeError, match="historical outbox database failure"):
+        await asyncio.wait_for(running, timeout=0.5)
+    assert running.cancelled() is False
+
+    consumer.drain_error = RuntimeError("same historical database failure")
+    await asyncio.wait_for(runner.shutdown(), timeout=0.5)
+    await asyncio.wait_for(runner.shutdown(), timeout=0.5)
+    await asyncio.wait_for(runner.stop(), timeout=0.5)
+    assert consumer.calls == 1
+    assert runner._cycle_task is None
 
 
 @pytest.mark.parametrize(
