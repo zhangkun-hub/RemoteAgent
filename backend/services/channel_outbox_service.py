@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from backend.services.db import transaction
 from backend.services.errors import DomainError
 from backend.storage.models import (
+    ChannelConnector,
     ChannelIdentity,
     ChannelInboundMessage,
     ChannelOutboxMessage,
@@ -101,6 +102,7 @@ class OutboxClaim:
     connector_id: UUID
     identity_id: UUID
     message_kind: str
+    message_type: str
     dedupe_key: str
     payload_summary: str | None
     task_id: UUID | None
@@ -124,6 +126,12 @@ def _validate_error_code(error_code: str, allowed: frozenset[str]) -> str:
     if error_code not in allowed:
         raise ValueError("Invalid outbox error code")
     return error_code
+
+
+def _validate_message_type(message_type: str) -> str:
+    if message_type not in {"text", "markdown"}:
+        raise ValueError("Invalid outbox message type")
+    return message_type
 
 
 class ChannelOutboxService:
@@ -167,6 +175,7 @@ class ChannelOutboxService:
             existing.connector_id == expected.connector_id
             and existing.identity_id == expected.identity_id
             and existing.message_kind == expected.message_kind
+            and existing.message_type == expected.message_type
             and existing.dedupe_key == expected.dedupe_key
             and existing.source_inbound_message_id == expected.source_inbound_message_id
             and existing.source_task_event_id == expected.source_task_event_id
@@ -216,11 +225,31 @@ class ChannelOutboxService:
             status="pending",
         )
 
+    def _validate_connector_message_type(
+        self,
+        connector_id: UUID,
+        message_type: str,
+    ) -> str:
+        message_type = _validate_message_type(message_type)
+        connector = self.db.get(ChannelConnector, connector_id)
+        if connector is None or connector.channel_type not in {
+            "wecom",
+            "wecom_app",
+        }:
+            raise DomainError(409, "Outbox connector is unavailable")
+        if connector.channel_type == "wecom" and message_type != "markdown":
+            raise DomainError(
+                422,
+                "This connector only supports markdown outbox messages",
+            )
+        return message_type
+
     def enqueue_inbound_response(
         self,
         inbound_id: UUID,
         *,
         task_id: UUID | None = None,
+        message_type: str = "markdown",
     ) -> OutboxEnqueueResult:
         self._require_caller_transaction()
         inbound = self.db.scalar(
@@ -230,6 +259,10 @@ class ChannelOutboxService:
         )
         if inbound is None:
             raise DomainError(404, "Channel inbound message not found")
+        message_type = self._validate_connector_message_type(
+            inbound.connector_id,
+            message_type,
+        )
         if inbound.command_status not in {"completed", "failed", "rejected"}:
             raise DomainError(409, "Inbound message is not in a terminal state")
 
@@ -281,6 +314,7 @@ class ChannelOutboxService:
             connector_id=inbound.connector_id,
             identity_id=inbound.identity_id,
             message_kind=message_kind,
+            message_type=message_type,
             dedupe_key=f"inbound-response:{inbound.id}",
             source_inbound_message_id=inbound.id,
             source_task_event_id=None,
@@ -292,6 +326,8 @@ class ChannelOutboxService:
     def enqueue_task_event_notification(
         self,
         task_event_id: UUID,
+        *,
+        message_type: str = "markdown",
     ) -> OutboxEnqueueResult:
         self._require_caller_transaction()
         task_event = self.db.get(TaskEvent, task_event_id)
@@ -313,10 +349,15 @@ class ChannelOutboxService:
                 outcome="not_applicable",
                 outbox_id=None,
             )
+        message_type = self._validate_connector_message_type(
+            link.connector_id,
+            message_type,
+        )
         outbox = ChannelOutboxMessage(
             connector_id=link.connector_id,
             identity_id=link.identity_id,
             message_kind=_TASK_EVENT_KINDS[task_event.event_type],
+            message_type=message_type,
             dedupe_key=f"task-event:{task_event.id}",
             source_inbound_message_id=None,
             source_task_event_id=task_event.id,
@@ -444,6 +485,7 @@ class ChannelOutboxService:
                     connector_id=stored.connector_id,
                     identity_id=stored.identity_id,
                     message_kind=stored.message_kind,
+                    message_type=stored.message_type,
                     dedupe_key=stored.dedupe_key,
                     payload_summary=stored.payload_summary,
                     task_id=stored.task_id,

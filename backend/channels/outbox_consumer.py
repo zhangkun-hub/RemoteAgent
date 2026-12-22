@@ -173,6 +173,10 @@ class ChannelOutboxConsumer:
             # The worker thread may still commit. Retain the task until a later
             # run_once observes completion; never start a duplicate operation.
             raise
+        except Exception:
+            if self._database_task is task and task.done():
+                self._database_task = None
+            raise
         if self._database_task is task:
             self._database_task = None
         return result
@@ -213,6 +217,8 @@ class ChannelOutboxConsumer:
                 or outbox.identity_id != claim.identity_id
             ):
                 return None, None, True
+            if outbox.message_type != "markdown":
+                return None, "unsupported_message_format", False
 
             connector = db.get(ChannelConnector, claim.connector_id)
             if (

@@ -130,6 +130,7 @@ def test_successful_task_creates_safe_pending_approval_response_atomically(
     assert outbox.task_id == result.task_id
     assert outbox.source_task_event_id is None
     assert outbox.message_kind == "inbound_task_created"
+    assert outbox.message_type == "markdown"
     assert outbox.dedupe_key == f"inbound-response:{inbound.inbound_id}"
     assert str(result.task_id) in outbox.payload_summary
     assert "Owner Approval" in outbox.payload_summary
@@ -250,6 +251,12 @@ def test_enqueue_requires_caller_transaction_and_duplicate_conflict_is_strict(
             service.outbox_service.enqueue_inbound_response(inbound.id)
     assert conflict.value.detail == "outbox_dedupe_conflict"
     assert _count(db, ChannelOutboxMessage) == 1
+    with pytest.raises(DomainError) as message_type:
+        service.outbox_service._validate_connector_message_type(
+            connector.id,
+            "text",
+        )
+    assert message_type.value.status_code == 422
 
 
 def test_task_event_whitelist_uses_link_identity_and_never_copies_content(

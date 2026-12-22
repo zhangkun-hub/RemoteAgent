@@ -132,6 +132,7 @@ def _setup(db, user, project, remote_session):
         )
     )
     assert outbox is not None
+    assert outbox.message_type == "markdown"
     ids = {
         "connector_id": connector.id,
         "identity_id": identity.id,
@@ -178,6 +179,30 @@ def test_consumer_sends_safe_text_and_marks_sent(
     assert outbox.claim_token is None
     assert outbox.sent_at == NOW
     assert "Consumer test template description" not in sender.calls[0][1]
+
+
+def test_text_outbox_is_rejected_before_legacy_markdown_sender(
+    engine,
+    db,
+    user,
+    project,
+    remote_session,
+):
+    ids = _setup(db, user, project, remote_session)
+    outbox = db.get(ChannelOutboxMessage, ids["outbox_id"])
+    outbox.message_type = "text"
+    db.commit()
+    sender = FakeSender()
+
+    _consumer, result = _consume(engine, ids, sender)
+
+    assert result.outcome == "failed"
+    assert result.error_code == "unsupported_message_format"
+    assert sender.calls == []
+    db.expire_all()
+    stored = db.get(ChannelOutboxMessage, ids["outbox_id"])
+    assert stored.status == "failed"
+    assert stored.last_error_code == "unsupported_message_format"
 
 
 @pytest.mark.parametrize(
@@ -917,6 +942,49 @@ def test_wait_for_database_idle_handles_completion_cancel_boundary(
             consumer.wait_for_database_idle(),
             timeout=1.0,
         )
+        assert consumer._database_task is None
+
+    asyncio.run(scenario())
+
+
+def test_observed_database_exception_clears_task_and_allows_later_operation(
+    engine,
+    db,
+    user,
+    project,
+    remote_session,
+    monkeypatch,
+):
+    ids = _setup(db, user, project, remote_session)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    sender = FakeSender()
+    consumer = ChannelOutboxConsumer(
+        factory,
+        sender,
+        connector_id=ids["connector_id"],
+        claim_owner="observed-error",
+        clock=lambda: NOW,
+    )
+    original_claim = consumer._claim
+
+    def failing_claim():
+        raise DomainError(409, "database is busy")
+
+    monkeypatch.setattr(consumer, "_claim", failing_claim)
+
+    async def scenario():
+        with pytest.raises(DomainError) as error:
+            await consumer.run_once()
+        assert error.value.status_code == 409
+        assert consumer._database_task is None
+
+        monkeypatch.setattr(consumer, "_claim", original_claim)
+        result = await asyncio.wait_for(
+            consumer.run_once(),
+            timeout=1.0,
+        )
+        assert result.outcome == "sent"
+        assert len(sender.calls) == 1
         assert consumer._database_task is None
 
     asyncio.run(scenario())

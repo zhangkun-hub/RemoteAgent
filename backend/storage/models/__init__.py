@@ -4,6 +4,9 @@ from backend.storage.models.approval import Approval
 from backend.storage.models.agent_session import AgentSession
 from backend.storage.models.auth_event import AuthEvent
 from backend.storage.models.auth_session import AuthSession
+from backend.storage.models.channel_callback_inbox_message import (
+    ChannelCallbackInboxMessage,
+)
 from backend.storage.models.channel_connector import ChannelConnector
 from backend.storage.models.channel_identity import ChannelIdentity
 from backend.storage.models.channel_inbound_message import ChannelInboundMessage
@@ -24,6 +27,7 @@ __all__ = [
     "AuthEvent",
     "AuthSession",
     "Base",
+    "ChannelCallbackInboxMessage",
     "ChannelConnector",
     "ChannelIdentity",
     "ChannelInboundMessage",

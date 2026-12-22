@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from backend.storage.models import (
     Approval,
     Base,
+    ChannelCallbackInboxMessage,
     ChannelConnector,
     ChannelIdentity,
     ChannelInboundMessage,
@@ -29,6 +30,7 @@ from backend.storage.models.base import utc_now
 
 PREVIOUS_REVISION = "a8f3c2d9e4b1"
 CHANNEL_REVISION = "c1a7e6d4b902"
+WECOM_APP_REVISION = "4b2f8c7d9e1a"
 
 
 def _migrate(engine, revision: str, *, downgrade: bool = False) -> None:
@@ -134,6 +136,7 @@ def test_channel_schema_migration_and_constraints(tmp_path: Path):
             "channel_inbound_messages",
             "channel_task_links",
             "channel_outbox_messages",
+            "channel_callback_inbox",
             "alembic_version",
         }
 
@@ -144,6 +147,13 @@ def test_channel_schema_migration_and_constraints(tmp_path: Path):
                 "enabled",
                 "bot_id",
                 "secret_target",
+                "corp_id",
+                "agent_id",
+                "callback_key",
+                "credential_provisioning_status",
+                "credential_provisioning_operation_id",
+                "credential_provisioning_started_at",
+                "credential_provisioning_error_code",
                 "created_at",
                 "updated_at",
             },
@@ -183,6 +193,7 @@ def test_channel_schema_migration_and_constraints(tmp_path: Path):
                 "connector_id",
                 "identity_id",
                 "message_kind",
+                "message_type",
                 "dedupe_key",
                 "source_inbound_message_id",
                 "source_task_event_id",
@@ -200,14 +211,33 @@ def test_channel_schema_migration_and_constraints(tmp_path: Path):
                 "updated_at",
                 "sent_at",
             },
+            "channel_callback_inbox": {
+                "id",
+                "connector_id",
+                "platform_message_id",
+                "platform_user_id",
+                "platform_conversation_id",
+                "conversation_type",
+                "message_type",
+                "text_content",
+                "received_at",
+                "status",
+                "attempt_count",
+                "next_attempt_at",
+                "claim_owner",
+                "claim_token",
+                "lease_expires_at",
+                "result_code",
+                "completed_at",
+                "created_at",
+                "updated_at",
+            },
         }
         nullable_columns = {
             "channel_connectors": {
                 "id",
                 "channel_type",
                 "enabled",
-                "bot_id",
-                "secret_target",
                 "created_at",
                 "updated_at",
             },
@@ -241,7 +271,22 @@ def test_channel_schema_migration_and_constraints(tmp_path: Path):
                 "connector_id",
                 "identity_id",
                 "message_kind",
+                "message_type",
                 "dedupe_key",
+                "status",
+                "attempt_count",
+                "created_at",
+                "updated_at",
+            },
+            "channel_callback_inbox": {
+                "id",
+                "connector_id",
+                "platform_message_id",
+                "platform_user_id",
+                "conversation_type",
+                "message_type",
+                "text_content",
+                "received_at",
                 "status",
                 "attempt_count",
                 "created_at",
@@ -268,6 +313,14 @@ def test_channel_schema_migration_and_constraints(tmp_path: Path):
             for table in expected_columns
         }
         assert "uq_channel_connectors_type_bot" in constraints["channel_connectors"]
+        assert (
+            "uq_channel_connectors_corp_agent"
+            in constraints["channel_connectors"]
+        )
+        assert (
+            "uq_channel_connectors_callback_key"
+            in constraints["channel_connectors"]
+        )
         assert "uq_channel_identities_id_connector" in constraints["channel_identities"]
         assert "uq_channel_inbound_connector_message" in constraints[
             "channel_inbound_messages"
@@ -285,6 +338,10 @@ def test_channel_schema_migration_and_constraints(tmp_path: Path):
             "uq_channel_outbox_source_inbound",
             "uq_channel_outbox_source_task_event",
         } <= set(outbox_uniques)
+        assert (
+            "uq_channel_callback_inbox_connector_message"
+            in constraints["channel_callback_inbox"]
+        )
 
         with engine.connect() as connection:
             partial_sql = connection.execute(
@@ -366,6 +423,12 @@ def test_channel_schema_migration_and_constraints(tmp_path: Path):
                     "identity_id",
                 ],
             ),
+            (
+                "channel_callback_inbox",
+                "fk_channel_callback_inbox_connector_id",
+                ["connector_id"],
+                ["channel_connectors", "id"],
+            ),
         ):
             item = foreign_keys[table][name]
             assert item["constrained_columns"] == columns
@@ -378,7 +441,11 @@ def test_channel_schema_migration_and_constraints(tmp_path: Path):
         )
 
         check_names = {
-            "channel_connectors": {"ck_channel_connectors_type_wecom"},
+            "channel_connectors": {
+                "ck_channel_connectors_type",
+                "ck_channel_connectors_mode_fields",
+                "ck_channel_connectors_credential_status",
+            },
             "channel_identities": {"ck_channel_identities_revoked_disabled"},
             "channel_inbound_messages": {"ck_channel_inbound_command_status"},
             "channel_task_links": set(),
@@ -387,6 +454,15 @@ def test_channel_schema_migration_and_constraints(tmp_path: Path):
                 "ck_channel_outbox_one_source",
                 "ck_channel_outbox_claim_fields",
                 "ck_channel_outbox_attempt_count_nonnegative",
+                "ck_channel_outbox_message_type",
+            },
+            "channel_callback_inbox": {
+                "ck_channel_callback_inbox_conversation_type",
+                "ck_channel_callback_inbox_message_type",
+                "ck_channel_callback_inbox_status",
+                "ck_channel_callback_inbox_attempt_count",
+                "ck_channel_callback_inbox_claim_fields",
+                "ck_channel_callback_inbox_retry_fields",
             },
         }
         for table, expected in check_names.items():
@@ -403,7 +479,7 @@ def test_channel_schema_migration_and_constraints(tmp_path: Path):
                 connection.execute(
                     text("SELECT version_num FROM alembic_version")
                 ).scalar_one()
-                == CHANNEL_REVISION
+                == WECOM_APP_REVISION
             )
 
         with Session(engine, expire_on_commit=False) as db:
@@ -455,6 +531,49 @@ def test_channel_schema_migration_and_constraints(tmp_path: Path):
                     )
                 ),
             )
+            _expect_integrity_error(
+                db,
+                lambda: db.add(
+                    ChannelConnector(
+                        channel_type="wecom_app",
+                        bot_id=None,
+                        secret_target=None,
+                        corp_id="schema-null-status",
+                        agent_id=87,
+                        callback_key="E" * 43,
+                        credential_provisioning_status=None,
+                    )
+                ),
+            )
+            _expect_integrity_error(
+                db,
+                lambda: db.add(
+                    ChannelConnector(
+                        channel_type="wecom_app",
+                        bot_id=None,
+                        secret_target=None,
+                        corp_id="schema-invalid-status",
+                        agent_id=88,
+                        callback_key="F" * 43,
+                        credential_provisioning_status="unknown",
+                    )
+                ),
+            )
+            valid_wecom_app = ChannelConnector(
+                channel_type="wecom_app",
+                bot_id=None,
+                secret_target=None,
+                corp_id="schema-valid-app",
+                agent_id=89,
+                callback_key="G" * 43,
+                credential_provisioning_status="not_configured",
+            )
+            db.add(valid_wecom_app)
+            db.flush()
+            assert valid_wecom_app.credential_provisioning_status == (
+                "not_configured"
+            )
+            db.rollback()
 
             identity = ChannelIdentity(
                 connector_id=connector_id,
@@ -978,7 +1097,7 @@ def test_channel_schema_migration_and_constraints(tmp_path: Path):
                 connection.execute(
                     text("SELECT version_num FROM alembic_version")
                 ).scalar_one()
-                == CHANNEL_REVISION
+                    == WECOM_APP_REVISION
             )
     finally:
         engine.dispose()

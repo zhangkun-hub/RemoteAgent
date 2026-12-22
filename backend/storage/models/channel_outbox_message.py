@@ -79,6 +79,10 @@ class ChannelOutboxMessage(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "attempt_count >= 0",
             name="ck_channel_outbox_attempt_count_nonnegative",
         ),
+        CheckConstraint(
+            "message_type IN ('text', 'markdown')",
+            name="ck_channel_outbox_message_type",
+        ),
         Index(
             "ix_channel_outbox_claim",
             "status",
@@ -107,6 +111,12 @@ class ChannelOutboxMessage(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         nullable=False,
     )
     message_kind: Mapped[str] = mapped_column(String(50), nullable=False)
+    message_type: Mapped[str] = mapped_column(
+        String(20),
+        default="markdown",
+        server_default=text("'markdown'"),
+        nullable=False,
+    )
     dedupe_key: Mapped[str] = mapped_column(String(255), nullable=False)
     source_inbound_message_id: Mapped[UUID | None] = mapped_column(
         Uuid(as_uuid=True, native_uuid=False),

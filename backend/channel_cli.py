@@ -32,11 +32,55 @@ def register_channel_commands(subparsers: Any) -> None:
     create = actions.add_parser("create-wecom", help="create a disabled WeCom connector")
     create.add_argument("--bot-id", required=True)
 
+    create_app = actions.add_parser(
+        "create-wecom-app",
+        help="create a disabled WeCom self-built app connector",
+    )
+    create_app.add_argument("--corp-id", required=True)
+    create_app.add_argument("--agent-id", required=True, type=int)
+
     set_secret = actions.add_parser(
         "set-secret",
         help="set a disabled connector's Bot Secret using hidden input",
     )
     set_secret.add_argument("connector_id", type=_uuid_argument)
+
+    configure_app = actions.add_parser(
+        "configure-wecom-app",
+        help="configure all WeCom app credentials using hidden input",
+    )
+    configure_app.add_argument("connector_id", type=_uuid_argument)
+
+    inspect_app = actions.add_parser(
+        "inspect-wecom-app-credentials",
+        help="inspect recoverable WeCom app credential state",
+    )
+    inspect_app.add_argument("connector_id", type=_uuid_argument)
+
+    recover_app = actions.add_parser(
+        "recover-wecom-app-credentials",
+        help="explicitly recover interrupted WeCom app credential configuration",
+    )
+    recover_app.add_argument("connector_id", type=_uuid_argument)
+    recover_app.add_argument(
+        "--operation-id",
+        required=True,
+        type=_uuid_argument,
+    )
+    recover_app.add_argument(
+        "--confirm-original-operation-stopped",
+        action="store_true",
+        required=True,
+        help=(
+            "confirm the original configuration process has stopped; "
+            "operation ID does not prove process termination, and "
+            "recovery can modify Credential Manager concurrently if it "
+            "is still running"
+        ),
+    )
+    recovery_mode = recover_app.add_mutually_exclusive_group(required=True)
+    recovery_mode.add_argument("--clear", action="store_true")
+    recovery_mode.add_argument("--reconfigure", action="store_true")
 
     enable = actions.add_parser("enable", help="enable a configured connector")
     enable.add_argument("connector_id", type=_uuid_argument)
@@ -111,6 +155,18 @@ def _execute(
             "enabled=false",
             "secret_configured=false",
         ]
+    if action == "create-wecom-app":
+        connector = service.create_wecom_app_connector(
+            operator,
+            corp_id=args.corp_id,
+            agent_id=args.agent_id,
+        )
+        return [
+            f"Created connector id={connector.id}",
+            f"Callback key: {connector.callback_key}",
+            "enabled=false",
+            "credential_provisioning_status=not_configured",
+        ]
     if action == "set-secret":
         connector = service.get_connector(operator, args.connector_id)
         if connector.enabled:
@@ -121,6 +177,67 @@ def _execute(
         secret = password_prompt("Bot Secret: ")
         service.set_connector_secret(operator, args.connector_id, secret)
         return ["Channel secret configured"]
+    if action == "configure-wecom-app":
+        corp_secret = password_prompt("Corp Secret: ")
+        callback_token = password_prompt("Callback Token: ")
+        encoding_aes_key = password_prompt("EncodingAESKey: ")
+        service.configure_wecom_app_credentials(
+            operator,
+            args.connector_id,
+            corp_secret=corp_secret,
+            callback_token=callback_token,
+            encoding_aes_key=encoding_aes_key,
+        )
+        return ["WeCom app credentials configured"]
+    if action == "inspect-wecom-app-credentials":
+        inspection = service.inspect_wecom_app_credential_recovery(
+            operator,
+            args.connector_id,
+        )
+        lines = [
+            f"Connector ID: {inspection.connector_id}",
+            f"Provisioning status: {inspection.provisioning_status}",
+            f"Operation ID: {inspection.operation_id}",
+            f"Enabled: {inspection.enabled}",
+        ]
+        for kind, state in sorted(
+            inspection.credential_states.items()
+        ):
+            lines.append(f"{kind}: {state}")
+        return lines
+    if action == "recover-wecom-app-credentials":
+        if not args.confirm_original_operation_stopped:
+            raise DomainError(
+                409,
+                "Confirm the original configuration process has stopped; "
+                "operation ID does not prove process termination, and "
+                "recovery can modify Credential Manager concurrently if "
+                "the process is still running",
+            )
+        if args.clear:
+            service.recover_wecom_app_credentials(
+                operator,
+                args.connector_id,
+                expected_operation_id=args.operation_id,
+                confirm_original_operation_stopped=(
+                    args.confirm_original_operation_stopped
+                ),
+                clear=True,
+            )
+            return ["WeCom app credentials cleared"]
+        service.recover_wecom_app_credentials(
+            operator,
+            args.connector_id,
+            expected_operation_id=args.operation_id,
+            confirm_original_operation_stopped=(
+                args.confirm_original_operation_stopped
+            ),
+            clear=False,
+            corp_secret=password_prompt("Corp Secret: "),
+            callback_token=password_prompt("Callback Token: "),
+            encoding_aes_key=password_prompt("EncodingAESKey: "),
+        )
+        return ["WeCom app credentials recovered"]
     if action == "enable":
         connector = service.enable_connector(operator, args.connector_id)
         return [f"Connector id={connector.id} enabled=true"]
@@ -134,9 +251,30 @@ def _execute(
                 [
                     f"Connector ID: {status.connector_id}",
                     f"Channel: {status.channel_type}",
-                    f"Bot ID: {status.bot_id}",
+                ]
+            )
+            if status.channel_type == "wecom":
+                lines.extend(
+                    [
+                        f"Bot ID: {status.bot_id}",
+                        f"Secret configured: {status.secret_configured}",
+                    ]
+                )
+            else:
+                lines.extend(
+                    [
+                        f"Corp ID: {status.corp_id}",
+                        f"Agent ID: {status.agent_id}",
+                        f"Callback key: {status.callback_key}",
+                        "Provisioning status: "
+                        f"{status.credential_provisioning_status}",
+                        "Configured credentials: "
+                        + ",".join(status.configured_credential_kinds),
+                    ]
+                )
+            lines.extend(
+                [
                     f"Enabled: {status.enabled}",
-                    f"Secret configured: {status.secret_configured}",
                     f"Bindings: {status.binding_count}",
                 ]
             )
@@ -195,17 +333,23 @@ def run_channel_command(
         )
         store = credential_store if credential_store is not None else get_credential_store()
         with session_factory() as db:
-            with db.begin():
-                operator = db.get(User, admin_id)
-                if operator is None or operator.status != "active" or operator.role != "admin":
-                    raise DomainError(403, "Administrator privileges required")
-                service = ChannelAdminService(db, store)
-                lines = _execute(
-                    args,
-                    operator=operator,
-                    service=service,
-                    password_prompt=password_prompt,
+            operator = db.get(User, admin_id)
+            if (
+                operator is None
+                or operator.status != "active"
+                or operator.role != "admin"
+            ):
+                raise DomainError(
+                    403,
+                    "Administrator privileges required",
                 )
+            service = ChannelAdminService(db, store)
+            lines = _execute(
+                args,
+                operator=operator,
+                service=service,
+                password_prompt=password_prompt,
+            )
         for line in lines:
             print(line)
     except DomainError as exc:
