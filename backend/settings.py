@@ -2,7 +2,7 @@
 
 from functools import lru_cache
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -26,6 +26,12 @@ class Settings(BaseSettings):
     auth_last_seen_update_seconds: float = Field(default=300.0, ge=0, le=3600)
     allowed_project_roots: list[str] = Field(default_factory=list)
     managed_projects_root: str = "D:/RemoteAgent/projects"
+    connector_runtime_enabled: bool = False
+    connector_runtime_poll_interval_seconds: float = Field(
+        default=1.0,
+        gt=0,
+        le=60,
+    )
     worker_id: str | None = None
     worker_poll_interval: float = Field(default=0.5, gt=0, le=60)
     worker_heartbeat_interval: float = Field(default=5.0, gt=0, le=300)
@@ -69,6 +75,18 @@ class Settings(BaseSettings):
     codex_deepseek_model_catalog: str = "D:/RemoteAgent/config/codex/deepseek_models.json"
     codex_proxy_url: str | None = None
     codex_no_proxy: str = "127.0.0.1,localhost,::1"
+
+    @field_validator(
+        "connector_runtime_poll_interval_seconds",
+        mode="before",
+    )
+    @classmethod
+    def _reject_bool_connector_poll_interval(cls, value):
+        if isinstance(value, bool):
+            raise ValueError(
+                "connector_runtime_poll_interval_seconds must be a number"
+            )
+        return value
 
     model_config = SettingsConfigDict(
         env_prefix="REMOTE_AGENT_",
