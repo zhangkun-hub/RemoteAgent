@@ -41,6 +41,7 @@ REQUIRED_SHELL_IDS = {
     "approval-list",
     "task-detail-section",
     "task-detail-body",
+    "task-detail-content-message",
     "task-detail-refresh-button",
     "task-cancel-button",
     "task-cancel-confirmation",
@@ -125,6 +126,10 @@ class FakeElement {
 
   setAttribute(name, value) {
     this.attributes.set(name, String(value));
+  }
+
+  getAttribute(name) {
+    return this.attributes.has(name) ? this.attributes.get(name) : null;
   }
 
   removeAttribute(name) {
@@ -294,6 +299,9 @@ const elements = {
   "task-detail-load-status": new FakeElement("task-detail-load-status"),
   "task-detail-message": new FakeElement("task-detail-message"),
   "task-detail-body": new FakeElement("task-detail-body"),
+  "task-detail-content-message": new FakeElement(
+    "task-detail-content-message",
+  ),
   "task-detail-refresh-button": new FakeElement(
     "task-detail-refresh-button",
     { hidden: true },
@@ -358,10 +366,12 @@ elements["task-form"].reset = () => {
 };
 
 let createdElementSequence = 0;
+const visibilityHandlers = [];
 
 const document = {
   body,
   readyState: "complete",
+  visibilityState: "visible",
   createElement(tagName) {
     createdElementSequence += 1;
     return new FakeElement(`created-${createdElementSequence}`, {
@@ -382,7 +392,11 @@ const document = {
   getElementById(id) {
     return elements[id] || null;
   },
-  addEventListener() {},
+  addEventListener(type, handler) {
+    if (type === "visibilitychange") {
+      visibilityHandlers.push(handler);
+    }
+  },
 };
 
 const calls = [];
@@ -460,6 +474,76 @@ const window = {
 const sleep = (milliseconds = 0) =>
   new Promise((resolve) => setTimeout(resolve, milliseconds));
 
+let fakeNow = 0;
+let nextTimerId = 1;
+const fakeTimers = new Map();
+
+function fakeSetTimeout(callback, delay = 0, ...args) {
+  const id = nextTimerId;
+  nextTimerId += 1;
+  const numericDelay = Number(delay);
+  fakeTimers.set(id, {
+    runAt: fakeNow + (Number.isFinite(numericDelay) ? Math.max(0, numericDelay) : 0),
+    callback,
+    args,
+  });
+  return id;
+}
+
+function fakeClearTimeout(id) {
+  fakeTimers.delete(id);
+}
+
+async function advanceTime(milliseconds = 0) {
+  const numericMilliseconds = Number(milliseconds);
+  const target =
+    fakeNow +
+    (Number.isFinite(numericMilliseconds)
+      ? Math.max(0, numericMilliseconds)
+      : 0);
+  while (true) {
+    const due = Array.from(fakeTimers.entries())
+      .filter(([, timer]) => timer.runAt <= target)
+      .sort(
+        ([leftId, left], [rightId, right]) =>
+          left.runAt - right.runAt || leftId - rightId,
+      );
+    if (due.length === 0) {
+      break;
+    }
+    const [id, timer] = due[0];
+    fakeTimers.delete(id);
+    fakeNow = timer.runAt;
+    timer.callback(...timer.args);
+    await sleep(0);
+    await sleep(0);
+  }
+  fakeNow = target;
+  await sleep(0);
+  await sleep(0);
+}
+
+const clipboardCalls = [];
+let navigator = {};
+if (input.clipboardMode === "available") {
+  navigator = {
+    clipboard: {
+      async writeText(text) {
+        clipboardCalls.push(String(text));
+      },
+    },
+  };
+} else if (input.clipboardMode === "reject") {
+  navigator = {
+    clipboard: {
+      async writeText(text) {
+        clipboardCalls.push(String(text));
+        throw new Error("clipboard denied");
+      },
+    },
+  };
+}
+
 async function waitFor(predicate, label = "condition") {
   for (let attempt = 0; attempt < 100; attempt += 1) {
     if (predicate()) {
@@ -475,15 +559,30 @@ const context = vm.createContext({
   document,
   URL,
   console,
-  setTimeout,
-  clearTimeout,
+  navigator,
+  setTimeout: fakeSetTimeout,
+  clearTimeout: fakeClearTimeout,
 });
 context.test = {
   elements,
   sectionTargets,
   calls,
+  clipboardCalls,
   sleep,
   waitFor,
+  advanceTime,
+  pendingTimerCount() {
+    return fakeTimers.size;
+  },
+  visibilityListenerCount() {
+    return visibilityHandlers.length;
+  },
+  setVisibility(state) {
+    document.visibilityState = state;
+    for (const handler of visibilityHandlers.slice()) {
+      handler({ type: "visibilitychange" });
+    }
+  },
   resolveDeferred(name) {
     const item = deferredResponses.get(name);
     if (!item) {
@@ -1081,7 +1180,12 @@ def _login_success(csrf_token: str = "csrf-login") -> dict:
     return response
 
 
-def _run_frontend(responses: list[dict], script: str = "return true;") -> dict:
+def _run_frontend(
+    responses: list[dict],
+    script: str = "return true;",
+    *,
+    clipboard_mode: str = "available",
+) -> dict:
     expanded_responses = []
     index = 0
     while index < len(responses):
@@ -1108,6 +1212,7 @@ def _run_frontend(responses: list[dict], script: str = "return true;") -> dict:
             "appPath": str(Path(FRONTEND_DIR) / "app.js"),
             "responses": expanded_responses,
             "script": script,
+            "clipboardMode": clipboard_mode,
         }
     )
     completed = subprocess.run(
@@ -3670,17 +3775,18 @@ def test_task_detail_and_events_fail_independently_and_refresh_incrementally():
     ]
 
 
-def test_events_sort_dedupe_and_display_whitelist_hides_raw_content_and_metadata():
+def test_events_sort_dedupe_and_only_whitelisted_content_is_rendered():
     project = _project("project-1", "Research Project")
     session = _session("session-1", "project-1", "Research Session")
     task = _task("task-1", "project-1", "session-1", "Events")
-    secret_text = "SYNTHETIC-SECRET-CONTENT"
+    captured_log = "Captured stderr line"
+    duplicate_content = "duplicate-seq"
     race_events = [
         _event(
             3,
             "task.log",
             task_id="task-1",
-            content=secret_text,
+            content=captured_log,
             metadata={
                 "pid": 4242,
                 "worker_id": "worker-secret",
@@ -3690,9 +3796,27 @@ def test_events_sort_dedupe_and_display_whitelist_hides_raw_content_and_metadata
         _event(1, "task.created", task_id="task-1"),
         _event(2, "turn.completed", task_id="task-1"),
         _event(4, "process.stop_confirmed", task_id="task-1"),
-        _event(4, "agent.output", task_id="task-1", content="duplicate-seq"),
+        _event(
+            4,
+            "agent.output",
+            task_id="task-1",
+            content=duplicate_content,
+        ),
         _event(5, "process.stop_confirmed", task_id="task-1"),
-        _event(6, "unknown.future.event", task_id="task-1"),
+        _event(
+            6,
+            "agent.event",
+            task_id="task-1",
+            content="agent-event-content-hidden",
+            metadata={"worker_id": "worker-secret"},
+        ),
+        _event(
+            7,
+            "unknown.future.event",
+            task_id="task-1",
+            content="unknown-event-content-hidden",
+            metadata={"pid": 4242},
+        ),
     ]
     result = _run_frontend(
         [
@@ -3737,25 +3861,1899 @@ def test_events_sort_dedupe_and_display_whitelist_hides_raw_content_and_metadata
         """,
     )
 
-    assert result["result"] == ["#1", "#2", "#3", "#4", "#5", "#6"]
+    assert result["result"] == ["#1", "#2", "#3", "#4", "#5", "#6", "#7"]
     text = result["snapshot"]["taskEventsText"]
     assert "任务已创建" in text
     assert "模型回合结束（不代表任务成功）" in text
-    assert "运行时输出事件（内容暂不展示）" in text
-    assert "模型输出事件（内容暂不展示）" in text
+    assert "已捕获日志" in text
+    assert captured_log in text
+    assert "Agent 输出" in text
+    assert duplicate_content in text
     assert "执行进程停止已确认" in text
     assert "未知运行时事件" in text
     for hidden in (
-        secret_text,
-        "duplicate-seq",
         "4242",
         "worker-secret",
         "native-secret",
         "metadata",
+        "agent-event-content-hidden",
+        "unknown-event-content-hidden",
     ):
         assert hidden not in text
     assert "任务已取消" not in text
     assert "正在执行" not in text
+
+
+def test_task_results_and_execution_result_fields_are_structured_and_filtered():
+    task = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        "Structured result task",
+        status="failed",
+        result_summary="Persisted result summary",
+        error_message="Persisted task error",
+        exit_code=1,
+    )
+    valid_metadata = {
+        "succeeded": True,
+        "exit_code": 0,
+        "final_answer_truncated": True,
+        "final_answer_digest": "sha256:result-digest",
+        "execution_id": "execution-secret",
+        "job_id": "job-secret",
+        "worker_id": "worker-secret",
+        "unexpected": "metadata-secret",
+    }
+    invalid_metadata = {
+        "succeeded": "yes",
+        "exit_code": "0",
+        "final_answer_truncated": 1,
+        "final_answer_digest": 42,
+        "execution_id": "invalid-execution-secret",
+        "job_id": "invalid-job-secret",
+    }
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _history_response([task]),
+            _json_response(200, task),
+            _json_response(
+                200,
+                [
+                    _event(
+                        1,
+                        "task.execution_result",
+                        task_id="task-1",
+                        content="execution-event-content-hidden",
+                        metadata=valid_metadata,
+                    ),
+                    _event(
+                        2,
+                        "task.execution_result",
+                        task_id="task-1",
+                        content="invalid-execution-content-hidden",
+                        metadata=invalid_metadata,
+                    ),
+                ],
+            ),
+        ],
+        """
+        const e = test.elements;
+        e["history-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () =>
+            e["task-detail-load-status"].dataset.state === "ready" &&
+            e["task-events-status"].dataset.state === "ready",
+          "structured task result",
+        );
+        const walk = (node, visit) => {
+          visit(node);
+          for (const child of node.children || []) {
+            walk(child, visit);
+          }
+        };
+        const firstItem = e["task-events-list"].children[0];
+        const nodes = [];
+        walk(firstItem, (node) => nodes.push(node));
+        const technical = nodes.find(
+          (node) => node.className === "technical-disclosure",
+        );
+        const technicalToggle = nodes.find(
+          (node) => node.className.includes("technical-toggle"),
+        );
+        const technicalDetails = nodes.find(
+          (node) => node.className === "technical-details",
+        );
+        const before = {
+          hidden: technicalDetails.hidden,
+          expanded: technicalToggle.getAttribute("aria-expanded"),
+          toggleText: technicalToggle.textContent,
+        };
+        technicalToggle.dispatch("click");
+        return {
+          before,
+          after: {
+            hidden: technicalDetails.hidden,
+            expanded: technicalToggle.getAttribute("aria-expanded"),
+            toggleText: technicalToggle.textContent,
+          },
+          technicalPresent: Boolean(technical),
+        };
+        """,
+    )
+
+    detail_text = result["snapshot"]["taskDetailBodyText"]
+    for expected in (
+        "任务描述",
+        "结果摘要",
+        "Persisted result summary",
+        "任务错误信息",
+        "Persisted task error",
+        "退出码：1",
+    ):
+        assert expected in detail_text
+    assert "完整最终答案" not in detail_text
+
+    event_text = result["snapshot"]["taskEventsText"]
+    for expected in (
+        "执行器结果：成功",
+        "退出码：0",
+        "最终答案被截断：是",
+        "sha256:result-digest",
+    ):
+        assert expected in event_text
+    for hidden in (
+        "execution-event-content-hidden",
+        "invalid-execution-content-hidden",
+        "execution-secret",
+        "job-secret",
+        "worker-secret",
+        "metadata-secret",
+        "invalid-execution-secret",
+        "invalid-job-secret",
+    ):
+        assert hidden not in event_text
+    assert result["result"]["technicalPresent"] is True
+    assert result["result"]["before"] == {
+        "hidden": True,
+        "expanded": "false",
+        "toggleText": "展开技术详情",
+    }
+    assert result["result"]["after"] == {
+        "hidden": False,
+        "expanded": "true",
+        "toggleText": "收起技术详情",
+    }
+
+
+def test_multiple_validation_reports_render_known_statuses_and_ignore_invalid_fields():
+    task = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        "Validation reports",
+        status="failed",
+        error_message="Persisted validation failure reason",
+    )
+    content = "validation-event-content-hidden"
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _history_response([task]),
+            _json_response(200, task),
+            _json_response(
+                200,
+                [
+                    _event(
+                        1,
+                        "task.validation_report",
+                        task_id="task-1",
+                        content=content,
+                        metadata={
+                            "validator_version": "r5-1",
+                            "validation_status": "passed",
+                            "error_code": None,
+                            "answer_digest": "sha256:answer-digest",
+                            "rule_results": [
+                                {
+                                    "id": "rule-passed",
+                                    "status": "passed",
+                                    "reason": None,
+                                },
+                                {
+                                    "id": "rule-failed",
+                                    "status": "failed",
+                                    "reason": "missing expected text",
+                                },
+                                {
+                                    "id": "rule-error",
+                                    "status": "error",
+                                    "reason": "filesystem unavailable",
+                                },
+                                {
+                                    "id": "rule-unknown",
+                                    "status": "mystery",
+                                    "reason": None,
+                                },
+                                {"id": 7, "status": "passed"},
+                                {"id": "bad-status", "status": 1},
+                                {
+                                    "id": "bad-reason",
+                                    "status": "failed",
+                                    "reason": {"secret": "rule-metadata-secret"},
+                                },
+                            ],
+                            "reason": "report-level-reason-not-in-metadata",
+                            "worker_id": "worker-secret",
+                        },
+                    ),
+                    _event(
+                        2,
+                        "task.validation_report",
+                        task_id="task-1",
+                        metadata={
+                            "validator_version": "r5-1",
+                            "validation_status": "failed",
+                            "rule_results": "not-an-array",
+                            "internal": "metadata-secret",
+                        },
+                    ),
+                    _event(
+                        3,
+                        "task.validation_report",
+                        task_id="task-1",
+                        metadata={
+                            "validation_status": "error",
+                            "error_code": "validator_error",
+                            "rule_results": [],
+                        },
+                    ),
+                    _event(
+                        4,
+                        "task.validation_report",
+                        task_id="task-1",
+                        metadata={"validation_status": "mystery"},
+                    ),
+                ],
+            ),
+        ],
+        """
+        const e = test.elements;
+        e["history-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () =>
+            e["task-detail-load-status"].dataset.state === "ready" &&
+            e["task-events-status"].dataset.state === "ready",
+          "validation reports",
+        );
+        const nodes = [];
+        const visit = (node) => {
+          nodes.push(node);
+          for (const child of node.children || []) {
+            visit(child);
+          }
+        };
+        visit(e["task-events-list"]);
+        return {
+          reportCount: nodes.filter(
+            (node) =>
+              node.className.includes("validation-report-details"),
+          ).length,
+          ruleCount: nodes.filter(
+            (node) => node.className === "validation-rule-item",
+          ).length,
+          digestHidden: nodes.find(
+            (node) => node.className === "technical-details",
+          ).hidden,
+        };
+        """,
+    )
+
+    text = result["snapshot"]["taskEventsText"]
+    for expected in (
+        "r5-1",
+        "通过（passed）",
+        "未通过（failed）",
+        "验证错误（error）",
+        "未识别状态",
+        "rule-passed",
+        "rule-failed",
+        "missing expected text",
+        "rule-error",
+        "filesystem unavailable",
+        "rule-unknown",
+        "validator_error",
+        "sha256:answer-digest",
+        "Persisted validation failure reason",
+    ):
+        assert expected in (
+            result["snapshot"]["taskDetailBodyText"]
+            + " "
+            + text
+        )
+    assert result["result"] == {
+        "reportCount": 4,
+        "ruleCount": 4,
+        "digestHidden": True,
+    }
+    for hidden in (
+        content,
+        "mystery",
+        "report-level-reason-not-in-metadata",
+        "worker-secret",
+        "metadata-secret",
+        "rule-metadata-secret",
+        "invalid-status",
+    ):
+        assert hidden not in text
+
+
+def test_event_content_is_safe_text_and_invalid_content_types_are_ignored():
+    task = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        "Output content types",
+        status="running",
+    )
+    html_like = "<img src=x onerror=window.__xss_test__=true>"
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _history_response([task]),
+            _json_response(200, task),
+            _json_response(
+                200,
+                [
+                    _event(
+                        1,
+                        "task.log",
+                        task_id="task-1",
+                        content=html_like,
+                        metadata={"worker_id": "hidden-worker"},
+                    ),
+                    _event(
+                        2,
+                        "agent.output",
+                        task_id="task-1",
+                        content=12345,
+                    ),
+                    _event(
+                        3,
+                        "task.error",
+                        task_id="task-1",
+                        content={"text": "hidden-object-content"},
+                    ),
+                    _event(
+                        4,
+                        "task.log",
+                        task_id="task-1",
+                        content=["hidden-list-content"],
+                    ),
+                    _event(
+                        5,
+                        "agent.output",
+                        task_id="task-1",
+                        content="   ",
+                    ),
+                ],
+            ),
+        ],
+        """
+        const e = test.elements;
+        e["history-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () =>
+            e["task-detail-load-status"].dataset.state === "ready" &&
+            e["task-events-status"].dataset.state === "ready",
+          "event content types",
+        );
+        const nodes = [];
+        const visit = (node) => {
+          nodes.push(node);
+          for (const child of node.children || []) {
+            visit(child);
+          }
+        };
+        visit(e["task-events-list"]);
+        return {
+          contentNodes: nodes.filter(
+            (node) => node.className.includes("captured-output-content"),
+          ).length,
+          hasInnerHtml:
+            "innerHTML" in e["task-events-list"] ||
+            nodes.some((node) => "innerHTML" in node),
+        };
+        """,
+    )
+
+    text = result["snapshot"]["taskEventsText"]
+    assert html_like in text
+    assert result["result"] == {
+        "contentNodes": 1,
+        "hasInnerHtml": False,
+    }
+    for hidden in (
+        "12345",
+        "hidden-object-content",
+        "hidden-list-content",
+        "hidden-worker",
+    ):
+        assert hidden not in text
+
+
+def test_long_text_folds_expands_and_visible_content_can_be_copied():
+    description = "\n".join(f"description line {index}" for index in range(20))
+    long_log = (
+        "https://example.invalid/"
+        + ("continuous-path-segment-" * 90)
+        + "\nsecond line"
+    )
+    task = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        description,
+        status="failed",
+        result_summary="Copyable result summary",
+        error_message="Copyable task error",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _history_response([task]),
+            _json_response(200, task),
+            _json_response(
+                200,
+                [
+                    _event(
+                        1,
+                        "task.log",
+                        task_id="task-1",
+                        content=long_log,
+                        metadata={"worker_id": "copy-hidden-metadata"},
+                    ),
+                    _event(
+                        2,
+                        "agent.output",
+                        task_id="task-1",
+                        content="Copyable agent output",
+                    ),
+                ],
+            ),
+        ],
+        """
+        const e = test.elements;
+        e["history-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () =>
+            e["task-detail-load-status"].dataset.state === "ready" &&
+            e["task-events-status"].dataset.state === "ready",
+          "long text and copy",
+        );
+        const nodes = [];
+        const visit = (node) => {
+          nodes.push(node);
+          for (const child of node.children || []) {
+            visit(child);
+          }
+        };
+        visit(e["task-detail-body"]);
+        visit(e["task-events-list"]);
+        const toggles = nodes.filter(
+          (node) => node.className.includes("text-toggle-button"),
+        );
+        const collapsedBefore = nodes.filter(
+          (node) => node.dataset.collapsed === "true",
+        ).length;
+        toggles[0].dispatch("click");
+        const expanded = {
+          aria: toggles[0].getAttribute("aria-expanded"),
+          text: toggles[0].textContent,
+          collapsed: nodes.filter(
+            (node) => node.dataset.collapsed === "true",
+          ).length,
+        };
+        toggles[0].dispatch("click");
+        const collapsedAgain = {
+          aria: toggles[0].getAttribute("aria-expanded"),
+          text: toggles[0].textContent,
+          collapsed: nodes.filter(
+            (node) => node.dataset.collapsed === "true",
+          ).length,
+        };
+        for (const label of [
+          "复制结果摘要",
+          "复制任务错误信息",
+          "复制已捕获日志",
+          "复制Agent 输出",
+        ]) {
+          const button = nodes.find(
+            (node) =>
+              node.className.includes("copy-button") &&
+              node.getAttribute("aria-label") === label,
+          );
+          const priorCalls = test.clipboardCalls.length;
+          button.dispatch("click");
+          await test.waitFor(
+            () =>
+              test.clipboardCalls.length === priorCalls + 1 &&
+              e["task-detail-content-message"].dataset.tone === "success",
+            label,
+          );
+        }
+        return {
+          toggleCount: toggles.length,
+          collapsedBefore,
+          expanded,
+          collapsedAgain,
+          clipboardCalls: test.clipboardCalls.slice(),
+          feedback: e["task-detail-content-message"].textContent,
+          feedbackTone: e["task-detail-content-message"].dataset.tone,
+        };
+        """,
+    )
+
+    assert result["result"]["toggleCount"] == 2
+    assert result["result"]["collapsedBefore"] == 2
+    assert result["result"]["expanded"] == {
+        "aria": "true",
+        "text": "收起",
+        "collapsed": 1,
+    }
+    assert result["result"]["collapsedAgain"] == {
+        "aria": "false",
+        "text": "展开全部",
+        "collapsed": 2,
+    }
+    assert result["result"]["clipboardCalls"] == [
+        "Copyable result summary",
+        "Copyable task error",
+        long_log,
+        "Copyable agent output",
+    ]
+    assert result["result"]["feedback"] == "已复制Agent 输出。"
+    assert result["result"]["feedbackTone"] == "success"
+    assert long_log in result["snapshot"]["taskEventsText"]
+    assert "copy-hidden-metadata" not in result["snapshot"]["taskEventsText"]
+
+
+@pytest.mark.parametrize(
+    ("clipboard_mode", "expected_message", "expected_calls"),
+    [
+        (
+            "unavailable",
+            "当前浏览器不支持自动复制，请手动选择文本复制。",
+            0,
+        ),
+        ("reject", "复制失败，请手动选择文本复制。", 1),
+    ],
+)
+def test_copy_failures_never_report_success(
+    clipboard_mode: str,
+    expected_message: str,
+    expected_calls: int,
+):
+    task = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        "Copy failure",
+        status="succeeded",
+        result_summary="Must not claim copy success",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _history_response([task]),
+            _json_response(200, task),
+            _json_response(200, []),
+        ],
+        """
+        const e = test.elements;
+        e["history-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-detail-load-status"].dataset.state === "ready",
+          "copy failure task",
+        );
+        const nodes = [];
+        const visit = (node) => {
+          nodes.push(node);
+          for (const child of node.children || []) {
+            visit(child);
+          }
+        };
+        visit(e["task-detail-body"]);
+        visit(e["task-events-list"]);
+        const button = nodes.find(
+          (node) =>
+            node.className.includes("copy-button") &&
+            node.getAttribute("aria-label") === "复制结果摘要",
+        );
+        button.dispatch("click");
+        await test.waitFor(
+          () => e["task-detail-content-message"].textContent.length > 0,
+          "copy feedback",
+        );
+        return {
+          message: e["task-detail-content-message"].textContent,
+          tone: e["task-detail-content-message"].dataset.tone,
+          calls: test.clipboardCalls.length,
+        };
+        """,
+        clipboard_mode=clipboard_mode,
+    )
+
+    assert result["result"] == {
+        "message": expected_message,
+        "tone": "error",
+        "calls": expected_calls,
+    }
+    assert "已复制" not in result["result"]["message"]
+
+
+def test_running_task_polls_after_three_seconds_and_advances_event_cursor():
+    task = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        "Running poll task",
+        status="running",
+    )
+    refreshed = {**task, "status": "queued"}
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _history_response([task]),
+            _json_response(200, task),
+            _json_response(
+                200,
+                [_event(1, "task.started", task_id="task-1")],
+            ),
+            _json_response(200, refreshed),
+            _json_response(
+                200,
+                [_event(2, "task.queued", task_id="task-1")],
+            ),
+        ],
+        """
+        const e = test.elements;
+        e["history-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () =>
+            e["task-detail-load-status"].dataset.state === "ready" &&
+            e["task-events-status"].dataset.state === "ready",
+          "running task loaded",
+        );
+        const before = {
+          calls: test.calls.length,
+          timers: test.pendingTimerCount(),
+        };
+        await test.advanceTime(2999);
+        const beforeDeadline = test.calls.length;
+        await test.advanceTime(1);
+        await test.waitFor(
+          () => e["task-events-list"].children.length === 2,
+          "first automatic refresh",
+        );
+        return {
+          before,
+          beforeDeadline,
+          afterCalls: test.calls.length,
+          timers: test.pendingTimerCount(),
+          historyText: e["history-list"].textContent,
+          urls: test.calls
+            .slice(before.calls)
+            .map((call) => call.url)
+            .filter((url) => url.startsWith("/api/tasks/task-1")),
+        };
+        """,
+    )
+
+    assert result["result"]["before"]["timers"] == 1
+    assert result["result"]["beforeDeadline"] == result["result"]["before"]["calls"]
+    assert result["result"]["afterCalls"] > result["result"]["before"]["calls"]
+    assert result["result"]["timers"] == 1
+    assert "已进入队列" in result["result"]["historyText"]
+    assert result["result"]["urls"] == [
+        "/api/tasks/task-1",
+        "/api/tasks/task-1/events?after_sequence=1&limit=200",
+    ]
+
+
+def test_poll_cycle_is_single_flight_and_manual_refresh_reuses_it():
+    task = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        "Single flight",
+        status="running",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _history_response([task]),
+            _json_response(200, task),
+            _json_response(
+                200,
+                [_event(1, "task.started", task_id="task-1")],
+            ),
+            _deferred_json_response("poll-detail", 200, task),
+            _json_response(
+                200,
+                [_event(2, "task.progress", task_id="task-1")],
+            ),
+        ],
+        """
+        const e = test.elements;
+        e["history-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-detail-load-status"].dataset.state === "ready",
+          "initial detail",
+        );
+        await test.advanceTime(3000);
+        await test.waitFor(
+          () => test.calls.some((call) => call.url === "/api/tasks/task-1") &&
+            e["task-detail-refresh-button"].disabled,
+          "deferred poll",
+        );
+        const inFlightDetails = test.calls.filter(
+          (call) => call.url === "/api/tasks/task-1",
+        ).length;
+        const loadMoreDisabled =
+          e["task-events-load-more-button"].disabled;
+        await test.advanceTime(6000);
+        e["task-detail-refresh-button"].dispatch("click");
+        await test.sleep(0);
+        const whileBlocked = test.calls.filter(
+          (call) => call.url === "/api/tasks/task-1",
+        ).length;
+        test.resolveDeferred("poll-detail");
+        await test.waitFor(
+          () => e["task-events-list"].children.length === 2,
+          "shared refresh completion",
+        );
+        return {
+          inFlightDetails,
+          loadMoreDisabled,
+          whileBlocked,
+          totalDetails: test.calls.filter(
+            (call) => call.url === "/api/tasks/task-1",
+          ).length,
+          timers: test.pendingTimerCount(),
+        };
+        """,
+    )
+
+    assert result["result"] == {
+        "inFlightDetails": 2,
+        "loadMoreDisabled": True,
+        "whileBlocked": 2,
+        "totalDetails": 2,
+        "timers": 1,
+    }
+
+
+def test_hidden_page_pauses_timer_and_visible_page_refreshes_immediately():
+    task = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        "Visibility task",
+        status="running",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _history_response([task]),
+            _json_response(200, task),
+            _json_response(200, []),
+            _json_response(200, task),
+            _json_response(
+                200,
+                [_event(1, "task.progress", task_id="task-1")],
+            ),
+        ],
+        """
+        const e = test.elements;
+        e["history-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-detail-load-status"].dataset.state === "ready",
+          "visibility task",
+        );
+        const activeTimerCount = test.pendingTimerCount();
+        test.setVisibility("hidden");
+        const hiddenTimerCount = test.pendingTimerCount();
+        const callsBeforeAdvance = test.calls.length;
+        await test.advanceTime(9000);
+        const callsWhileHidden = test.calls.length;
+        test.setVisibility("visible");
+        await test.waitFor(
+          () => e["task-events-list"].children.length === 1,
+          "visible immediate refresh",
+        );
+        return {
+          activeTimerCount,
+          hiddenTimerCount,
+          callsBeforeAdvance,
+          callsWhileHidden,
+          resumedCalls: test.calls.length,
+          timers: test.pendingTimerCount(),
+        };
+        """,
+    )
+
+    assert result["result"]["activeTimerCount"] == 1
+    assert result["result"]["hiddenTimerCount"] == 0
+    assert result["result"]["callsWhileHidden"] == result["result"]["callsBeforeAdvance"]
+    assert result["result"]["resumedCalls"] > result["result"]["callsBeforeAdvance"]
+    assert result["result"]["timers"] == 1
+
+
+def test_hidden_during_refresh_suppresses_followup_event_request_and_reschedules():
+    task = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        "Hidden in flight",
+        status="running",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _history_response([task]),
+            _json_response(200, task),
+            _json_response(200, []),
+            _deferred_json_response("hidden-detail", 200, task),
+            _json_response(200, task),
+            _json_response(
+                200,
+                [_event(1, "task.progress", task_id="task-1")],
+            ),
+        ],
+        """
+        const e = test.elements;
+        e["history-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-detail-load-status"].dataset.state === "ready",
+          "hidden task",
+        );
+        await test.advanceTime(3000);
+        test.setVisibility("hidden");
+        test.resolveDeferred("hidden-detail");
+        await test.waitFor(
+          () => !e["task-detail-refresh-button"].disabled,
+          "hidden refresh completion",
+        );
+        const beforeVisible = {
+          timers: test.pendingTimerCount(),
+          eventCalls: test.calls.filter(
+            (call) => call.url.includes("/events?"),
+          ).length,
+        };
+        test.setVisibility("visible");
+        await test.waitFor(
+          () => e["task-events-list"].children.length === 1,
+          "visible followup",
+        );
+        return {
+          beforeVisible,
+          afterVisibleTimers: test.pendingTimerCount(),
+          eventCalls: test.calls.filter(
+            (call) => call.url.includes("/events?"),
+          ).length,
+        };
+        """,
+    )
+
+    assert result["result"]["beforeVisible"] == {
+        "timers": 0,
+        "eventCalls": 1,
+    }
+    assert result["result"]["afterVisibleTimers"] == 1
+    assert result["result"]["eventCalls"] == 2
+
+
+def test_close_clears_timer_and_reopening_does_not_duplicate_timers_or_listeners():
+    task = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        "Close cleanup",
+        status="running",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _history_response([task]),
+            _json_response(200, task),
+            _json_response(200, []),
+            _json_response(200, task),
+            _json_response(200, []),
+        ],
+        """
+        const e = test.elements;
+        e["history-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-detail-load-status"].dataset.state === "ready",
+          "first open",
+        );
+        const firstTimer = test.pendingTimerCount();
+        e["task-detail-close-button"].dispatch("click");
+        const closedTimer = test.pendingTimerCount();
+        const callsAfterClose = test.calls.length;
+        await test.advanceTime(9000);
+        const callsAfterHiddenWait = test.calls.length;
+        e["history-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-detail-load-status"].dataset.state === "ready",
+          "second open",
+        );
+        return {
+          firstTimer,
+          closedTimer,
+          callsAfterClose,
+          callsAfterHiddenWait,
+          reopenedTimers: test.pendingTimerCount(),
+          listeners: test.visibilityListenerCount(),
+        };
+        """,
+    )
+
+    assert result["result"]["firstTimer"] == 1
+    assert result["result"]["closedTimer"] == 0
+    assert result["result"]["callsAfterHiddenWait"] == result["result"]["callsAfterClose"]
+    assert result["result"]["reopenedTimers"] == 1
+    assert result["result"]["listeners"] == 1
+
+
+def test_switching_task_clears_old_timer_and_late_response_cannot_overwrite_new_task():
+    task_a = _task(
+        "task-a",
+        "project-1",
+        "session-1",
+        "Task A",
+        status="running",
+    )
+    task_b = _task(
+        "task-b",
+        "project-1",
+        "session-1",
+        "Task B",
+        status="running",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _history_response([task_a, task_b]),
+            _json_response(200, task_a),
+            _json_response(200, []),
+            _deferred_json_response("late-task-a", 200, task_a),
+            _json_response(200, task_b),
+            _json_response(200, []),
+        ],
+        """
+        const e = test.elements;
+        e["history-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-detail-load-status"].dataset.state === "ready",
+          "task a",
+        );
+        await test.advanceTime(3000);
+        e["history-list"].children[1].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-detail-body"].textContent.includes("Task B"),
+          "task b",
+        );
+        test.resolveDeferred("late-task-a");
+        await test.sleep(0);
+        await test.sleep(0);
+        return {
+          detail: e["task-detail-body"].textContent,
+          timers: test.pendingTimerCount(),
+          taskAEvents: test.calls.filter(
+            (call) => call.url.includes("/task-a/events?"),
+          ).length,
+        };
+        """,
+    )
+
+    assert "Task B" in result["result"]["detail"]
+    assert "Task A" not in result["result"]["detail"]
+    assert result["result"]["taskAEvents"] == 1
+    assert result["result"]["timers"] == 1
+
+
+def test_logout_clears_timer_and_stops_future_automatic_requests():
+    task = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        "Logout cleanup",
+        status="running",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me("csrf-logout"),
+            _projects_response([]),
+            _history_response([task]),
+            _json_response(200, task),
+            _json_response(200, []),
+            _json_response(200, {"status": "logged_out"}),
+        ],
+        """
+        const e = test.elements;
+        e["history-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-detail-load-status"].dataset.state === "ready",
+          "logout task",
+        );
+        e["logout-button"].dispatch("click");
+        await test.waitFor(
+          () => document.body.dataset.authState === "unauthenticated",
+          "logout",
+        );
+        const timerAfterLogout = test.pendingTimerCount();
+        const callsAfterLogout = test.calls.length;
+        await test.advanceTime(9000);
+        return {
+          timerAfterLogout,
+          callsAfterWait: test.calls.length - callsAfterLogout,
+        };
+        """,
+    )
+
+    assert result["result"] == {"timerAfterLogout": 0, "callsAfterWait": 0}
+
+
+def test_poll_401_clears_authentication_and_stops_timer():
+    task = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        "Expired poll",
+        status="running",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _history_response([task]),
+            _json_response(200, task),
+            _json_response(200, []),
+            _json_response(401, {"detail": "Authentication required"}),
+        ],
+        """
+        const e = test.elements;
+        e["history-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-detail-load-status"].dataset.state === "ready",
+          "expired task",
+        );
+        await test.advanceTime(3000);
+        await test.waitFor(
+          () => document.body.dataset.authState === "unauthenticated",
+          "poll 401",
+        );
+        const timers = test.pendingTimerCount();
+        const calls = test.calls.length;
+        await test.advanceTime(9000);
+        return {
+          timers,
+          callsAfterWait: test.calls.length - calls,
+          detailHidden: e["task-detail-section"].hidden,
+        };
+        """,
+    )
+
+    assert result["result"] == {
+        "timers": 0,
+        "callsAfterWait": 0,
+        "detailHidden": True,
+    }
+
+
+@pytest.mark.parametrize(
+    "terminal_status",
+    ["succeeded", "failed", "cancelled", "timed_out", "interrupted"],
+)
+def test_all_terminal_states_stop_task_polling_after_final_events(terminal_status: str):
+    running = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        "Terminal poll",
+        status="running",
+    )
+    terminal = {**running, "status": terminal_status}
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _history_response([running]),
+            _json_response(200, running),
+            _json_response(200, []),
+            _json_response(200, terminal),
+            _json_response(
+                200,
+                [_event(1, f"task.{terminal_status}", task_id="task-1")],
+            ),
+        ],
+        """
+        const e = test.elements;
+        e["history-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-detail-load-status"].dataset.state === "ready",
+          "terminal task",
+        );
+        await test.advanceTime(3000);
+        await test.waitFor(
+          () => e["task-events-list"].children.length === 1,
+          "terminal final events",
+        );
+        const timers = test.pendingTimerCount();
+        const calls = test.calls.length;
+        await test.advanceTime(9000);
+        return { timers, callsAfterWait: test.calls.length - calls };
+        """,
+    )
+
+    assert result["result"] == {"timers": 0, "callsAfterWait": 0}
+
+
+def test_terminal_event_catchup_is_capped_at_five_pages_then_stops():
+    running = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        "Five page catchup",
+        status="running",
+    )
+    succeeded = {**running, "status": "succeeded", "result_summary": "done"}
+    event_pages = []
+    for page_index in range(5):
+        start = page_index * 200 + 2
+        event_pages.append(
+            _json_response(
+                200,
+                [
+                    _event(
+                        sequence,
+                        "task.progress",
+                        task_id="task-1",
+                    )
+                    for sequence in range(start, start + 200)
+                ],
+            )
+        )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _history_response([running]),
+            _json_response(200, running),
+            _json_response(
+                200,
+                [_event(1, "task.started", task_id="task-1")],
+            ),
+            _json_response(200, succeeded),
+            *event_pages,
+        ],
+        """
+        const e = test.elements;
+        e["history-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-detail-load-status"].dataset.state === "ready",
+          "catchup task",
+        );
+        await test.advanceTime(3000);
+        await test.waitFor(
+          () => e["task-events-list"].children.length === 1001,
+          "bounded terminal catchup",
+        );
+        const timers = test.pendingTimerCount();
+        const calls = test.calls.length;
+        await test.advanceTime(9000);
+        return {
+          timers,
+          callsAfterWait: test.calls.length - calls,
+          eventUrls: test.calls
+            .map((call) => call.url)
+            .filter((url) => url.includes("/events?")),
+        };
+        """,
+    )
+
+    assert result["result"]["timers"] == 0
+    assert result["result"]["callsAfterWait"] == 0
+    assert result["result"]["eventUrls"] == [
+        "/api/tasks/task-1/events?after_sequence=0&limit=200",
+        "/api/tasks/task-1/events?after_sequence=1&limit=200",
+        "/api/tasks/task-1/events?after_sequence=201&limit=200",
+        "/api/tasks/task-1/events?after_sequence=401&limit=200",
+        "/api/tasks/task-1/events?after_sequence=601&limit=200",
+        "/api/tasks/task-1/events?after_sequence=801&limit=200",
+    ]
+
+
+def test_terminal_event_failure_retries_only_events_and_stops_after_success():
+    running = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        "Terminal retry",
+        status="running",
+    )
+    succeeded = {**running, "status": "succeeded"}
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _history_response([running]),
+            _json_response(200, running),
+            _json_response(200, []),
+            _json_response(200, succeeded),
+            _network_error("events temporarily unavailable"),
+            _json_response(
+                200,
+                [_event(1, "task.succeeded", task_id="task-1")],
+            ),
+        ],
+        """
+        const e = test.elements;
+        e["history-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-detail-load-status"].dataset.state === "ready",
+          "terminal retry task",
+        );
+        await test.advanceTime(3000);
+        await test.waitFor(
+          () => e["task-detail-body"].textContent.includes("执行成功"),
+          "terminal detail observed",
+        );
+        const afterFailure = {
+          timers: test.pendingTimerCount(),
+          detailCalls: test.calls.filter(
+            (call) => call.url === "/api/tasks/task-1",
+          ).length,
+        };
+        await test.advanceTime(6000);
+        await test.waitFor(
+          () => e["task-events-list"].children.length === 1,
+          "event-only retry",
+        );
+        return {
+          afterFailure,
+          afterRetry: {
+            timers: test.pendingTimerCount(),
+            detailCalls: test.calls.filter(
+              (call) => call.url === "/api/tasks/task-1",
+            ).length,
+            eventCalls: test.calls.filter(
+              (call) => call.url.includes("/events?"),
+            ).length,
+          },
+        };
+        """,
+    )
+
+    assert result["result"]["afterFailure"] == {
+        "timers": 1,
+        "detailCalls": 2,
+    }
+    assert result["result"]["afterRetry"] == {
+        "timers": 0,
+        "detailCalls": 2,
+        "eventCalls": 3,
+    }
+
+
+def test_terminal_event_retry_limit_is_finite_and_requests_manual_refresh():
+    running = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        "Terminal retry limit",
+        status="running",
+    )
+    succeeded = {**running, "status": "succeeded"}
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _history_response([running]),
+            _json_response(200, running),
+            _json_response(200, []),
+            _json_response(200, succeeded),
+            _network_error("first event failure"),
+            _network_error("second event failure"),
+            _network_error("third event failure"),
+        ],
+        """
+        const e = test.elements;
+        e["history-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-detail-load-status"].dataset.state === "ready",
+          "retry limit task",
+        );
+        await test.advanceTime(3000);
+        await test.waitFor(
+          () => e["task-detail-body"].textContent.includes("执行成功"),
+          "terminal detail",
+        );
+        const retryTimers = [];
+        for (let index = 0; index < 2; index += 1) {
+          await test.advanceTime(6000);
+          retryTimers.push(test.pendingTimerCount());
+        }
+        await test.waitFor(
+          () => e["task-events-message"].textContent.includes("手动刷新"),
+          "manual refresh guidance",
+        );
+        return {
+          retryTimers,
+          finalTimers: test.pendingTimerCount(),
+          detailCalls: test.calls.filter(
+            (call) => call.url === "/api/tasks/task-1",
+          ).length,
+          eventCalls: test.calls.filter(
+            (call) => call.url.includes("/events?"),
+          ).length,
+        };
+        """,
+    )
+
+    assert result["result"]["retryTimers"] == [1, 0]
+    assert result["result"]["finalTimers"] == 0
+    assert result["result"]["detailCalls"] == 2
+    assert result["result"]["eventCalls"] == 4
+
+
+def test_network_failure_preserves_detail_and_retries_after_six_seconds():
+    task = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        "Network retry",
+        status="running",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _history_response([task]),
+            _json_response(200, task),
+            _json_response(
+                200,
+                [_event(1, "task.started", task_id="task-1")],
+            ),
+            _network_error("offline"),
+            _json_response(200, []),
+            _json_response(200, task),
+            _json_response(
+                200,
+                [_event(2, "task.progress", task_id="task-1")],
+            ),
+        ],
+        """
+        const e = test.elements;
+        e["history-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-detail-load-status"].dataset.state === "ready",
+          "network task",
+        );
+        await test.advanceTime(3000);
+        await test.waitFor(
+          () => e["task-detail-message"].textContent.includes("刷新失败"),
+          "transient failure",
+        );
+        const afterFailure = {
+          detail: e["task-detail-body"].textContent,
+          timers: test.pendingTimerCount(),
+        };
+        await test.advanceTime(5999);
+        const beforeRetry = test.calls.filter(
+          (call) => call.url === "/api/tasks/task-1",
+        ).length;
+        await test.advanceTime(1);
+        await test.waitFor(
+          () => e["task-events-list"].children.length === 2,
+          "network retry",
+        );
+        return {
+          afterFailure,
+          beforeRetry,
+          afterRetry: test.calls.filter(
+            (call) => call.url === "/api/tasks/task-1",
+          ).length,
+          timers: test.pendingTimerCount(),
+        };
+        """,
+    )
+
+    assert "Network retry" in result["result"]["afterFailure"]["detail"]
+    assert result["result"]["afterFailure"]["timers"] == 1
+    assert result["result"]["beforeRetry"] == 2
+    assert result["result"]["afterRetry"] == 3
+    assert result["result"]["timers"] == 1
+
+
+@pytest.mark.parametrize("error_status", [403, 404])
+def test_poll_403_or_404_stops_automatic_refresh(error_status: int):
+    task = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        "Access lost",
+        status="running",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _history_response([task]),
+            _json_response(200, task),
+            _json_response(200, []),
+            _json_response(error_status, {"detail": "unavailable"}),
+            _json_response(error_status, {"detail": "unavailable"}),
+        ],
+        """
+        const e = test.elements;
+        e["history-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-detail-load-status"].dataset.state === "ready",
+          "protected task",
+        );
+        await test.advanceTime(3000);
+        await test.waitFor(
+          () => e["task-detail-message"].textContent.includes("刷新失败"),
+          "protected refresh failure",
+        );
+        const timers = test.pendingTimerCount();
+        const calls = test.calls.length;
+        await test.advanceTime(9000);
+        return { timers, callsAfterWait: test.calls.length - calls };
+        """,
+    )
+
+    assert result["result"] == {"timers": 0, "callsAfterWait": 0}
+
+
+@pytest.mark.parametrize("event_error_status", [403, 404])
+def test_event_403_or_404_stops_nonterminal_auto_refresh_and_preserves_data(
+    event_error_status: int,
+):
+    task = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        "Event access lost",
+        status="running",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _history_response([task]),
+            _json_response(200, task),
+            _json_response(
+                200,
+                [_event(1, "task.started", task_id="task-1")],
+            ),
+            _json_response(200, task),
+            _json_response(
+                event_error_status,
+                {"detail": "event access lost"},
+            ),
+        ],
+        """
+        const e = test.elements;
+        e["history-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-detail-load-status"].dataset.state === "ready",
+          "event access task",
+        );
+        await test.advanceTime(3000);
+        await test.waitFor(
+          () => e["task-events-message"].textContent.includes("事件加载失败"),
+          "event access failure",
+        );
+        const afterFailure = {
+          timers: test.pendingTimerCount(),
+          calls: test.calls.length,
+          detail: e["task-detail-body"].textContent,
+          eventCount: e["task-events-list"].children.length,
+        };
+        await test.advanceTime(6000);
+        return {
+          afterFailure,
+          afterWait: {
+            timers: test.pendingTimerCount(),
+            calls: test.calls.length,
+            detail: e["task-detail-body"].textContent,
+            eventCount: e["task-events-list"].children.length,
+          },
+        };
+        """,
+    )
+
+    assert result["result"]["afterFailure"]["timers"] == 0
+    assert result["result"]["afterFailure"]["calls"] == result["result"]["afterWait"]["calls"]
+    assert "Event access lost" in result["result"]["afterFailure"]["detail"]
+    assert "正在执行" in result["result"]["afterFailure"]["detail"]
+    assert result["result"]["afterFailure"]["eventCount"] == 1
+    assert result["result"]["afterWait"] == result["result"]["afterFailure"]
+
+
+@pytest.mark.parametrize("failure_kind", ["network", "server"])
+def test_event_transient_failure_retries_after_six_seconds_and_recovers_three_seconds(
+    failure_kind: str,
+):
+    task = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        "Event transient failure",
+        status="running",
+    )
+    event_failure = (
+        _network_error("events offline")
+        if failure_kind == "network"
+        else _json_response(503, {"detail": "events unavailable"})
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _history_response([task]),
+            _json_response(200, task),
+            _json_response(
+                200,
+                [_event(1, "task.started", task_id="task-1")],
+            ),
+            _json_response(200, task),
+            event_failure,
+            _json_response(200, task),
+            _json_response(
+                200,
+                [_event(2, "task.progress", task_id="task-1")],
+            ),
+            _json_response(200, task),
+            _json_response(
+                200,
+                [_event(3, "task.progress", task_id="task-1")],
+            ),
+        ],
+        """
+        const e = test.elements;
+        e["history-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-detail-load-status"].dataset.state === "ready",
+          "transient event task",
+        );
+        await test.advanceTime(3000);
+        await test.waitFor(
+          () => e["task-events-message"].textContent.includes("事件加载失败"),
+          "transient event failure",
+        );
+        const afterFailure = {
+          timers: test.pendingTimerCount(),
+          calls: test.calls.length,
+        };
+        await test.advanceTime(5999);
+        const beforeRetry = test.calls.length;
+        await test.advanceTime(1);
+        await test.waitFor(
+          () => e["task-events-list"].children.length === 2,
+          "event retry success",
+        );
+        const afterRecovery = {
+          timers: test.pendingTimerCount(),
+          calls: test.calls.length,
+        };
+        await test.advanceTime(2999);
+        const beforeNormalTick = test.calls.length;
+        await test.advanceTime(1);
+        await test.waitFor(
+          () => e["task-events-list"].children.length === 3,
+          "normal interval recovery",
+        );
+        return {
+          afterFailure,
+          beforeRetry,
+          afterRecovery,
+          beforeNormalTick,
+          finalTimers: test.pendingTimerCount(),
+        };
+        """,
+    )
+
+    assert result["result"]["afterFailure"]["timers"] == 1
+    assert result["result"]["beforeRetry"] == result["result"]["afterFailure"]["calls"]
+    assert result["result"]["afterRecovery"]["calls"] > result["result"]["afterFailure"]["calls"]
+    assert result["result"]["afterRecovery"]["timers"] == 1
+    assert result["result"]["beforeNormalTick"] == result["result"]["afterRecovery"]["calls"]
+    assert result["result"]["finalTimers"] == 1
+
+
+def test_visible_while_request_in_flight_does_not_start_second_request():
+    task = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        "Visible in flight",
+        status="running",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _history_response([task]),
+            _json_response(200, task),
+            _json_response(200, []),
+            _deferred_json_response("visible-inflight-detail", 200, task),
+            _json_response(
+                200,
+                [_event(1, "task.progress", task_id="task-1")],
+            ),
+        ],
+        """
+        const e = test.elements;
+        e["history-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-detail-load-status"].dataset.state === "ready",
+          "visible in-flight task",
+        );
+        await test.advanceTime(3000);
+        const whileInFlight = test.calls.length;
+        test.setVisibility("hidden");
+        test.setVisibility("visible");
+        await test.advanceTime(6000);
+        const beforeRelease = test.calls.length;
+        const timersBeforeRelease = test.pendingTimerCount();
+        test.resolveDeferred("visible-inflight-detail");
+        await test.waitFor(
+          () => e["task-events-list"].children.length === 1,
+          "original in-flight completion",
+        );
+        return {
+          whileInFlight,
+          beforeRelease,
+          timersBeforeRelease,
+          finalTimers: test.pendingTimerCount(),
+          eventCount: e["task-events-list"].children.length,
+        };
+        """,
+    )
+
+    assert result["result"]["beforeRelease"] == result["result"]["whileInFlight"]
+    assert result["result"]["timersBeforeRelease"] == 0
+    assert result["result"]["finalTimers"] == 1
+    assert result["result"]["eventCount"] == 1
+
+
+def test_unknown_task_status_stops_automatic_refresh():
+    task = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        "Unknown state",
+        status="running",
+    )
+    unknown = {**task, "status": "future_unknown_state"}
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _history_response([task]),
+            _json_response(200, task),
+            _json_response(200, []),
+            _json_response(200, unknown),
+            _json_response(200, []),
+        ],
+        """
+        const e = test.elements;
+        e["history-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-detail-load-status"].dataset.state === "ready",
+          "unknown task",
+        );
+        await test.advanceTime(3000);
+        await test.waitFor(
+          () => e["task-detail-body"].textContent.includes("未知状态"),
+          "unknown status observed",
+        );
+        const timers = test.pendingTimerCount();
+        const calls = test.calls.length;
+        await test.advanceTime(9000);
+        return { timers, callsAfterWait: test.calls.length - calls };
+        """,
+    )
+
+    assert result["result"] == {"timers": 0, "callsAfterWait": 0}
+
+
+def test_cancel_post_blocks_auto_tick_and_running_task_continues_polling():
+    task = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        "Cancel running",
+        status="running",
+    )
+    cancel_requested = {
+        **task,
+        "status": "running",
+    }
+    result = _run_frontend(
+        [
+            _authenticated_me("csrf-cancel"),
+            _projects_response([]),
+            _history_response([task]),
+            _json_response(200, task),
+            _json_response(
+                200,
+                [_event(1, "task.started", task_id="task-1")],
+            ),
+            _deferred_json_response("cancel-post", 200, cancel_requested),
+            _json_response(200, cancel_requested),
+            _json_response(
+                200,
+                [
+                    _event(
+                        2,
+                        "task.cancel_requested",
+                        task_id="task-1",
+                    )
+                ],
+            ),
+            _json_response(200, cancel_requested),
+            _json_response(
+                200,
+                [_event(3, "task.progress", task_id="task-1")],
+            ),
+        ],
+        """
+        const e = test.elements;
+        e["history-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-detail-load-status"].dataset.state === "ready",
+          "cancel task",
+        );
+        e["task-cancel-button"].dispatch("click");
+        e["task-cancel-confirm-button"].dispatch("click");
+        await test.waitFor(
+          () => test.calls.some(
+            (call) => call.url === "/api/tasks/task-1/cancel",
+          ),
+          "cancel post started",
+        );
+        const callsWhilePosting = test.calls.length;
+        await test.advanceTime(9000);
+        const callsAfterPostingWait = test.calls.length;
+        test.resolveDeferred("cancel-post");
+        await test.waitFor(
+          () => e["task-events-list"].children.length === 2,
+          "cancel refresh",
+        );
+        const immediatelyAfterCancel = {
+          status: e["task-detail-body"].textContent,
+          message: e["task-cancel-message"].textContent,
+          timers: test.pendingTimerCount(),
+        };
+        await test.advanceTime(3000);
+        await test.waitFor(
+          () => e["task-events-list"].children.length === 3,
+          "continued running poll",
+        );
+        return {
+          callsWhilePosting,
+          callsAfterPostingWait,
+          immediatelyAfterCancel,
+          finalTimers: test.pendingTimerCount(),
+          postCount: test.calls.filter(
+            (call) =>
+              call.method === "POST" &&
+              call.url === "/api/tasks/task-1/cancel",
+          ).length,
+        };
+        """,
+    )
+
+    assert result["result"]["callsAfterPostingWait"] == result["result"]["callsWhilePosting"]
+    assert "正在执行" in result["result"]["immediatelyAfterCancel"]["status"]
+    assert "任务已取消" not in result["result"]["immediatelyAfterCancel"]["message"]
+    assert result["result"]["immediatelyAfterCancel"]["timers"] == 1
+    assert result["result"]["finalTimers"] == 1
+    assert result["result"]["postCount"] == 1
+
+
+def test_event_load_more_blocks_auto_tick_and_resumes_scheduling_after_completion():
+    task = _task(
+        "task-1",
+        "project-1",
+        "session-1",
+        "Paged events",
+        status="running",
+    )
+    pages = []
+    for page_index in range(5):
+        start = page_index * 200 + 1
+        pages.append(
+            _json_response(
+                200,
+                [
+                    _event(sequence, "task.progress", task_id="task-1")
+                    for sequence in range(start, start + 200)
+                ],
+            )
+        )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _history_response([task]),
+            _json_response(200, task),
+            *pages,
+            _deferred_json_response(
+                "load-more-events",
+                200,
+                [_event(1001, "task.progress", task_id="task-1")],
+            ),
+        ],
+        """
+        const e = test.elements;
+        e["history-list"].children[0].children[1].dispatch("click");
+        await test.waitFor(
+          () => e["task-events-list"].children.length === 1000,
+          "initial event pages",
+        );
+        const detailCallsBefore = test.calls.filter(
+          (call) => call.url === "/api/tasks/task-1",
+        ).length;
+        e["task-events-load-more-button"].dispatch("click");
+        await test.waitFor(
+          () => e["task-events-load-more-button"].disabled,
+          "load more in flight",
+        );
+        await test.advanceTime(6000);
+        const whileLoadingMore = {
+          detailCalls: test.calls.filter(
+            (call) => call.url === "/api/tasks/task-1",
+          ).length,
+          timers: test.pendingTimerCount(),
+        };
+        test.resolveDeferred("load-more-events");
+        await test.waitFor(
+          () => e["task-events-list"].children.length === 1001,
+          "load more completion",
+        );
+        return {
+          detailCallsBefore,
+          whileLoadingMore,
+          afterCompletionTimers: test.pendingTimerCount(),
+        };
+        """,
+    )
+
+    assert result["result"]["detailCallsBefore"] == 1
+    assert result["result"]["whileLoadingMore"] == {
+        "detailCalls": 1,
+        "timers": 0,
+    }
+    assert result["result"]["afterCompletionTimers"] == 1
 
 
 def test_event_initial_catchup_is_capped_and_load_more_continues_from_last_sequence():

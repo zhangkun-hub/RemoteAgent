@@ -442,6 +442,35 @@ def test_responsive_sidebar_layout_and_scroll_offsets_use_layout_tokens():
     assert "@media (min-width: 1024px)" in css
 
 
+def test_task_output_cards_use_safe_text_and_mobile_wrapping_rules():
+    app = (Path(FRONTEND_DIR) / "app.js").read_text(encoding="utf-8")
+    css = (Path(FRONTEND_DIR) / "styles.css").read_text(encoding="utf-8")
+    normalized_css = _normalize_space(css)
+
+    assert ".innerHTML" not in app
+    assert "textContent" in app
+    assert "navigator.clipboard" in app
+    assert "writeText" in app
+
+    assert ".detail-content-card" in css
+    assert ".captured-output-content" in css
+    assert "overflow-wrap: anywhere;" in css
+    assert "white-space: pre-wrap;" in css
+    assert "user-select: text;" in css
+    assert '.detail-content-text[data-collapsed="true"]' in css
+    assert "max-height: 29.7em;" in css
+    assert ".validation-rule-list" in css
+    assert ".technical-disclosure" in css
+
+    mobile_start = css.index("@media (max-width: 559px)")
+    mobile_end = css.index("@media (min-width: 560px)", mobile_start)
+    mobile_css = _normalize_space(css[mobile_start:mobile_end])
+    assert ".content-actions { justify-content: stretch; }" in mobile_css
+    assert "width: 100%;" in mobile_css
+    assert "flex-basis: 100%;" in mobile_css
+    assert "min-width: 0;" in normalized_css
+
+
 @pytest.mark.asyncio
 async def test_missing_static_asset_returns_not_found():
     response = await _get("/static/does-not-exist.js")

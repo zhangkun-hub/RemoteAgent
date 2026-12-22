@@ -3,6 +3,33 @@
 (() => {
   const PAGE_SIZE = 100;
   const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+  const TASK_AUTO_REFRESH_INTERVAL_MS = 3000;
+  const TASK_AUTO_REFRESH_RETRY_INTERVAL_MS = 6000;
+  const TASK_TERMINAL_EVENT_RETRY_LIMIT = 2;
+  const TASK_POLLABLE_STATUSES = new Set([
+    "pending_approval",
+    "queued",
+    "running",
+  ]);
+  const TASK_TERMINAL_STATUSES = new Set([
+    "succeeded",
+    "failed",
+    "cancelled",
+    "timed_out",
+    "interrupted",
+  ]);
+  const LONG_TEXT_CHAR_LIMIT = 1600;
+  const LONG_TEXT_LINE_LIMIT = 18;
+  const EVENT_CONTENT_LABELS = Object.freeze({
+    "task.log": "已捕获日志",
+    "agent.output": "Agent 输出",
+    "task.error": "任务错误信息",
+  });
+  const VALIDATION_STATUS_LABELS = Object.freeze({
+    passed: "通过",
+    failed: "未通过",
+    error: "验证错误",
+  });
   const EVENT_DISPLAY_LABELS = Object.freeze({
     "task.created": "任务已创建",
     "task.policy_decision": "已完成执行策略检查",
@@ -13,7 +40,7 @@
     "task.queued": "任务已进入队列",
     "task.started": "任务开始执行",
     "task.policy_execution_blocked": "执行前策略检查已阻止任务",
-    "task.execution_result": "已记录执行结果摘要",
+    "task.execution_result": "执行结果事件",
     "task.validation_report": "已记录结果验证报告",
     "task.cancel_requested": "已请求取消任务",
     "task.cancelled": "任务已取消",
@@ -28,11 +55,11 @@
     "process.stop_requested": "已请求停止执行进程",
     "process.stop_confirmed": "执行进程停止已确认",
     "recovery.manual_review_required": "任务需要人工检查",
-    "task.log": "运行时输出事件（内容暂不展示）",
-    "agent.output": "模型输出事件（内容暂不展示）",
-    "task.error": "运行错误事件（内容暂不展示）",
-    "agent.event": "Agent 运行时事件（内容暂不展示）",
-    "agent.session": "Agent 会话事件（内容暂不展示）",
+    "task.log": "已捕获日志",
+    "agent.output": "Agent 输出",
+    "task.error": "任务错误信息",
+    "agent.event": "Agent 运行时事件（内容隐藏）",
+    "agent.session": "Agent 会话事件（内容隐藏）",
     "turn.completed": "模型回合结束（不代表任务成功）",
     "process.output_overflow": "进程输出超过限制",
   });
@@ -115,6 +142,9 @@
     taskDetailLoadStatus: document.getElementById("task-detail-load-status"),
     taskDetailMessage: document.getElementById("task-detail-message"),
     taskDetailBody: document.getElementById("task-detail-body"),
+    taskDetailContentMessage: document.getElementById(
+      "task-detail-content-message",
+    ),
     taskDetailRefreshButton: document.getElementById(
       "task-detail-refresh-button",
     ),
@@ -193,12 +223,14 @@
     taskDetail: null,
     taskDetailLoadState: "closed",
     taskDetailError: "",
+    taskDetailErrorStatus: 0,
     taskDetailRequestVersion: 0,
     taskDetailOrigin: null,
     events: [],
     lastLoadedSequence: 0,
     eventsLoadState: "idle",
     eventsError: "",
+    eventsErrorStatus: 0,
     eventsRequestVersion: 0,
     hasMoreEvents: false,
     eventsLoadingMore: false,
@@ -222,6 +254,18 @@
   const ready = new Promise((resolve) => {
     resolveReady = resolve;
   });
+  const taskDetailRefreshesInFlight = new Map();
+  const taskAutoRefresh = {
+    timerId: null,
+    taskId: null,
+    generation: null,
+    token: 0,
+    inFlight: null,
+    active: false,
+    mode: "idle",
+    failureCount: 0,
+    terminalEventRetryCount: 0,
+  };
 
   class ApiError extends Error {
     constructor({
@@ -2038,18 +2082,820 @@
     };
   }
 
+  function isNonEmptyString(value) {
+    return typeof value === "string" && value.trim().length > 0;
+  }
+
+  function isRecord(value) {
+    return value !== null && typeof value === "object" && !Array.isArray(value);
+  }
+
+  function hasOwn(record, key) {
+    return Object.prototype.hasOwnProperty.call(record, key);
+  }
+
+  function isLongText(value) {
+    if (value.length > LONG_TEXT_CHAR_LIMIT) {
+      return true;
+    }
+    let lines = 1;
+    for (let index = 0; index < value.length; index += 1) {
+      if (value[index] === "\r") {
+        lines += 1;
+        if (value[index + 1] === "\n") {
+          index += 1;
+        }
+      } else if (value[index] === "\n") {
+        lines += 1;
+      }
+      if (lines > LONG_TEXT_LINE_LIMIT) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function setTaskDetailContentMessage(text, tone = "info") {
+    if (elements.taskDetailContentMessage) {
+      setMessage(elements.taskDetailContentMessage, text, tone);
+    }
+  }
+
+  async function copyTaskContent(text, label) {
+    const clipboard =
+      typeof navigator !== "undefined" && navigator
+        ? navigator.clipboard
+        : null;
+    if (!clipboard || typeof clipboard.writeText !== "function") {
+      setTaskDetailContentMessage(
+        "当前浏览器不支持自动复制，请手动选择文本复制。",
+        "error",
+      );
+      return;
+    }
+    try {
+      await clipboard.writeText(text);
+      setTaskDetailContentMessage(`已复制${label}。`, "success");
+    } catch (_error) {
+      setTaskDetailContentMessage(
+        "复制失败，请手动选择文本复制。",
+        "error",
+      );
+    }
+  }
+
+  function createCopyButton(text, label) {
+    const button = createTextElement(
+      "button",
+      "copy-button secondary-button compact-button",
+      "复制",
+    );
+    button.type = "button";
+    button.setAttribute("aria-label", `复制${label}`);
+    button.addEventListener("click", () => {
+      copyTaskContent(text, label);
+    });
+    return button;
+  }
+
+  function createExpandableText(
+    text,
+    className = "detail-content-text",
+    copyLabel = null,
+  ) {
+    const wrapper = createTextElement("div", "expandable-text");
+    const actions = createTextElement("div", "content-actions");
+    if (copyLabel) {
+      actions.appendChild(createCopyButton(text, copyLabel));
+    }
+    if (actions.children.length > 0) {
+      wrapper.appendChild(actions);
+    }
+
+    const content = createTextElement("p", className, text);
+    const collapsible = isLongText(text);
+    if (collapsible) {
+      content.dataset.collapsed = "true";
+    }
+    wrapper.appendChild(content);
+
+    if (collapsible) {
+      const toggle = createTextElement(
+        "button",
+        "text-toggle-button secondary-button compact-button",
+        "展开全部",
+      );
+      toggle.type = "button";
+      toggle.setAttribute("aria-expanded", "false");
+      toggle.addEventListener("click", () => {
+        const collapsed = content.dataset.collapsed === "true";
+        content.dataset.collapsed = collapsed ? "false" : "true";
+        toggle.setAttribute("aria-expanded", collapsed ? "true" : "false");
+        toggle.textContent = collapsed ? "收起" : "展开全部";
+      });
+      wrapper.appendChild(toggle);
+    }
+    return wrapper;
+  }
+
+  function createContentCard(
+    title,
+    text,
+    { className = "", copyLabel = null } = {},
+  ) {
+    const card = createTextElement(
+      "section",
+      `detail-content-card ${className}`.trim(),
+    );
+    card.appendChild(
+      createTextElement("h4", "detail-content-title", title),
+    );
+    card.appendChild(createExpandableText(text, "detail-content-text", copyLabel));
+    return card;
+  }
+
+  function createTechnicalDetails(entries) {
+    const wrapper = createTextElement("div", "technical-disclosure");
+    const toggle = createTextElement(
+      "button",
+      "technical-toggle secondary-button compact-button",
+      "展开技术详情",
+    );
+    toggle.type = "button";
+    toggle.setAttribute("aria-expanded", "false");
+    const details = createTextElement("div", "technical-details");
+    details.hidden = true;
+    for (const entry of entries) {
+      details.appendChild(
+        createTextElement("p", "technical-detail-row", entry),
+      );
+    }
+    toggle.addEventListener("click", () => {
+      const expanded = toggle.getAttribute("aria-expanded") === "true";
+      details.hidden = expanded;
+      toggle.setAttribute("aria-expanded", expanded ? "false" : "true");
+      toggle.textContent = expanded ? "展开技术详情" : "收起技术详情";
+    });
+    wrapper.appendChild(toggle);
+    wrapper.appendChild(details);
+    return wrapper;
+  }
+
+  function validationStatusText(status) {
+    return Object.prototype.hasOwnProperty.call(
+      VALIDATION_STATUS_LABELS,
+      status,
+    )
+      ? `${VALIDATION_STATUS_LABELS[status]}（${status}）`
+      : "未识别状态";
+  }
+
+  function createExecutionResultDetails(event) {
+    const metadata = event.metadata_json;
+    if (!isRecord(metadata)) {
+      return null;
+    }
+    const panel = createTextElement(
+      "div",
+      "structured-event-details execution-result-details",
+    );
+    if (hasOwn(metadata, "succeeded") && typeof metadata.succeeded === "boolean") {
+      panel.appendChild(
+        createTextElement(
+          "p",
+          "structured-field",
+          `执行器结果：${metadata.succeeded ? "成功" : "未成功"}`,
+        ),
+      );
+    }
+    if (
+      hasOwn(metadata, "exit_code") &&
+      (Number.isInteger(metadata.exit_code) || metadata.exit_code === null)
+    ) {
+      panel.appendChild(
+        createTextElement(
+          "p",
+          "structured-field",
+          `退出码：${
+            metadata.exit_code === null ? "未提供" : metadata.exit_code
+          }`,
+        ),
+      );
+    }
+    if (
+      hasOwn(metadata, "final_answer_truncated") &&
+      typeof metadata.final_answer_truncated === "boolean"
+    ) {
+      panel.appendChild(
+        createTextElement(
+          "p",
+          "structured-field",
+          `最终答案被截断：${metadata.final_answer_truncated ? "是" : "否"}`,
+        ),
+      );
+    }
+    if (
+      hasOwn(metadata, "final_answer_digest") &&
+      isNonEmptyString(metadata.final_answer_digest)
+    ) {
+      panel.appendChild(
+        createTechnicalDetails([
+          `最终答案哈希：${metadata.final_answer_digest}`,
+        ]),
+      );
+    }
+    return panel.children.length > 0 ? panel : null;
+  }
+
+  function createValidationRuleItem(rule) {
+    if (!isRecord(rule)) {
+      return null;
+    }
+    if (
+      !hasOwn(rule, "id") ||
+      !isNonEmptyString(rule.id) ||
+      !hasOwn(rule, "status") ||
+      !isNonEmptyString(rule.status)
+    ) {
+      return null;
+    }
+    if (
+      hasOwn(rule, "reason") &&
+      rule.reason !== null &&
+      typeof rule.reason !== "string"
+    ) {
+      return null;
+    }
+    const item = createTextElement("li", "validation-rule-item");
+    const header = createTextElement("div", "validation-rule-header");
+    header.appendChild(
+      createTextElement("span", "validation-rule-id", rule.id),
+    );
+    header.appendChild(
+      createTextElement(
+        "span",
+        "validation-rule-status",
+        `验证结果：${validationStatusText(rule.status)}`,
+      ),
+    );
+    item.appendChild(header);
+    if (isNonEmptyString(rule.reason)) {
+      item.appendChild(
+        createExpandableText(
+          rule.reason,
+          "validation-rule-reason detail-content-text",
+        ),
+      );
+    }
+    return item;
+  }
+
+  function createValidationReportDetails(event) {
+    const metadata = event.metadata_json;
+    if (!isRecord(metadata)) {
+      return null;
+    }
+    const panel = createTextElement(
+      "div",
+      "structured-event-details validation-report-details",
+    );
+    if (
+      hasOwn(metadata, "validator_version") &&
+      isNonEmptyString(metadata.validator_version)
+    ) {
+      panel.appendChild(
+        createTextElement(
+          "p",
+          "structured-field",
+          `验证器版本：${metadata.validator_version}`,
+        ),
+      );
+    }
+    if (
+      hasOwn(metadata, "validation_status") &&
+      isNonEmptyString(metadata.validation_status)
+    ) {
+      panel.appendChild(
+        createTextElement(
+          "p",
+          "structured-field",
+          `验证状态：${validationStatusText(metadata.validation_status)}`,
+        ),
+      );
+    }
+    if (hasOwn(metadata, "error_code") && isNonEmptyString(metadata.error_code)) {
+      panel.appendChild(
+        createTextElement(
+          "p",
+          "structured-field",
+          `错误码：${metadata.error_code}`,
+        ),
+      );
+    }
+    if (hasOwn(metadata, "rule_results") && Array.isArray(metadata.rule_results)) {
+      const rules = createTextElement("ol", "validation-rule-list");
+      for (const rule of metadata.rule_results) {
+        const item = createValidationRuleItem(rule);
+        if (item) {
+          rules.appendChild(item);
+        }
+      }
+      if (rules.children.length > 0) {
+        panel.appendChild(
+          createTextElement("p", "structured-section-label", "规则结果"),
+        );
+        panel.appendChild(rules);
+      }
+    }
+    if (
+      hasOwn(metadata, "answer_digest") &&
+      isNonEmptyString(metadata.answer_digest)
+    ) {
+      panel.appendChild(
+        createTechnicalDetails([`答案哈希：${metadata.answer_digest}`]),
+      );
+    }
+    return panel.children.length > 0 ? panel : null;
+  }
+
+  function renderTaskEventDetails(item, event) {
+    if (
+      Object.prototype.hasOwnProperty.call(
+        EVENT_CONTENT_LABELS,
+        event.event_type,
+      ) &&
+      isNonEmptyString(event.content)
+    ) {
+      item.appendChild(
+        createExpandableText(
+          event.content,
+          "event-content captured-output-content",
+          EVENT_CONTENT_LABELS[event.event_type],
+        ),
+      );
+      return;
+    }
+    if (event.event_type === "task.execution_result") {
+      const details = createExecutionResultDetails(event);
+      if (details) {
+        item.appendChild(details);
+      }
+    } else if (event.event_type === "task.validation_report") {
+      const details = createValidationReportDetails(event);
+      if (details) {
+        item.appendChild(details);
+      }
+    }
+  }
+
+  function isTaskTerminalStatus(status) {
+    return TASK_TERMINAL_STATUSES.has(status);
+  }
+
+  function isTaskPollableStatus(status) {
+    return TASK_POLLABLE_STATUSES.has(status);
+  }
+
+  function isPageVisible() {
+    return !document || document.visibilityState !== "hidden";
+  }
+
+  function taskDetailRefreshKey(taskId, generation = workspace.generation) {
+    return `${generation}:${taskId}`;
+  }
+
+  function hasTaskDetailRefreshInFlight(taskId) {
+    if (!taskId) {
+      return false;
+    }
+    return taskDetailRefreshesInFlight.has(taskDetailRefreshKey(taskId));
+  }
+
+  function getTaskDetailRefreshInFlight(taskId) {
+    if (!taskId) {
+      return null;
+    }
+    const entry = taskDetailRefreshesInFlight.get(
+      taskDetailRefreshKey(taskId),
+    );
+    return entry ? entry.promise : null;
+  }
+
+  function runSharedTaskDetailRefresh(taskId, options) {
+    const generation = workspace.generation;
+    const key = taskDetailRefreshKey(taskId, generation);
+    const existing = taskDetailRefreshesInFlight.get(key);
+    if (existing) {
+      return existing.promise;
+    }
+    const entry = {};
+    const promise = refreshTaskDetailAndEvents(taskId, options).finally(() => {
+      if (taskDetailRefreshesInFlight.get(key) === entry) {
+        taskDetailRefreshesInFlight.delete(key);
+      }
+      if (
+        generation === workspace.generation &&
+        workspace.selectedTaskId === taskId
+      ) {
+        renderTaskDetailState();
+        renderTaskEventsState();
+      }
+    });
+    entry.promise = promise;
+    taskDetailRefreshesInFlight.set(key, entry);
+    renderTaskDetailState();
+    renderTaskEventsState();
+    return promise;
+  }
+
+  function isTaskAutoRefreshActiveFor(taskId) {
+    return Boolean(
+      taskId &&
+        taskAutoRefresh.active &&
+        taskAutoRefresh.taskId === taskId &&
+        taskAutoRefresh.generation === workspace.generation,
+    );
+  }
+
+  function clearTaskAutoRefreshTimer() {
+    if (taskAutoRefresh.timerId !== null) {
+      clearTimeout(taskAutoRefresh.timerId);
+      taskAutoRefresh.timerId = null;
+    }
+  }
+
+  function stopTaskAutoRefresh(renderControls = false) {
+    clearTaskAutoRefreshTimer();
+    taskAutoRefresh.token += 1;
+    taskAutoRefresh.taskId = null;
+    taskAutoRefresh.generation = null;
+    taskAutoRefresh.inFlight = null;
+    taskAutoRefresh.active = false;
+    taskAutoRefresh.mode = "idle";
+    taskAutoRefresh.failureCount = 0;
+    taskAutoRefresh.terminalEventRetryCount = 0;
+    if (renderControls && workspace.selectedTaskId) {
+      renderTaskDetailState();
+      renderTaskEventsState();
+    }
+  }
+
+  function isTaskAutoRefreshIdentityCurrent(token, taskId) {
+    return Boolean(
+      token === taskAutoRefresh.token &&
+        taskAutoRefresh.taskId === taskId &&
+        taskAutoRefresh.generation === workspace.generation &&
+        workspace.selectedTaskId === taskId &&
+        workspace.taskDetail &&
+        workspace.taskDetail.id === taskId &&
+        auth.status === "authenticated",
+    );
+  }
+
+  function isTaskRefreshRetryableStatus(status) {
+    return status === 0 || status >= 500;
+  }
+
+  function isTaskPollingStopErrorStatus(status) {
+    return new Set([401, 403, 404]).has(status);
+  }
+
+  function scheduleTaskAutoRefresh(delay = TASK_AUTO_REFRESH_INTERVAL_MS) {
+    clearTaskAutoRefreshTimer();
+    const taskId = taskAutoRefresh.taskId;
+    const token = taskAutoRefresh.token;
+    if (
+      !taskId ||
+      !isTaskAutoRefreshIdentityCurrent(token, taskId) ||
+      !isPageVisible() ||
+      isCancelPending(taskId) ||
+      workspace.eventsLoadingMore ||
+      hasTaskDetailRefreshInFlight(taskId)
+    ) {
+      return;
+    }
+    const status = workspace.taskDetail.status;
+    if (
+      taskAutoRefresh.mode === "terminal_events"
+        ? !isTaskTerminalStatus(status)
+        : !isTaskPollableStatus(status)
+    ) {
+      return;
+    }
+    const mode = taskAutoRefresh.mode;
+    taskAutoRefresh.timerId = setTimeout(() => {
+      taskAutoRefresh.timerId = null;
+      if (!isTaskAutoRefreshIdentityCurrent(token, taskId)) {
+        return;
+      }
+      if (mode === "terminal_events") {
+        void runTerminalTaskEventRetry(token);
+      } else {
+        void runTaskAutoRefresh(token);
+      }
+    }, delay);
+  }
+
+  function startTaskAutoRefresh(taskId) {
+    stopTaskAutoRefresh();
+    if (
+      auth.status !== "authenticated" ||
+      workspace.selectedTaskId !== taskId ||
+      !workspace.taskDetail ||
+      workspace.taskDetail.id !== taskId ||
+      !isTaskPollableStatus(workspace.taskDetail.status)
+    ) {
+      return;
+    }
+    taskAutoRefresh.taskId = taskId;
+    taskAutoRefresh.generation = workspace.generation;
+    taskAutoRefresh.mode = "normal";
+    scheduleTaskAutoRefresh(TASK_AUTO_REFRESH_INTERVAL_MS);
+  }
+
+  function prepareTerminalTaskEventRetry(taskId) {
+    if (taskAutoRefresh.taskId !== taskId) {
+      stopTaskAutoRefresh();
+      taskAutoRefresh.taskId = taskId;
+      taskAutoRefresh.generation = workspace.generation;
+    }
+    taskAutoRefresh.mode = "terminal_events";
+    taskAutoRefresh.terminalEventRetryCount = 0;
+  }
+
+  function continueTaskAutoRefreshAfterRefresh(taskId, result) {
+    if (
+      auth.status !== "authenticated" ||
+      workspace.selectedTaskId !== taskId ||
+      !workspace.taskDetail ||
+      workspace.taskDetail.id !== taskId
+    ) {
+      return;
+    }
+    const status = workspace.taskDetail.status;
+
+    if (!result.detailOk) {
+      const errorStatus = workspace.taskDetailErrorStatus;
+      if (isTaskPollingStopErrorStatus(errorStatus)) {
+        stopTaskAutoRefresh(true);
+        return;
+      }
+      if (taskAutoRefresh.taskId !== taskId) {
+        return;
+      }
+      taskAutoRefresh.mode = "normal";
+      taskAutoRefresh.failureCount += 1;
+      scheduleTaskAutoRefresh(TASK_AUTO_REFRESH_RETRY_INTERVAL_MS);
+      return;
+    }
+
+    if (isTaskPollableStatus(status)) {
+      if (
+        taskAutoRefresh.taskId !== taskId ||
+        taskAutoRefresh.generation !== workspace.generation
+      ) {
+        startTaskAutoRefresh(taskId);
+        return;
+      }
+      taskAutoRefresh.mode = "normal";
+      if (!result.eventsOk) {
+        const eventErrorStatus = workspace.eventsErrorStatus;
+        if (!isTaskRefreshRetryableStatus(eventErrorStatus)) {
+          stopTaskAutoRefresh(true);
+          return;
+        }
+        taskAutoRefresh.failureCount += 1;
+        taskAutoRefresh.terminalEventRetryCount = 0;
+        scheduleTaskAutoRefresh(TASK_AUTO_REFRESH_RETRY_INTERVAL_MS);
+        return;
+      }
+      taskAutoRefresh.failureCount = 0;
+      taskAutoRefresh.terminalEventRetryCount = 0;
+      scheduleTaskAutoRefresh(TASK_AUTO_REFRESH_INTERVAL_MS);
+      return;
+    }
+
+    if (!isTaskTerminalStatus(status)) {
+      stopTaskAutoRefresh(true);
+      return;
+    }
+
+    if (result.eventsOk) {
+      stopTaskAutoRefresh(true);
+      return;
+    }
+
+    const eventErrorStatus = workspace.eventsErrorStatus;
+    if (
+      isTaskPollingStopErrorStatus(eventErrorStatus) ||
+      !isTaskRefreshRetryableStatus(eventErrorStatus)
+    ) {
+      stopTaskAutoRefresh(true);
+      return;
+    }
+
+    if (taskAutoRefresh.taskId !== taskId) {
+      prepareTerminalTaskEventRetry(taskId);
+    } else {
+      taskAutoRefresh.mode = "terminal_events";
+    }
+    if (
+      taskAutoRefresh.terminalEventRetryCount >=
+      TASK_TERMINAL_EVENT_RETRY_LIMIT
+    ) {
+      setMessage(
+        elements.taskEventsMessage,
+        "最终事件暂未加载完成，请稍后手动刷新。",
+        "error",
+      );
+      stopTaskAutoRefresh(true);
+      return;
+    }
+    taskAutoRefresh.terminalEventRetryCount += 1;
+    scheduleTaskAutoRefresh(TASK_AUTO_REFRESH_RETRY_INTERVAL_MS);
+  }
+
+  async function runTaskAutoRefresh(token) {
+    const taskId = taskAutoRefresh.taskId;
+    if (
+      !taskId ||
+      !isTaskAutoRefreshIdentityCurrent(token, taskId) ||
+      !isPageVisible()
+    ) {
+      return;
+    }
+    if (
+      isCancelPending(taskId) ||
+      workspace.eventsLoadingMore ||
+      hasTaskDetailRefreshInFlight(taskId)
+    ) {
+      scheduleTaskAutoRefresh(TASK_AUTO_REFRESH_INTERVAL_MS);
+      return;
+    }
+    if (!isTaskPollableStatus(workspace.taskDetail.status)) {
+      stopTaskAutoRefresh(true);
+      return;
+    }
+
+    taskAutoRefresh.active = true;
+    renderTaskDetailState();
+    renderTaskEventsState();
+    try {
+      const promise = runSharedTaskDetailRefresh(taskId, {
+        initial: false,
+        maxEventPages: 1,
+        terminalMaxEventPages: 5,
+        skipEventsWhenHidden: true,
+      });
+      taskAutoRefresh.inFlight = promise;
+      const result = await promise;
+      if (!isTaskAutoRefreshIdentityCurrent(token, taskId)) {
+        return;
+      }
+      continueTaskAutoRefreshAfterRefresh(taskId, result);
+    } catch (_error) {
+      if (isTaskAutoRefreshIdentityCurrent(token, taskId)) {
+        taskAutoRefresh.failureCount += 1;
+        scheduleTaskAutoRefresh(TASK_AUTO_REFRESH_RETRY_INTERVAL_MS);
+      }
+    } finally {
+      if (
+        token === taskAutoRefresh.token &&
+        taskId === taskAutoRefresh.taskId
+      ) {
+        taskAutoRefresh.active = false;
+        taskAutoRefresh.inFlight = null;
+        renderTaskDetailState();
+        renderTaskEventsState();
+      }
+    }
+  }
+
+  async function runTerminalTaskEventRetry(token) {
+    const taskId = taskAutoRefresh.taskId;
+    if (
+      !taskId ||
+      taskAutoRefresh.mode !== "terminal_events" ||
+      !isTaskAutoRefreshIdentityCurrent(token, taskId) ||
+      !isPageVisible() ||
+      !isTaskTerminalStatus(workspace.taskDetail.status)
+    ) {
+      return;
+    }
+    if (
+      isCancelPending(taskId) ||
+      workspace.eventsLoadingMore ||
+      hasTaskDetailRefreshInFlight(taskId)
+    ) {
+      scheduleTaskAutoRefresh(TASK_AUTO_REFRESH_RETRY_INTERVAL_MS);
+      return;
+    }
+
+    taskAutoRefresh.active = true;
+    renderTaskDetailState();
+    renderTaskEventsState();
+    try {
+      const promise = loadTaskEvents(taskId, {
+        initial: false,
+        maxPages: 5,
+      });
+      taskAutoRefresh.inFlight = promise;
+      const eventResult = await promise;
+      if (!isTaskAutoRefreshIdentityCurrent(token, taskId)) {
+        return;
+      }
+      continueTaskAutoRefreshAfterRefresh(taskId, {
+        detailOk: true,
+        eventsOk: eventResult.ok,
+        eventsComplete: eventResult.complete,
+      });
+    } catch (_error) {
+      if (isTaskAutoRefreshIdentityCurrent(token, taskId)) {
+        continueTaskAutoRefreshAfterRefresh(taskId, {
+          detailOk: true,
+          eventsOk: false,
+          eventsComplete: false,
+        });
+      }
+    } finally {
+      if (
+        token === taskAutoRefresh.token &&
+        taskId === taskAutoRefresh.taskId
+      ) {
+        taskAutoRefresh.active = false;
+        taskAutoRefresh.inFlight = null;
+        renderTaskDetailState();
+        renderTaskEventsState();
+      }
+    }
+  }
+
+  function handleTaskVisibilityChange() {
+    const taskId = taskAutoRefresh.taskId;
+    if (!taskId) {
+      return;
+    }
+    const token = taskAutoRefresh.token;
+    if (!isPageVisible()) {
+      clearTaskAutoRefreshTimer();
+      return;
+    }
+    if (
+      !isTaskAutoRefreshIdentityCurrent(token, taskId) ||
+      taskAutoRefresh.active ||
+      taskAutoRefresh.inFlight
+    ) {
+      return;
+    }
+    if (taskAutoRefresh.mode === "terminal_events") {
+      void runTerminalTaskEventRetry(token);
+    } else {
+      void runTaskAutoRefresh(token);
+    }
+  }
+
+  function resumeTaskAutoRefreshAfterBlockingOperation(taskId) {
+    if (
+      !taskId ||
+      taskAutoRefresh.taskId !== taskId ||
+      taskAutoRefresh.active ||
+      taskAutoRefresh.inFlight ||
+      !isTaskAutoRefreshIdentityCurrent(taskAutoRefresh.token, taskId) ||
+      !isPageVisible()
+    ) {
+      return;
+    }
+    const status = workspace.taskDetail.status;
+    if (isTaskTerminalStatus(status)) {
+      if (taskAutoRefresh.mode === "terminal_events") {
+        scheduleTaskAutoRefresh(TASK_AUTO_REFRESH_RETRY_INTERVAL_MS);
+      } else {
+        stopTaskAutoRefresh();
+      }
+      return;
+    }
+    if (isTaskPollableStatus(status)) {
+      scheduleTaskAutoRefresh(TASK_AUTO_REFRESH_INTERVAL_MS);
+    } else {
+      stopTaskAutoRefresh();
+    }
+  }
+
   function resetTaskDetailState() {
+    stopTaskAutoRefresh();
     workspace.taskDetailRequestVersion += 1;
     workspace.eventsRequestVersion += 1;
     workspace.selectedTaskId = null;
     workspace.taskDetail = null;
     workspace.taskDetailLoadState = "closed";
     workspace.taskDetailError = "";
+    workspace.taskDetailErrorStatus = 0;
     workspace.taskDetailOrigin = null;
     workspace.events = [];
     workspace.lastLoadedSequence = 0;
     workspace.eventsLoadState = "idle";
     workspace.eventsError = "";
+    workspace.eventsErrorStatus = 0;
     workspace.hasMoreEvents = false;
     workspace.eventsLoadingMore = false;
     workspace.cancelRequestedObserved = false;
@@ -2057,6 +2903,7 @@
     elements.taskCancelConfirmation.hidden = true;
     setMessage(elements.taskCancelMessage, "", "info");
     setMessage(elements.taskDetailMessage, "", "info");
+    setTaskDetailContentMessage("", "info");
     setMessage(elements.taskEventsMessage, "", "info");
     renderTaskDetailState();
     renderTaskEventsState();
@@ -2169,29 +3016,27 @@
       }
     }
     elements.taskDetailBody.appendChild(grid);
-    elements.taskDetailBody.appendChild(
-      createTextElement(
-        "p",
-        "detail-description",
-        `任务描述：${task.description}`,
-      ),
-    );
-    if (task.result_summary) {
+    if (isNonEmptyString(task.description)) {
       elements.taskDetailBody.appendChild(
-        createTextElement(
-          "p",
-          "detail-summary summary",
-          `结果摘要：${task.result_summary}`,
-        ),
+        createContentCard("任务描述", task.description, {
+          className: "task-description-card",
+        }),
       );
     }
-    if (task.error_message) {
+    if (isNonEmptyString(task.result_summary)) {
       elements.taskDetailBody.appendChild(
-        createTextElement(
-          "p",
-          "detail-error",
-          `错误：${task.error_message}`,
-        ),
+        createContentCard("结果摘要", task.result_summary, {
+          className: "task-result-summary-card",
+          copyLabel: "结果摘要",
+        }),
+      );
+    }
+    if (isNonEmptyString(task.error_message)) {
+      elements.taskDetailBody.appendChild(
+        createContentCard("任务错误信息", task.error_message, {
+          className: "task-error-card",
+          copyLabel: "任务错误信息",
+        }),
       );
     }
   }
@@ -2221,7 +3066,9 @@
     elements.taskDetailRefreshButton.disabled =
       workspace.taskDetailLoadState === "loading" ||
       cancelPending ||
-      workspace.eventsLoadingMore;
+      workspace.eventsLoadingMore ||
+      hasTaskDetailRefreshInFlight(workspace.selectedTaskId) ||
+      isTaskAutoRefreshActiveFor(workspace.selectedTaskId);
     elements.taskDetailCloseButton.disabled = cancelPending;
 
     if (workspace.taskDetailLoadState === "loading") {
@@ -2266,7 +3113,10 @@
       !workspace.hasMoreEvents ||
       workspace.eventsLoadState === "loading";
     elements.taskEventsLoadMoreButton.disabled =
-      workspace.eventsLoadingMore || cancelPending;
+      workspace.eventsLoadingMore ||
+      cancelPending ||
+      hasTaskDetailRefreshInFlight(workspace.selectedTaskId) ||
+      isTaskAutoRefreshActiveFor(workspace.selectedTaskId);
     elements.taskEventsLoadMoreButton.textContent = workspace.eventsLoadingMore
       ? "正在加载…"
       : "加载更多事件";
@@ -2325,6 +3175,7 @@
           display.label,
         ),
       );
+      renderTaskEventDetails(item, event);
       elements.taskEventsList.appendChild(item);
     }
   }
@@ -2375,6 +3226,7 @@
     }
     const generation = workspace.generation;
     const version = ++workspace.taskDetailRequestVersion;
+    workspace.taskDetailErrorStatus = 0;
     if (initial || !workspace.taskDetail) {
       workspace.taskDetail = null;
       workspace.taskDetailLoadState = "loading";
@@ -2406,6 +3258,7 @@
       workspace.taskDetail = task;
       workspace.taskDetailLoadState = "ready";
       workspace.taskDetailError = "";
+      workspace.taskDetailErrorStatus = 0;
       updateExistingTaskInWorkspace(task);
       if (task.status !== "running") {
         workspace.processStopConfirmedObserved =
@@ -2421,6 +3274,8 @@
       ) {
         return false;
       }
+      workspace.taskDetailErrorStatus =
+        error instanceof ApiError ? error.status : 0;
       if (error instanceof ApiError && error.status === 401) {
         return false;
       }
@@ -2455,6 +3310,7 @@
     }
     const generation = workspace.generation;
     const version = ++workspace.eventsRequestVersion;
+    workspace.eventsErrorStatus = 0;
     if (initial) {
       workspace.events = [];
       workspace.lastLoadedSequence = 0;
@@ -2490,6 +3346,7 @@
         workspace.hasMoreEvents = data.length === 200;
         workspace.eventsLoadState =
           workspace.events.length > 0 ? "ready" : "empty";
+        workspace.eventsErrorStatus = 0;
         pages += 1;
         if (!workspace.hasMoreEvents) {
           complete = true;
@@ -2506,6 +3363,8 @@
       ) {
         return { ok: false, complete: false };
       }
+      workspace.eventsErrorStatus =
+        error instanceof ApiError ? error.status : 0;
       if (error instanceof ApiError && error.status === 401) {
         return { ok: false, complete: false };
       }
@@ -2529,13 +3388,19 @@
         workspace.eventsLoadingMore = false;
         renderTaskEventsState();
         renderTaskDetailState();
+        resumeTaskAutoRefreshAfterBlockingOperation(taskId);
       }
     }
   }
 
   async function refreshTaskDetailAndEvents(
     taskId,
-    { initial = false, maxEventPages = 1 } = {},
+    {
+      initial = false,
+      maxEventPages = 1,
+      terminalMaxEventPages = maxEventPages,
+      skipEventsWhenHidden = false,
+    } = {},
   ) {
     if (!taskId || workspace.selectedTaskId !== taskId) {
       return { detailOk: false, eventsOk: false, eventsComplete: false };
@@ -2547,14 +3412,32 @@
     ) {
       return { detailOk: false, eventsOk: false, eventsComplete: false };
     }
+    const currentTask = workspace.taskDetail;
+    if (skipEventsWhenHidden && !isPageVisible()) {
+      return {
+        detailOk,
+        eventsOk: false,
+        eventsComplete: false,
+        eventsSkipped: true,
+        detailErrorStatus: workspace.taskDetailErrorStatus,
+        eventsErrorStatus: workspace.eventsErrorStatus,
+      };
+    }
+    const terminal =
+      detailOk &&
+      currentTask &&
+      currentTask.id === taskId &&
+      isTaskTerminalStatus(currentTask.status);
     const eventResult = await loadTaskEvents(taskId, {
       initial,
-      maxPages: maxEventPages,
+      maxPages: terminal ? terminalMaxEventPages : maxEventPages,
     });
     return {
       detailOk,
       eventsOk: eventResult.ok,
       eventsComplete: eventResult.complete,
+      detailErrorStatus: workspace.taskDetailErrorStatus,
+      eventsErrorStatus: workspace.eventsErrorStatus,
     };
   }
 
@@ -2585,10 +3468,12 @@
     renderTaskDetailState();
     renderTaskEventsState();
     elements.taskDetailSection.scrollIntoView({ block: "start" });
-    await refreshTaskDetailAndEvents(taskId, {
+    const initialResult = await refreshTaskDetailAndEvents(taskId, {
       initial: true,
       maxEventPages: 5,
+      terminalMaxEventPages: 5,
     });
+    continueTaskAutoRefreshAfterRefresh(taskId, initialResult);
   }
 
   function cancelStatusMessage(task) {
@@ -2639,9 +3524,27 @@
     workspace.cancelUncertainByTaskId.delete(taskId);
     elements.taskCancelConfirmation.hidden = true;
     setMessage(elements.taskCancelMessage, "正在提交取消请求…", "info");
+    clearTaskAutoRefreshTimer();
     renderTaskDetailState();
 
     try {
+      const pendingRefresh =
+        (isTaskAutoRefreshActiveFor(taskId) && taskAutoRefresh.inFlight) ||
+        getTaskDetailRefreshInFlight(taskId);
+      if (pendingRefresh) {
+        setMessage(
+          elements.taskCancelMessage,
+          "正在等待当前刷新完成，然后提交取消请求…",
+          "info",
+        );
+        await pendingRefresh;
+        if (
+          generation !== workspace.generation ||
+          auth.status !== "authenticated"
+        ) {
+          return;
+        }
+      }
       const response = await apiRequest(
         `/api/tasks/${encodeURIComponent(taskId)}/cancel`,
         { method: "POST" },
@@ -2665,9 +3568,10 @@
       }
       workspace.taskDetail = response;
       renderTaskDetailState();
-      const refresh = await refreshTaskDetailAndEvents(taskId, {
+      const refresh = await runSharedTaskDetailRefresh(taskId, {
         initial: false,
         maxEventPages: 5,
+        terminalMaxEventPages: 5,
       });
       if (
         generation !== workspace.generation ||
@@ -2684,6 +3588,7 @@
           silentFailure: true,
         });
       }
+      continueTaskAutoRefreshAfterRefresh(taskId, refresh);
       if (
         generation !== workspace.generation ||
         workspace.selectedTaskId !== taskId
@@ -2727,10 +3632,12 @@
             "任务状态已发生变化，正在刷新详情与事件。",
             "error",
           );
-          await refreshTaskDetailAndEvents(taskId, {
+          const refresh = await runSharedTaskDetailRefresh(taskId, {
             initial: false,
             maxEventPages: 5,
+            terminalMaxEventPages: 5,
           });
+          continueTaskAutoRefreshAfterRefresh(taskId, refresh);
         }
       } else if (
         !(error instanceof ApiError) ||
@@ -2760,6 +3667,7 @@
         workspace.cancelPendingByTaskId.delete(taskId);
         if (workspace.selectedTaskId === taskId) {
           renderTaskDetailState();
+          resumeTaskAutoRefreshAfterBlockingOperation(taskId);
         }
       }
     }
@@ -2770,9 +3678,18 @@
     if (!taskId) {
       return;
     }
-    const result = await refreshTaskDetailAndEvents(taskId, {
+    if (
+      isTaskAutoRefreshActiveFor(taskId) &&
+      taskAutoRefresh.inFlight
+    ) {
+      await taskAutoRefresh.inFlight;
+      return;
+    }
+    clearTaskAutoRefreshTimer();
+    const result = await runSharedTaskDetailRefresh(taskId, {
       initial: false,
       maxEventPages: 5,
+      terminalMaxEventPages: 5,
     });
     if (
       auth.status !== "authenticated" ||
@@ -2828,6 +3745,7 @@
       );
       renderTaskDetailState();
     }
+    continueTaskAutoRefreshAfterRefresh(taskId, result);
   }
 
   function renderApprovalState() {
@@ -4004,8 +4922,15 @@
       cancelSelectedTask,
     );
     elements.taskEventsLoadMoreButton.addEventListener("click", () => {
-      if (workspace.selectedTaskId) {
-        loadTaskEvents(workspace.selectedTaskId, {
+      const taskId = workspace.selectedTaskId;
+      if (
+        taskId &&
+        !workspace.eventsLoadingMore &&
+        !hasTaskDetailRefreshInFlight(taskId) &&
+        !isTaskAutoRefreshActiveFor(taskId) &&
+        !isCancelPending(taskId)
+      ) {
+        loadTaskEvents(taskId, {
           initial: false,
           maxPages: 1,
         });
@@ -4026,6 +4951,7 @@
         navigateToSection(button.dataset.sectionTarget);
       });
     }
+    document.addEventListener("visibilitychange", handleTaskVisibilityChange);
   }
 
   async function initialize() {
