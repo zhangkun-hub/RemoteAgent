@@ -3023,7 +3023,38 @@
         }),
       );
     }
-    if (isNonEmptyString(task.result_summary)) {
+    const hasPersistedFinalAnswer =
+      Object.prototype.hasOwnProperty.call(task, "final_answer") &&
+      typeof task.final_answer === "string";
+    if (hasPersistedFinalAnswer) {
+      const finalAnswerCard = createContentCard(
+        "最终答案",
+        task.final_answer,
+        {
+          className: "task-final-answer-card",
+          copyLabel: "最终答案",
+        },
+      );
+      if (task.final_answer.length === 0) {
+        finalAnswerCard.appendChild(
+          createTextElement(
+            "p",
+            "form-message",
+            "最终答案为空。",
+          ),
+        );
+      }
+      elements.taskDetailBody.appendChild(finalAnswerCard);
+      if (task.final_answer_truncated === true) {
+        elements.taskDetailBody.appendChild(
+          createTextElement(
+            "p",
+            "form-message error-message",
+            "Final answer was truncated; the displayed content is incomplete.",
+          ),
+        );
+      }
+    } else if (isNonEmptyString(task.result_summary)) {
       elements.taskDetailBody.appendChild(
         createContentCard("结果摘要", task.result_summary, {
           className: "task-result-summary-card",

@@ -40,6 +40,7 @@ logger = logging.getLogger(__name__)
 
 _FINISH_RETRY_MAX_ATTEMPTS = 3
 _FINISH_RETRY_BACKOFF_SECONDS = 0.25
+_FINAL_ANSWER_PERSISTENCE_LIMIT = 100_000
 
 
 class ValidationSpecInvalid(Exception):
@@ -1095,6 +1096,8 @@ class Worker:
                         for event in stop_events
                     ):
                         raise RuntimeError("Cannot finish task without durable process.stop_confirmed")
+                persisted_final_answer: str | None = None
+                persisted_final_answer_truncated = False
                 if execution_result is not None:
                     final_answer_digest = None
                     if execution_result.final_answer is not None:
@@ -1121,6 +1124,19 @@ class Worker:
                             "final_answer_digest": final_answer_digest,
                         },
                     )
+                    if execution_result.final_answer is not None:
+                        persisted_final_answer = execution_result.final_answer
+                        persisted_final_answer_truncated = bool(
+                            execution_result.final_answer_truncated
+                        )
+                        if (
+                            len(persisted_final_answer)
+                            > _FINAL_ANSWER_PERSISTENCE_LIMIT
+                        ):
+                            persisted_final_answer = persisted_final_answer[
+                                :_FINAL_ANSWER_PERSISTENCE_LIMIT
+                            ]
+                            persisted_final_answer_truncated = True
                 if validation_report is not None:
                     report_content = {
                         "passed": "Business validation passed",
@@ -1164,6 +1180,14 @@ class Worker:
                     exit_code = None
                     result_summary = None
                     error_message = None
+                    if execution_result is not None:
+                        persisted_final_answer = None
+                        persisted_final_answer_truncated = False
+                if execution_result is not None or status == "cancelled":
+                    task.final_answer = persisted_final_answer
+                    task.final_answer_truncated = (
+                        persisted_final_answer_truncated
+                    )
                 TaskStateMachine(db).transition(
                     task_id,
                     status,

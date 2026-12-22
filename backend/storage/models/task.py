@@ -42,6 +42,12 @@ class Task(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     timeout_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
     exit_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
     result_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    final_answer: Mapped[str | None] = mapped_column(Text, nullable=True)
+    final_answer_truncated: Mapped[bool] = mapped_column(
+        nullable=False,
+        default=False,
+        server_default=text("0"),
+    )
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     policy_decision_json: Mapped[dict[str, Any] | None] = mapped_column(
         JSON, nullable=True

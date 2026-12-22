@@ -44,6 +44,11 @@ class TaskRead(ORMModel):
     updated_at: datetime
 
 
+class TaskDetailRead(TaskRead):
+    final_answer: str | None = None
+    final_answer_truncated: bool = False
+
+
 class TaskEventRead(ORMModel):
     id: UUID
     task_id: UUID

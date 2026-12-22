@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from backend.api.csrf import require_csrf
 from backend.api.dependencies import get_current_user
-from backend.schemas.task import TaskCreate, TaskEventRead, TaskRead
+from backend.schemas.task import TaskCreate, TaskDetailRead, TaskEventRead, TaskRead
 from backend.services.task_service import TaskService
 from backend.settings import get_settings
 from backend.storage.database import get_db
@@ -28,7 +28,7 @@ def list_tasks(offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100
     return TaskService(db).list(user, offset=offset, limit=limit, project_id=project_id, session_id=session_id, status=task_status)
 
 
-@router.get("/{task_id}", response_model=TaskRead)
+@router.get("/{task_id}", response_model=TaskDetailRead)
 def get_task(task_id: UUID, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     return TaskService(db).get(user, task_id)
 
