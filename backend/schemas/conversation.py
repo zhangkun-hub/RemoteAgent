@@ -74,3 +74,22 @@ class ConversationTurnRead(ORMModel):
     task_status: str
     approval_id: UUID
     approval_status: str
+
+
+class ConversationChannelBindingCreate(ORMModel):
+    model_config = ConfigDict(from_attributes=True, extra="forbid")
+
+    connector_id: UUID
+    identity_id: UUID
+
+
+class ConversationChannelBindingRead(ORMModel):
+    id: UUID
+    conversation_id: UUID
+    connector_id: UUID
+    identity_id: UUID
+    external_conversation_id: str | None
+    conversation_type: str
+    status: str
+    created_at: datetime
+    updated_at: datetime

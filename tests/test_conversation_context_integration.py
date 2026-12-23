@@ -1,4 +1,7 @@
+import asyncio
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -9,7 +12,16 @@ from sqlalchemy.orm import sessionmaker
 from backend.adapters import codex_adapter as codex_adapter_module
 from backend.adapters.codex_adapter import CodexAdapter
 from backend.adapters.codex_cli import CodexCliPaths
+from backend.channels.inbox_runner import InboxRunner
+from backend.channels.task_event_scanner import ChannelTaskEventScanner
 from backend.services.approval_service import ApprovalService
+from backend.services.conversation_channel_binding_service import (
+    ConversationChannelBindingService,
+)
+from backend.services.conversation_management_service import (
+    ConversationManagementIntent,
+    ConversationManagementService,
+)
 from backend.services.conversation_context_builder import (
     HISTORY_HEADER,
     HISTORY_TRUNCATION_MARKER,
@@ -22,8 +34,17 @@ from backend.services.task_service import TaskService
 from backend.services.task_state_machine import TaskStateMachine
 from backend.settings import Settings
 from backend.storage.models import (
+    Approval,
     Base,
+    ChannelConnector,
+    ChannelIdentity,
+    ChannelInboundMessage,
+    ChannelOutboxMessage,
+    ChannelTaskLink,
+    Conversation,
+    ConversationChannelBinding,
     ConversationMessage,
+    SessionRecord,
     Task,
     TaskEvent,
     User,
@@ -173,6 +194,26 @@ class _FakeWorkerSupervisor:
         self.closed = True
 
 
+class _BlockingWorkerSupervisor(_FakeWorkerSupervisor):
+    def __init__(self, stdout):
+        super().__init__(stdout)
+        self.started = threading.Event()
+        self.release = threading.Event()
+
+    def wait(
+        self,
+        managed,
+        *,
+        timeout_seconds=None,
+        cancellation_requested=None,
+        poll_interval=0.1,
+    ):
+        self.started.set()
+        if not self.release.wait(timeout=15):
+            raise AssertionError("timed out waiting to release background task")
+        return SimpleNamespace(state="succeeded", exit_code=0)
+
+
 def _jsonl(thread_id, answer):
     events = [
         {"type": "thread.started", "thread_id": thread_id},
@@ -293,6 +334,135 @@ def _run_turn(
     worker.process_supervisor = supervisor
     assert worker.run_once() is True
     return supervisor
+
+
+class _FakeWeComClient:
+    is_connected = True
+
+
+class _FakeWeComHandle:
+    client = _FakeWeComClient()
+    closed = False
+
+
+class _UnexpectedInterpreter:
+    def __init__(self):
+        self.calls = []
+
+    def interpret(self, text):
+        self.calls.append(text)
+        raise AssertionError("TaskIntent must not run for a bound identity")
+
+
+def _create_wecom_binding(
+    factory,
+    *,
+    user_id,
+    conversation_id,
+):
+    bot_id = f"m47-bot-{uuid4().hex}"
+    platform_user_id = f"m47-user-{uuid4().hex}"
+    with factory() as db:
+        user = db.get(User, user_id)
+        connector = ChannelConnector(
+            channel_type="wecom",
+            enabled=True,
+            bot_id=bot_id,
+            secret_target=f"RemoteAgent/Channels/WeCom/{uuid4()}",
+        )
+        db.add(connector)
+        db.flush()
+        identity = ChannelIdentity(
+            connector_id=connector.id,
+            platform_user_id=platform_user_id,
+            user_id=user_id,
+        )
+        db.add(identity)
+        db.commit()
+        binding = ConversationChannelBindingService(db).create(
+            user,
+            conversation_id,
+            connector_id=connector.id,
+            identity_id=identity.id,
+        )
+        return {
+            "connector_id": connector.id,
+            "identity_id": identity.id,
+            "binding_id": binding.id,
+            "bot_id": bot_id,
+            "platform_user_id": platform_user_id,
+        }
+
+
+def _wecom_frame(
+    context,
+    *,
+    message_id,
+    content,
+):
+    return {
+        "cmd": "aibot_msg_callback",
+        "headers": {"req_id": f"req-{message_id}"},
+        "body": {
+            "msgid": message_id,
+            "aibotid": context["bot_id"],
+            "chattype": "single",
+            "from": {
+                "userid": context["platform_user_id"],
+            },
+            "msgtype": "text",
+            "text": {"content": content},
+            "response_url": "https://example.invalid/not-used",
+        },
+    }
+
+
+def _process_inbound(
+    runner,
+    frame,
+):
+    async def scenario():
+        handle = _FakeWeComHandle()
+        token = runner.activate_connection(handle)
+        submitted = runner.submit_frame(token, frame)
+        assert submitted.accepted is True
+        return await asyncio.wait_for(
+            runner.run_once(),
+            timeout=2.0,
+        )
+
+    return asyncio.run(scenario())
+
+
+def _linked_turn(factory, inbound_id):
+    with factory() as db:
+        link = db.scalar(
+            select(ChannelTaskLink).where(
+                ChannelTaskLink.origin_inbound_message_id == inbound_id
+            )
+        )
+        task = db.get(Task, link.task_id)
+        approval = db.scalar(
+            select(Approval).where(Approval.task_id == task.id)
+        )
+        user_message = db.scalar(
+            select(ConversationMessage).where(
+                ConversationMessage.task_id == task.id,
+                ConversationMessage.role == "user",
+            )
+        )
+        assistant_message = db.scalar(
+            select(ConversationMessage).where(
+                ConversationMessage.task_id == task.id,
+                ConversationMessage.role == "assistant",
+            )
+        )
+        return (
+            task.id,
+            approval.id,
+            user_message.id,
+            assistant_message.id,
+        )
 
 
 def _complete_directly(
@@ -769,3 +939,511 @@ def test_history_budget_bounds_final_stdin_and_keeps_latest_round(
         assert metadata["truncated"] is True
         assert metadata["included_round_count"] == 1
         assert metadata["history_injected"] is True
+
+
+def test_wecom_bound_two_turns_share_conversation_context_and_outbox(
+    integration_db,
+    tmp_path,
+    monkeypatch,
+):
+    settings = _settings(tmp_path)
+    _patch_fake_provider(monkeypatch)
+    worker = _start_worker(integration_db, settings, tmp_path)
+    try:
+        user_id, conversation_id = _create_conversation(
+            integration_db,
+            title="WeCom context continuity",
+        )
+        wecom = _create_wecom_binding(
+            integration_db,
+            user_id=user_id,
+            conversation_id=conversation_id,
+        )
+        interpreter = _UnexpectedInterpreter()
+        runner = InboxRunner(
+            integration_db,
+            wecom["connector_id"],
+            wecom["bot_id"],
+            settings=settings,
+            task_intent_interpreter=interpreter,
+        )
+
+        first_request = "请记住本次测试中的标识符 ALPHA-2026。"
+        first_answer = "本次测试标识符是 ALPHA-2026。"
+        first_inbound = _process_inbound(
+            runner,
+            _wecom_frame(
+                wecom,
+                message_id="m47-turn-1",
+                content=first_request,
+            ),
+        )
+        assert first_inbound.outcome == "completed"
+        first_task_id, first_approval_id, first_user_id, first_assistant_id = (
+            _linked_turn(
+                integration_db,
+                first_inbound.inbound_id,
+            )
+        )
+        _approve_turn(
+            integration_db,
+            user_id=user_id,
+            approval_id=first_approval_id,
+        )
+        _run_turn(
+            worker,
+            thread_id="wecom-turn-1",
+            answer=first_answer,
+        )
+        with integration_db() as db:
+            first_assistant = db.get(
+                ConversationMessage,
+                first_assistant_id,
+            )
+            first_task = db.get(Task, first_task_id)
+            assert first_task.project_id is None
+            assert first_task.status == "succeeded"
+            assert first_task.description == first_request
+            assert first_assistant.status == "completed"
+            assert first_assistant.content == first_answer
+
+        scan = ChannelTaskEventScanner(
+            integration_db,
+            wecom["connector_id"],
+        ).scan_once()
+        assert scan.created_count >= 1
+        with integration_db() as db:
+            result_outbox = db.scalar(
+                select(ChannelOutboxMessage).where(
+                    ChannelOutboxMessage.task_id == first_task_id,
+                    ChannelOutboxMessage.message_kind == "task_succeeded",
+                )
+            )
+            assert result_outbox is not None
+            assert result_outbox.status == "pending"
+            assert result_outbox.connector_id == wecom["connector_id"]
+            assert result_outbox.identity_id == wecom["identity_id"]
+
+        second_request = "刚才的测试标识符是什么？"
+        second_inbound = _process_inbound(
+            runner,
+            _wecom_frame(
+                wecom,
+                message_id="m47-turn-2",
+                content=second_request,
+            ),
+        )
+        assert second_inbound.outcome == "completed"
+        second_task_id, second_approval_id, second_user_id, second_assistant_id = (
+            _linked_turn(
+                integration_db,
+                second_inbound.inbound_id,
+            )
+        )
+        _approve_turn(
+            integration_db,
+            user_id=user_id,
+            approval_id=second_approval_id,
+        )
+        second_supervisor = _run_turn(
+            worker,
+            thread_id="wecom-turn-2",
+            answer="ALPHA-2026",
+        )
+    finally:
+        _stop_worker(worker)
+
+    prompt = second_supervisor.stdin.decode("utf-8")
+    assert interpreter.calls == []
+    assert prompt.startswith(HISTORY_HEADER)
+    assert prompt.index(f"User:\n{first_request}") < prompt.index(
+        f"Assistant:\n{first_answer}"
+    )
+    assert prompt.index(f"Assistant:\n{first_answer}") < prompt.index(
+        f"[CURRENT REQUEST]\n{second_request}"
+    )
+    assert prompt.count(second_request) == 1
+    assert prompt.endswith(second_request)
+    with integration_db() as db:
+        first_user = db.get(ConversationMessage, first_user_id)
+        second_user = db.get(ConversationMessage, second_user_id)
+        second_task = db.get(Task, second_task_id)
+        second_assistant = db.get(
+            ConversationMessage,
+            second_assistant_id,
+        )
+        assert first_user.conversation_id == conversation_id
+        assert second_user.conversation_id == conversation_id
+        assert first_user.source_inbound_message_id == first_inbound.inbound_id
+        assert second_user.source_inbound_message_id == second_inbound.inbound_id
+        assert second_task.project_id is None
+        assert second_task.session_id == first_task.session_id
+        assert second_task.description == second_request
+        assert second_assistant.status == "completed"
+        assert second_assistant.content == "ALPHA-2026"
+
+
+def test_wecom_bound_non_success_rounds_are_excluded_from_later_context(
+    integration_db,
+    tmp_path,
+    monkeypatch,
+):
+    settings = _settings(tmp_path)
+    _patch_fake_provider(monkeypatch)
+    worker = _start_worker(integration_db, settings, tmp_path)
+    try:
+        user_id, conversation_id = _create_conversation(
+            integration_db,
+            title="WeCom failed round filtering",
+        )
+        wecom = _create_wecom_binding(
+            integration_db,
+            user_id=user_id,
+            conversation_id=conversation_id,
+        )
+        runner = InboxRunner(
+            integration_db,
+            wecom["connector_id"],
+            wecom["bot_id"],
+            settings=settings,
+            task_intent_interpreter=_UnexpectedInterpreter(),
+        )
+
+        kept_request = "KEEP-WECOM-SUCCESS"
+        kept_answer = "KEEP-WECOM-ANSWER"
+        kept_inbound = _process_inbound(
+            runner,
+            _wecom_frame(
+                wecom,
+                message_id="m47-kept",
+                content=kept_request,
+            ),
+        )
+        kept_task_id, kept_approval_id, _, _ = _linked_turn(
+            integration_db,
+            kept_inbound.inbound_id,
+        )
+        _approve_turn(
+            integration_db,
+            user_id=user_id,
+            approval_id=kept_approval_id,
+        )
+        _run_turn(
+            worker,
+            thread_id="m47-kept-thread",
+            answer=kept_answer,
+        )
+
+        cancelled_inbound = _process_inbound(
+            runner,
+            _wecom_frame(
+                wecom,
+                message_id="m47-cancelled",
+                content="EXCLUDE-WECOM-CANCELLED",
+            ),
+        )
+        cancelled_task_id, _, _, _ = _linked_turn(
+            integration_db,
+            cancelled_inbound.inbound_id,
+        )
+        with integration_db() as db:
+            user = db.get(User, user_id)
+            TaskService(db).cancel(user, cancelled_task_id)
+
+        rejected_inbound = _process_inbound(
+            runner,
+            _wecom_frame(
+                wecom,
+                message_id="m47-rejected",
+                content="EXCLUDE-WECOM-REJECTED",
+            ),
+        )
+        _, rejected_approval_id, _, _ = _linked_turn(
+            integration_db,
+            rejected_inbound.inbound_id,
+        )
+        with integration_db() as db:
+            user = db.get(User, user_id)
+            ApprovalService(db).decide(
+                user,
+                rejected_approval_id,
+                approve=False,
+                reason="rejected for WeCom routing test",
+            )
+
+        failed_inbound = _process_inbound(
+            runner,
+            _wecom_frame(
+                wecom,
+                message_id="m47-failed",
+                content="EXCLUDE-WECOM-FAILED",
+            ),
+        )
+        failed_task_id, failed_approval_id, _, _ = _linked_turn(
+            integration_db,
+            failed_inbound.inbound_id,
+        )
+        _approve_turn(
+            integration_db,
+            user_id=user_id,
+            approval_id=failed_approval_id,
+        )
+        with integration_db() as db:
+            machine = TaskStateMachine(db)
+            machine.transition(
+                failed_task_id,
+                "running",
+                "task.started",
+            )
+            machine.transition(
+                failed_task_id,
+                "failed",
+                "task.failed",
+                content="forced failure",
+                error_message="forced failure",
+            )
+
+        current_request = "WECOM-CURRENT-AFTER-EXCLUSIONS"
+        current_inbound = _process_inbound(
+            runner,
+            _wecom_frame(
+                wecom,
+                message_id="m47-current",
+                content=current_request,
+            ),
+        )
+        current_task_id, current_approval_id, _, current_assistant_id = (
+            _linked_turn(
+                integration_db,
+                current_inbound.inbound_id,
+            )
+        )
+        _approve_turn(
+            integration_db,
+            user_id=user_id,
+            approval_id=current_approval_id,
+        )
+        supervisor = _run_turn(
+            worker,
+            thread_id="m47-current-thread",
+            answer="CURRENT-ANSWER",
+        )
+    finally:
+        _stop_worker(worker)
+
+    prompt = supervisor.stdin.decode("utf-8")
+    assert kept_request in prompt
+    assert kept_answer in prompt
+    assert current_request in prompt
+    assert prompt.count(current_request) == 1
+    for excluded in (
+        "EXCLUDE-WECOM-CANCELLED",
+        "EXCLUDE-WECOM-REJECTED",
+        "EXCLUDE-WECOM-FAILED",
+    ):
+        assert excluded not in prompt
+    with integration_db() as db:
+        assert db.get(Task, kept_task_id).status == "succeeded"
+        assert db.get(Task, current_task_id).description == current_request
+        assert db.get(
+            ConversationMessage,
+            current_assistant_id,
+        ).status == "completed"
+
+
+def test_switching_conversation_keeps_background_task_and_original_outbox(
+    integration_db,
+    tmp_path,
+    monkeypatch,
+):
+    settings = _settings(tmp_path)
+    _patch_fake_provider(monkeypatch)
+    worker = _start_worker(integration_db, settings, tmp_path)
+    pool = ThreadPoolExecutor(max_workers=1)
+    try:
+        user_id, first_conversation_id = _create_conversation(
+            integration_db,
+            title="后台任务聊天",
+        )
+        wecom = _create_wecom_binding(
+            integration_db,
+            user_id=user_id,
+            conversation_id=first_conversation_id,
+        )
+        runner = InboxRunner(
+            integration_db,
+            wecom["connector_id"],
+            wecom["bot_id"],
+            settings=settings,
+            task_intent_interpreter=_UnexpectedInterpreter(),
+        )
+        inbound = _process_inbound(
+            runner,
+            _wecom_frame(
+                wecom,
+                message_id="m47-background-task",
+                content="Run a background task",
+            ),
+        )
+        task_id, approval_id, _user_message_id, assistant_id = _linked_turn(
+            integration_db,
+            inbound.inbound_id,
+        )
+        _approve_turn(
+            integration_db,
+            user_id=user_id,
+            approval_id=approval_id,
+        )
+        supervisor = _BlockingWorkerSupervisor(
+            _jsonl("m47-background-thread", "BACKGROUND-OK")
+        )
+        worker.process_supervisor = supervisor
+        future = pool.submit(worker.run_once)
+        try:
+            assert supervisor.started.wait(timeout=10)
+            with integration_db() as db:
+                assert db.get(Task, task_id).status == "running"
+            switch_inbound = _process_inbound(
+                runner,
+                _wecom_frame(
+                    wecom,
+                    message_id="m47-switch-command",
+                    content="/new 切换后的聊天",
+                )
+            )
+            assert switch_inbound.result_code == "conversation_created"
+            with integration_db() as db:
+                assert db.get(Task, task_id).status == "running"
+                first_conversation = db.get(
+                    Conversation,
+                    first_conversation_id,
+                )
+                assert first_conversation.status == "active"
+                active_binding = db.scalar(
+                    select(ConversationChannelBinding).where(
+                        ConversationChannelBinding.connector_id
+                        == wecom["connector_id"],
+                        ConversationChannelBinding.identity_id
+                        == wecom["identity_id"],
+                        ConversationChannelBinding.status == "active",
+                    )
+                )
+                switched_conversation_id = active_binding.conversation_id
+                assert switched_conversation_id != first_conversation_id
+        finally:
+            supervisor.release.set()
+        assert future.result(timeout=15) is True
+
+        with integration_db() as db:
+            task = db.get(Task, task_id)
+            assistant = db.get(ConversationMessage, assistant_id)
+            assert task.status == "succeeded"
+            assert task.final_answer == "BACKGROUND-OK"
+            assert assistant.status == "completed"
+            assert assistant.content == "BACKGROUND-OK"
+
+        ChannelTaskEventScanner(
+            integration_db,
+            wecom["connector_id"],
+        ).scan_once()
+        with integration_db() as db:
+            result_outbox = db.scalar(
+                select(ChannelOutboxMessage).where(
+                    ChannelOutboxMessage.task_id == task_id,
+                    ChannelOutboxMessage.message_kind == "task_succeeded",
+                )
+            )
+            assert result_outbox is not None
+            assert result_outbox.identity_id == wecom["identity_id"]
+            second_conversation = db.get(
+                Conversation,
+                switched_conversation_id,
+            )
+            assert second_conversation.title == "切换后的聊天"
+            assert db.scalar(
+                select(ChannelTaskLink).where(
+                    ChannelTaskLink.task_id == task_id
+                )
+            ).identity_id == wecom["identity_id"]
+    finally:
+        pool.shutdown(wait=True)
+        _stop_worker(worker)
+
+
+def test_archive_restore_preserves_workspace_session_and_messages(
+    integration_db,
+    tmp_path,
+):
+    settings = _settings(tmp_path)
+    user_id, conversation_id = _create_conversation(
+        integration_db,
+        title="可恢复聊天",
+    )
+    wecom = _create_wecom_binding(
+        integration_db,
+        user_id=user_id,
+        conversation_id=conversation_id,
+    )
+    runner = InboxRunner(
+        integration_db,
+        wecom["connector_id"],
+        wecom["bot_id"],
+        settings=settings,
+        task_intent_interpreter=_UnexpectedInterpreter(),
+    )
+    inbound = _process_inbound(
+        runner,
+        _wecom_frame(
+            wecom,
+            message_id="m47a-archive-restore",
+            content="这段历史需要保留",
+        ),
+    )
+    assert inbound.outcome == "completed"
+    task_id, _approval_id, user_message_id, assistant_message_id = (
+        _linked_turn(integration_db, inbound.inbound_id)
+    )
+    with integration_db() as db:
+        task = db.get(Task, task_id)
+        session_id = task.session_id
+        session = db.get(SessionRecord, session_id)
+        workspace_root = session.workspace_root
+        user = db.get(User, user_id)
+        TaskService(db).cancel(user, task_id)
+        archived = ConversationManagementService(db).execute(
+            user,
+            connector_id=wecom["connector_id"],
+            identity_id=wecom["identity_id"],
+            intent=ConversationManagementIntent(action="archive"),
+        )
+    assert archived.result_code == "conversation_archived"
+    assert workspace_root is not None
+
+    with integration_db() as db:
+        user = db.get(User, user_id)
+        restored = ConversationManagementService(db).execute(
+            user,
+            connector_id=wecom["connector_id"],
+            identity_id=wecom["identity_id"],
+            intent=ConversationManagementIntent(
+                action="restore",
+                selector="可恢复聊天",
+            ),
+        )
+        restored_conversation = db.get(
+            Conversation,
+            restored.conversation_id,
+        )
+        restored_session = db.get(SessionRecord, session_id)
+        user_message = db.get(ConversationMessage, user_message_id)
+        assistant_message = db.get(
+            ConversationMessage,
+            assistant_message_id,
+        )
+        assert restored.result_code == "conversation_restored"
+        assert restored.conversation_id == conversation_id
+        assert restored_conversation.status == "active"
+        assert restored_session.conversation_id == conversation_id
+        assert restored_session.workspace_root == workspace_root
+        assert user_message.content == "这段历史需要保留"
+        assert assistant_message.status == "cancelled"

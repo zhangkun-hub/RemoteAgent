@@ -23,15 +23,27 @@ from backend.channels.task_intent import (
 )
 from backend.security.policy_engine import KNOWN_TASK_TYPES
 from backend.services.channel_outbox_service import ChannelOutboxService
+from backend.services.conversation_message_service import (
+    ConversationMessageService,
+    PreparedProjectlessUserMessage,
+)
+from backend.services.conversation_management_service import (
+    ConversationManagementIntent,
+    ConversationManagementService,
+    NO_ACTIVE_CONVERSATION_MESSAGE,
+)
 from backend.services.db import transaction
 from backend.services.errors import DomainError
 from backend.services.task_service import TaskService
+from backend.settings import Settings, get_settings
 from backend.storage.models import (
     ChannelConnector,
     ChannelIdentity,
     ChannelInboundMessage,
     ChannelOutboxMessage,
     ChannelTaskLink,
+    Conversation,
+    ConversationChannelBinding,
     Task,
     User,
 )
@@ -45,6 +57,17 @@ _RUN_COMMAND_KEYS = frozenset(
 )
 _STATUS_COMMAND_KEYS = frozenset({"name", "version", "task_id"})
 _NATURAL_LANGUAGE_TASK_KEYS = frozenset({"name", "version", "text"})
+_CONVERSATION_NEW_KEYS = frozenset({"name", "version", "title"})
+_CONVERSATION_RENAME_KEYS = frozenset({"name", "version", "title"})
+_CONVERSATION_SELECTOR_KEYS = frozenset(
+    {"name", "version", "selector"}
+)
+_CONVERSATION_SIMPLE_COMMANDS = {
+    "conversation_list",
+    "conversation_current",
+    "conversation_archive",
+    "conversation_help",
+}
 _RESPONSE_FAILURE_CODES = frozenset(
     {
         "invalid_command",
@@ -84,6 +107,20 @@ class InboundPreparationRequest:
     user_id: UUID | None
     command_name: str
     text: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedConversationSubmission:
+    binding_id: UUID
+    connector_id: UUID
+    identity_id: UUID
+    conversation_id: UUID
+    prepared_message: PreparedProjectlessUserMessage
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class PreparedConversationManagementSubmission:
+    intent: ConversationManagementIntent
 
 
 @dataclass(frozen=True)
@@ -175,6 +212,7 @@ class ChannelInboxService:
         task_service: TaskService | None = None,
         outbox_service: ChannelOutboxService | None = None,
         templates: Mapping[str, ChannelTaskTemplate] | None = None,
+        settings: Settings | None = None,
     ) -> None:
         self.db = db
         self.task_service = task_service if task_service is not None else TaskService(db)
@@ -185,6 +223,16 @@ class ChannelInboxService:
         )
         if self.outbox_service.db is not db:
             raise ValueError("OutboxService must share the ChannelInboxService Session")
+        self.settings = settings or getattr(
+            self.task_service,
+            "settings",
+            get_settings(),
+        )
+        self.conversation_message_service = ConversationMessageService(
+            db,
+            settings=self.settings,
+            task_service=self.task_service,
+        )
         selected = DEFAULT_CHANNEL_TASK_TEMPLATES if templates is None else templates
         self._templates: dict[str, ChannelTaskTemplate] = {}
         for key, template in selected.items():
@@ -259,6 +307,88 @@ class ChannelInboxService:
                 "name": "status",
                 "version": 1,
                 "task_id": canonical_task_id,
+            }
+
+        if name in _CONVERSATION_SIMPLE_COMMANDS:
+            if set(normalized_command) != {"name", "version"}:
+                raise DomainError(422, "Invalid normalized command fields")
+            version = normalized_command["version"]
+            if (
+                isinstance(version, bool)
+                or not isinstance(version, int)
+                or version != 1
+            ):
+                raise DomainError(
+                    422,
+                    "Unsupported normalized command version",
+                )
+            return {"name": name, "version": 1}
+
+        if name in {"conversation_new", "conversation_rename"}:
+            expected_keys = (
+                _CONVERSATION_NEW_KEYS
+                if name == "conversation_new"
+                else _CONVERSATION_RENAME_KEYS
+            )
+            if set(normalized_command) != expected_keys:
+                raise DomainError(422, "Invalid normalized command fields")
+            version = normalized_command["version"]
+            if (
+                isinstance(version, bool)
+                or not isinstance(version, int)
+                or version != 1
+            ):
+                raise DomainError(
+                    422,
+                    "Unsupported normalized command version",
+                )
+            title = normalized_command["title"]
+            if name == "conversation_new" and title is None:
+                return {"name": name, "version": 1, "title": None}
+            if (
+                not isinstance(title, str)
+                or not title.strip()
+                or len(title) > 200
+            ):
+                raise DomainError(422, "Invalid conversation title")
+            return {
+                "name": name,
+                "version": 1,
+                "title": title.strip(),
+            }
+
+        if name in {"conversation_switch", "conversation_restore"}:
+            if set(normalized_command) != _CONVERSATION_SELECTOR_KEYS:
+                raise DomainError(422, "Invalid normalized command fields")
+            version = normalized_command["version"]
+            if (
+                isinstance(version, bool)
+                or not isinstance(version, int)
+                or version != 1
+            ):
+                raise DomainError(
+                    422,
+                    "Unsupported normalized command version",
+                )
+            selector = normalized_command["selector"]
+            if not isinstance(selector, str) or not selector:
+                raise DomainError(422, "Invalid conversation selector")
+            if selector.isdigit():
+                if int(selector) < 1 or str(int(selector)) != selector:
+                    raise DomainError(422, "Invalid conversation selector")
+            else:
+                try:
+                    if str(UUID(selector)) != selector:
+                        raise ValueError
+                except ValueError as exc:
+                    raise DomainError(
+                        422,
+                        "Invalid conversation selector",
+                    ) from exc
+            return {
+                "name": name,
+                "version": 1,
+                "selector": selector,
             }
 
         if name == NATURAL_LANGUAGE_TASK_COMMAND:
@@ -496,6 +626,149 @@ class ChannelInboxService:
             raise _InboundRejected("user_inactive")
         return connector, identity, user
 
+    def _load_active_conversation_binding(
+        self,
+        inbound: ChannelInboundMessage,
+        identity: ChannelIdentity,
+        user: User,
+    ) -> tuple[ConversationChannelBinding, Conversation] | None:
+        binding = self.db.scalar(
+            select(ConversationChannelBinding).where(
+                ConversationChannelBinding.connector_id
+                == inbound.connector_id,
+                ConversationChannelBinding.identity_id == identity.id,
+                ConversationChannelBinding.status == "active",
+                ConversationChannelBinding.conversation_type == "direct",
+            )
+        )
+        if binding is None:
+            return None
+        conversation = self.db.get(
+            Conversation,
+            binding.conversation_id,
+        )
+        if (
+            conversation is None
+            or conversation.user_id != identity.user_id
+            or conversation.user_id != user.id
+        ):
+            raise _InboundRejected("resource_unavailable")
+        if conversation.status != "active":
+            raise _InboundRejected("resource_unavailable")
+        return binding, conversation
+
+    def prepare_conversation_submission(
+        self,
+        connector_id: UUID,
+        inbound_id: UUID,
+    ) -> (
+        PreparedConversationSubmission
+        | PreparedConversationManagementSubmission
+        | RejectedTaskSubmission
+        | None
+    ):
+        """Prepare bound Conversation routing before an inbound write claim."""
+        inbound = self.db.scalar(
+            select(ChannelInboundMessage).where(
+                ChannelInboundMessage.id == inbound_id,
+                ChannelInboundMessage.connector_id == connector_id,
+                ChannelInboundMessage.command_status == "received",
+            )
+        )
+        if inbound is None:
+            return None
+        try:
+            canonical = self._normalize_command(
+                inbound.normalized_command  # type: ignore[arg-type]
+            )
+        except DomainError:
+            return None
+        if canonical["name"] != NATURAL_LANGUAGE_TASK_COMMAND:
+            return None
+
+        binding = self.db.scalar(
+            select(ConversationChannelBinding).where(
+                ConversationChannelBinding.connector_id
+                == inbound.connector_id,
+                ConversationChannelBinding.identity_id
+                == inbound.identity_id,
+                ConversationChannelBinding.status == "active",
+                ConversationChannelBinding.conversation_type == "direct",
+            )
+        )
+        if binding is None:
+            has_archived_managed_conversation = self.db.scalar(
+                select(ConversationChannelBinding.id)
+                .join(
+                    Conversation,
+                    Conversation.id
+                    == ConversationChannelBinding.conversation_id,
+                )
+                .where(
+                    ConversationChannelBinding.connector_id
+                    == inbound.connector_id,
+                    ConversationChannelBinding.identity_id
+                    == inbound.identity_id,
+                    ConversationChannelBinding.conversation_type == "direct",
+                    Conversation.status == "archived",
+                )
+                .limit(1)
+            )
+            if has_archived_managed_conversation is not None:
+                return PreparedConversationManagementSubmission(
+                    ConversationManagementIntent(
+                        action="clarify",
+                        clarification=NO_ACTIVE_CONVERSATION_MESSAGE,
+                    )
+                )
+            return None
+        try:
+            _connector, identity, user = self._load_processing_context(
+                connector_id,
+                inbound,
+            )
+        except _InboundRejected:
+            return RejectedTaskSubmission(
+                TaskSubmissionFailureCode.INBOUND_UNAUTHORIZED
+            )
+        try:
+            loaded = self._load_active_conversation_binding(
+                inbound,
+                identity,
+                user,
+            )
+        except _InboundRejected:
+            return RejectedTaskSubmission(
+                TaskSubmissionFailureCode.TASK_TARGET_UNAVAILABLE
+            )
+        if loaded is None:
+            return None
+        active_binding, conversation = loaded
+        try:
+            prepared = (
+                self.conversation_message_service
+                .prepare_projectless_user_message(
+                    user,
+                    conversation.id,
+                    content=canonical["text"],
+                    client_message_id=f"wecom:{inbound.id}",
+                    source_inbound_message_id=inbound.id,
+                )
+            )
+        except DomainError as exc:
+            if _is_sqlite_busy_domain_error(exc):
+                raise
+            return RejectedTaskSubmission(
+                TaskSubmissionFailureCode.TASK_TARGET_UNAVAILABLE
+            )
+        return PreparedConversationSubmission(
+            binding_id=active_binding.id,
+            connector_id=connector_id,
+            identity_id=identity.id,
+            conversation_id=conversation.id,
+            prepared_message=prepared,
+        )
+
     def _resolve_template(
         self,
         normalized_command: object,
@@ -599,6 +872,116 @@ class ChannelInboxService:
         ):
             self.outbox_service.enqueue_inbound_response(inbound.id)
 
+    def _process_conversation_management(
+        self,
+        inbound: ChannelInboundMessage,
+        identity: ChannelIdentity,
+        user: User,
+        intent: ConversationManagementIntent,
+    ) -> InboundProcessingResult:
+        try:
+            result = ConversationManagementService(self.db).execute(
+                user,
+                connector_id=inbound.connector_id,
+                identity_id=identity.id,
+                intent=intent,
+            )
+        except DomainError as exc:
+            if _is_sqlite_busy_domain_error(exc):
+                raise
+            result_code = "conversation_clarification"
+            message = "无法完成聊天操作，请检查输入后重试。"
+        else:
+            result_code = result.result_code
+            message = result.message
+        inbound.command_status = "completed"
+        inbound.result_code = result_code
+        inbound.completed_at = utc_now()
+        # Production SessionLocal disables autoflush. Make the completed state
+        # visible before OutboxService reloads the inbound row.
+        self.db.flush()
+        self.outbox_service.enqueue_conversation_management_response(
+            inbound.id,
+            message,
+        )
+        self.db.flush()
+        return InboundProcessingResult(
+            outcome="completed",
+            inbound_id=inbound.id,
+            result_code=result_code,
+        )
+
+    def _create_conversation_task_for_inbound(
+        self,
+        inbound: ChannelInboundMessage,
+        identity: ChannelIdentity,
+        user: User,
+        binding: ConversationChannelBinding,
+        conversation: Conversation,
+        prepared: PreparedConversationSubmission,
+    ) -> InboundProcessingResult:
+        prepared_message = prepared.prepared_message
+        if (
+            prepared.binding_id != binding.id
+            or prepared.connector_id != inbound.connector_id
+            or prepared.identity_id != identity.id
+            or prepared.conversation_id != conversation.id
+            or prepared_message.user_id != user.id
+            or prepared_message.conversation_id != conversation.id
+            or prepared_message.source_inbound_message_id != inbound.id
+        ):
+            raise RuntimeError("Prepared conversation submission invariant mismatch")
+        try:
+            turn = self.conversation_message_service.append_user_message(
+                user,
+                conversation.id,
+                content=prepared_message.content,
+                client_message_id=prepared_message.client_message_id,
+                source_inbound_message_id=inbound.id,
+                prepared_projectless=prepared_message,
+            )
+        except DomainError as exc:
+            if _is_sqlite_busy_domain_error(exc):
+                raise
+            outcome, result_code = _classify_task_domain_error(exc)
+            result = self._finish_rejected(
+                inbound,
+                outcome=outcome,
+                result_code=result_code,
+            )
+            self._enqueue_terminal_response(inbound, result)
+            self.db.flush()
+            return result
+
+        task = turn.task
+        if (
+            task.user_id != identity.user_id
+            or task.user_id != user.id
+            or turn.conversation_id != conversation.id
+        ):
+            raise RuntimeError("Conversation task owner invariant mismatch")
+        link = ChannelTaskLink(
+            task_id=task.id,
+            connector_id=inbound.connector_id,
+            identity_id=identity.id,
+            origin_inbound_message_id=inbound.id,
+        )
+        self.db.add(link)
+        self.db.flush()
+
+        inbound.command_status = "completed"
+        inbound.result_code = "task_created"
+        inbound.completed_at = utc_now()
+        result = InboundProcessingResult(
+            outcome="completed",
+            inbound_id=inbound.id,
+            task_id=task.id,
+            result_code="task_created",
+        )
+        self._enqueue_terminal_response(inbound, result)
+        self.db.flush()
+        return result
+
     def _create_task_for_inbound(
         self,
         inbound: ChannelInboundMessage,
@@ -671,9 +1054,26 @@ class ChannelInboxService:
         prepared_submission: (
             PreparedTaskSubmission | RejectedTaskSubmission | None
         ) = None,
+        prepared_conversation_submission: (
+            PreparedConversationSubmission | None
+        ) = None,
+        prepared_management_submission: (
+            PreparedConversationManagementSubmission | None
+        ) = None,
     ) -> InboundProcessingResult:
         if self.task_service.db is not self.db:
             raise RuntimeError("TaskService no longer shares the Channel Session")
+        if sum(
+            item is not None
+            for item in (
+                prepared_submission,
+                prepared_conversation_submission,
+                prepared_management_submission,
+            )
+        ) > 1:
+            raise RuntimeError(
+                "An inbound message cannot prepare two task routes"
+            )
         with transaction(self.db):
             claimed = self.db.execute(
                 update(ChannelInboundMessage)
@@ -753,7 +1153,94 @@ class ChannelInboxService:
                     canonical,
                 )
 
+            command_management_intent = (
+                ConversationManagementIntent.from_command(canonical)
+            )
+            if command_management_intent is not None:
+                return self._process_conversation_management(
+                    inbound,
+                    identity,
+                    user,
+                    command_management_intent,
+                )
+
             if canonical["name"] == NATURAL_LANGUAGE_TASK_COMMAND:
+                if prepared_management_submission is not None:
+                    return self._process_conversation_management(
+                        inbound,
+                        identity,
+                        user,
+                        prepared_management_submission.intent,
+                    )
+                try:
+                    active_conversation = (
+                        self._load_active_conversation_binding(
+                            inbound,
+                            identity,
+                            user,
+                        )
+                    )
+                except _InboundRejected as rejected:
+                    result = self._finish_rejected(
+                        inbound,
+                        outcome="rejected",
+                        result_code=rejected.result_code,
+                    )
+                    self._enqueue_terminal_response(inbound, result)
+                    self.db.flush()
+                    return result
+
+                if active_conversation is not None:
+                    if prepared_conversation_submission is None:
+                        if isinstance(
+                            prepared_submission,
+                            RejectedTaskSubmission,
+                        ):
+                            result = self._finish_rejected(
+                                inbound,
+                                outcome=prepared_submission.outcome,
+                                result_code=prepared_submission.code.value,
+                            )
+                            self._enqueue_terminal_response(inbound, result)
+                            self.db.flush()
+                            return result
+                        raise RuntimeError(
+                            "Conversation binding requires prepared submission"
+                        )
+                    binding, conversation = active_conversation
+                    if (
+                        prepared_conversation_submission.binding_id
+                        != binding.id
+                        or prepared_conversation_submission.conversation_id
+                        != conversation.id
+                    ):
+                        result = self._finish_rejected(
+                            inbound,
+                            outcome="rejected",
+                            result_code="resource_unavailable",
+                        )
+                        self._enqueue_terminal_response(inbound, result)
+                        self.db.flush()
+                        return result
+                    return self._create_conversation_task_for_inbound(
+                        inbound,
+                        identity,
+                        user,
+                        binding,
+                        conversation,
+                        prepared_conversation_submission,
+                    )
+
+                if prepared_conversation_submission is not None:
+                    result = self._finish_rejected(
+                        inbound,
+                        outcome="rejected",
+                        result_code="resource_unavailable",
+                    )
+                    self._enqueue_terminal_response(inbound, result)
+                    self.db.flush()
+                    return result
+
                 if isinstance(prepared_submission, PreparedTaskSubmission):
                     return self._create_task_for_inbound(
                         inbound,

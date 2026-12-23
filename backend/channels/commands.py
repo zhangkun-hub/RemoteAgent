@@ -7,12 +7,13 @@ from typing import Any
 from uuid import UUID
 
 
-_MAX_COMMAND_BYTES = 512
+_MAX_COMMAND_BYTES = 2048
 _UUID_TOKEN = re.compile(
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
     r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 )
 _TEMPLATE_ID = re.compile(r"[a-z0-9][a-z0-9_.-]{0,127}")
+_SELECTOR_INDEX = re.compile(r"[1-9][0-9]{0,8}")
 
 
 class CommandParseError(ValueError):
@@ -35,6 +36,57 @@ def parse_command(text: str) -> dict[str, Any]:
         raise CommandParseError()
     if text != text.strip() or any(ord(character) < 32 or ord(character) == 127 for character in text):
         raise CommandParseError()
+    if text == "/list":
+        return {"name": "conversation_list", "version": 1}
+    if text == "/current":
+        return {"name": "conversation_current", "version": 1}
+    if text == "/archive":
+        return {"name": "conversation_archive", "version": 1}
+    if text == "/help":
+        return {"name": "conversation_help", "version": 1}
+    if text == "/new":
+        return {"name": "conversation_new", "version": 1, "title": None}
+    if text.startswith("/new "):
+        title = text[5:].strip()
+        if not title or len(title) > 200:
+            raise CommandParseError()
+        return {
+            "name": "conversation_new",
+            "version": 1,
+            "title": title,
+        }
+    if text.startswith("/rename "):
+        title = text[8:].strip()
+        if not title or len(title) > 200:
+            raise CommandParseError()
+        return {
+            "name": "conversation_rename",
+            "version": 1,
+            "title": title,
+        }
+    if text.startswith("/switch ") or text.startswith("/restore "):
+        command, raw_selector = text.split(" ", 1)
+        selector = raw_selector.strip()
+        if not selector or " " in selector:
+            raise CommandParseError()
+        if _SELECTOR_INDEX.fullmatch(selector):
+            canonical_selector = str(int(selector))
+        elif _UUID_TOKEN.fullmatch(selector):
+            try:
+                canonical_selector = str(UUID(selector.lower()))
+            except ValueError:
+                raise CommandParseError() from None
+        else:
+            raise CommandParseError()
+        return {
+            "name": (
+                "conversation_switch"
+                if command == "/switch"
+                else "conversation_restore"
+            ),
+            "version": 1,
+            "selector": canonical_selector,
+        }
     parts = text.split(" ")
     if not parts or any(not part for part in parts):
         raise CommandParseError()

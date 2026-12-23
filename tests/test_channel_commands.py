@@ -84,7 +84,6 @@ def test_template_limits_follow_inbox_service_policy():
         + " extra",
         "/STATUS "
         + str(uuid4()),
-        "/help",
         "/RUN p s t",
         "/shell p s t",
         "run p s t",

@@ -15,6 +15,9 @@ from uuid import UUID
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 from backend.channels.commands import CommandParseError, parse_command
+from backend.channels.conversation_management_intent import (
+    parse_conversation_management_intent,
+)
 from backend.channels.inbound import (
     InboxWorkerSummary,
     InboundRejectedError,
@@ -40,6 +43,8 @@ from backend.services.channel_inbox_service import (
     ChannelTaskTemplate,
     InboundProcessingResult,
     InboundRecordResult,
+    PreparedConversationSubmission,
+    PreparedConversationManagementSubmission,
 )
 from backend.services.errors import DomainError
 from backend.services.task_service import TaskService
@@ -377,6 +382,7 @@ class InboxRunner:
             db,
             task_service=TaskService(db, self._settings),
             templates=self._templates,
+            settings=self._settings,
         )
 
     def _record_inbound(
@@ -397,11 +403,32 @@ class InboxRunner:
         inbound_id: UUID,
         *,
         prepared_submission: (
-            PreparedTaskSubmission | RejectedTaskSubmission | None
+            PreparedTaskSubmission
+            | PreparedConversationSubmission
+            | RejectedTaskSubmission
+            | None
         ) = None,
     ) -> InboundProcessingResult:
         with self._session_factory() as db:
             service = self._new_inbox_service(db)
+            if isinstance(
+                prepared_submission,
+                PreparedConversationSubmission,
+            ):
+                return service.process_task_creation(
+                    connector_id,
+                    inbound_id,
+                    prepared_conversation_submission=prepared_submission,
+                )
+            if isinstance(
+                prepared_submission,
+                PreparedConversationManagementSubmission,
+            ):
+                return service.process_task_creation(
+                    connector_id,
+                    inbound_id,
+                    prepared_management_submission=prepared_submission,
+                )
             if prepared_submission is None:
                 return service.process_task_creation(
                     connector_id,
@@ -419,7 +446,13 @@ class InboxRunner:
         inbound_id: UUID,
         *,
         known_command: Mapping[str, Any] | None = None,
-    ) -> PreparedTaskSubmission | RejectedTaskSubmission | None:
+    ) -> (
+        PreparedTaskSubmission
+        | PreparedConversationSubmission
+            | PreparedConversationManagementSubmission
+        | RejectedTaskSubmission
+        | None
+    ):
         if (
             known_command is not None
             and known_command.get("name") != NATURAL_LANGUAGE_TASK_COMMAND
@@ -436,6 +469,20 @@ class InboxRunner:
             return RejectedTaskSubmission(
                 TaskSubmissionFailureCode.INBOUND_UNAUTHORIZED
             )
+        management_intent = parse_conversation_management_intent(
+            request.text
+        )
+        if management_intent is not None:
+            return PreparedConversationManagementSubmission(
+                management_intent
+            )
+        with self._session_factory() as db:
+            conversation_submission = (
+                self._new_inbox_service(db)
+                .prepare_conversation_submission(connector_id, inbound_id)
+            )
+        if conversation_submission is not None:
+            return conversation_submission
         interpreter = self._task_intent_interpreter
         if interpreter is None:
             return RejectedTaskSubmission(

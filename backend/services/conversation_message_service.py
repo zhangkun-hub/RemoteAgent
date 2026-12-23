@@ -80,6 +80,16 @@ class _WorkspacePreflight:
     workspace_root: str | None
 
 
+@dataclass(frozen=True)
+class PreparedProjectlessUserMessage:
+    user_id: UUID
+    conversation_id: UUID
+    content: str
+    client_message_id: str
+    source_inbound_message_id: UUID | None
+    workspace_root: str | None
+
+
 class ConversationMessageService:
     def __init__(
         self,
@@ -409,6 +419,41 @@ class ConversationMessageService:
             created=created,
         )
 
+    def prepare_projectless_user_message(
+        self,
+        user: User,
+        conversation_id: UUID,
+        *,
+        content: str,
+        client_message_id: str,
+        source_inbound_message_id: UUID | None = None,
+    ) -> PreparedProjectlessUserMessage:
+        """Prepare filesystem work before entering an inbound write transaction."""
+        normalized_content = self._normalize_content(content)
+        normalized_client_id = self._normalize_client_id(client_message_id)
+        if (
+            source_inbound_message_id is not None
+            and not isinstance(source_inbound_message_id, UUID)
+        ):
+            raise DomainError(
+                422,
+                "source_inbound_message_id must be a UUID",
+            )
+        preflight = self._preflight_projectless_turn(
+            user,
+            conversation_id,
+            content=normalized_content,
+            client_message_id=normalized_client_id,
+        )
+        return PreparedProjectlessUserMessage(
+            user_id=user.id,
+            conversation_id=conversation_id,
+            content=normalized_content,
+            client_message_id=normalized_client_id,
+            source_inbound_message_id=source_inbound_message_id,
+            workspace_root=preflight.workspace_root,
+        )
+
     def append_user_message(
         self,
         user: User,
@@ -418,6 +463,8 @@ class ConversationMessageService:
         client_message_id: str,
         project_id: UUID | None = None,
         session_id: UUID | None = None,
+        source_inbound_message_id: UUID | None = None,
+        prepared_projectless: PreparedProjectlessUserMessage | None = None,
     ) -> ConversationTurnResult:
         normalized_content = self._normalize_content(content)
         normalized_client_id = self._normalize_client_id(client_message_id)
@@ -426,14 +473,38 @@ class ConversationMessageService:
                 422,
                 "project_id and session_id must be provided together",
             )
+        if prepared_projectless is not None:
+            if project_id is not None or session_id is not None:
+                raise DomainError(
+                    422,
+                    "Prepared Projectless messages cannot include a Project",
+                )
+            if (
+                prepared_projectless.user_id != user.id
+                or prepared_projectless.conversation_id != conversation_id
+                or prepared_projectless.content != normalized_content
+                or prepared_projectless.client_message_id
+                != normalized_client_id
+                or prepared_projectless.source_inbound_message_id
+                != source_inbound_message_id
+            ):
+                raise DomainError(
+                    409,
+                    "Prepared Projectless message does not match the request",
+                )
         workspace_preflight: _WorkspacePreflight | None = None
         if project_id is None:
-            workspace_preflight = self._preflight_projectless_turn(
-                user,
-                conversation_id,
-                content=normalized_content,
-                client_message_id=normalized_client_id,
-            )
+            if prepared_projectless is None:
+                workspace_preflight = self._preflight_projectless_turn(
+                    user,
+                    conversation_id,
+                    content=normalized_content,
+                    client_message_id=normalized_client_id,
+                )
+            else:
+                workspace_preflight = _WorkspacePreflight(
+                    workspace_root=prepared_projectless.workspace_root,
+                )
         try:
             with transaction(self.db):
                 conversation = self._owned_conversation(
@@ -454,6 +525,8 @@ class ConversationMessageService:
                     if (
                         existing.role != "user"
                         or existing.content != normalized_content
+                        or existing.source_inbound_message_id
+                        != source_inbound_message_id
                     ):
                         raise DomainError(409, "idempotency_conflict")
                     return self._load_turn(
@@ -542,6 +615,7 @@ class ConversationMessageService:
                     status="completed",
                     task_id=None,
                     client_message_id=normalized_client_id,
+                    source_inbound_message_id=source_inbound_message_id,
                     created_at=now,
                     updated_at=now,
                 )

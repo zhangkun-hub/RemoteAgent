@@ -1955,3 +1955,24 @@ def test_projectless_notification_title_falls_back_and_is_single_line():
     assert "Project ID:" not in unnamed
     assert "对话：Research **Review** Group" in sanitized
     assert "对话：Research\n" not in sanitized
+
+
+def test_conversation_management_response_renders_outbox_payload():
+    claim = OutboxClaim(
+        outbox_id=uuid4(),
+        connector_id=uuid4(),
+        identity_id=uuid4(),
+        message_kind="inbound_conversation_management",
+        message_type="markdown",
+        dedupe_key=f"inbound-response:{uuid4()}",
+        payload_summary="已新建并切换到聊天：文献检索",
+        task_id=None,
+        claim_owner="consumer",
+        claim_token=uuid4(),
+        attempt_count=1,
+        lease_expires_at=datetime.now(UTC) + timedelta(minutes=1),
+    )
+    assert (
+        _render_safe_message(claim)
+        == "已新建并切换到聊天：文献检索"
+    )

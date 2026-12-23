@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import sqlite3
 import threading
 from pathlib import Path
@@ -23,6 +24,18 @@ from backend.channels.wecom_client import WeComClientHandle
 from backend.security.policy_engine import ApprovalScope, RiskLevel
 from backend.security.policy_runtime import parse_policy_decision
 from backend.services.channel_inbox_service import ChannelInboxService
+from backend.services.conversation_channel_binding_service import (
+    ConversationChannelBindingService,
+)
+from backend.services.conversation_management_service import (
+    ConversationManagementIntent,
+    ConversationManagementService,
+    NO_ACTIVE_CONVERSATION_MESSAGE,
+)
+from backend.services.conversation_service import ConversationService
+from backend.services.conversation_workspace_service import (
+    ConversationWorkspaceService,
+)
 from backend.services.channel_outbox_service import (
     INBOUND_FAILURE_MESSAGES,
     ChannelOutboxService,
@@ -38,6 +51,9 @@ from backend.storage.models import (
     ChannelInboundMessage,
     ChannelOutboxMessage,
     ChannelTaskLink,
+    Conversation,
+    ConversationChannelBinding,
+    ConversationMessage,
     Project,
     SessionRecord,
     Task,
@@ -117,6 +133,14 @@ def inbox_env(tmp_path):
             "connector_id": connector.id,
             "identity_id": identity.id,
             "platform_user_id": identity.platform_user_id,
+            "settings": Settings(
+                app_env="development",
+                worker_adapter="codex",
+                codex_sandbox="read-only",
+                conversation_workspace_root=str(
+                    tmp_path / "conversation-workspaces"
+                ),
+            ),
         }
     try:
         yield SimpleNamespace(
@@ -185,6 +209,31 @@ def _frame(
     }
 
 
+def _bind_conversation(env, *, title="WeCom conversation"):
+    with env.session_factory() as db:
+        user = db.get(User, env.user_id)
+        conversation = ConversationService(db).create(
+            user,
+            title=title,
+        )
+        binding = ConversationChannelBindingService(db).create(
+            user,
+            conversation.id,
+            connector_id=env.connector_id,
+            identity_id=env.identity_id,
+        )
+        return conversation.id, binding.id
+
+
+class _CountingInterpreter:
+    def __init__(self):
+        self.calls = []
+
+    def interpret(self, text):
+        self.calls.append(text)
+        raise AssertionError("TaskIntent interpreter must not be called")
+
+
 def _runner(
     env,
     *,
@@ -198,7 +247,7 @@ def _runner(
         session_factory or env.session_factory,
         env.connector_id,
         BOT_ID,
-        settings=SETTINGS,
+        settings=env.settings,
         queue_capacity=queue_capacity,
         event_sink=event_sink,
         recovery_clock=recovery_clock,
@@ -1787,6 +1836,389 @@ def test_concurrent_natural_language_delivery_creates_at_most_one_task(
     assert _count(inbox_env.session_factory, ChannelOutboxMessage) == 1
 
 
+def test_bound_natural_language_message_routes_to_conversation_not_task_intent(
+    inbox_env,
+):
+    conversation_id, binding_id = _bind_conversation(inbox_env)
+    interpreter = _CountingInterpreter()
+    prompt = "Remember ALPHA-2026 in this conversation."
+
+    async def scenario():
+        runner = _runner(
+            inbox_env,
+            task_intent_interpreter=interpreter,
+        )
+        token = runner.activate_connection(FakeHandle())
+        submitted = runner.submit_frame(
+            token,
+            _frame(
+                inbox_env,
+                msgid="bound-natural-language",
+                content=prompt,
+            ),
+        )
+        assert submitted.accepted is True
+        return await asyncio.wait_for(runner.run_once(), timeout=10.0)
+
+    result = asyncio.run(scenario())
+    assert result.outcome == "completed"
+    assert result.result_code == "task_created"
+    assert interpreter.calls == []
+    with inbox_env.session_factory() as db:
+        inbound = db.get(ChannelInboundMessage, result.inbound_id)
+        binding = db.get(ConversationChannelBinding, binding_id)
+        link = db.scalar(
+            select(ChannelTaskLink).where(
+                ChannelTaskLink.origin_inbound_message_id == inbound.id
+            )
+        )
+        task = db.get(Task, link.task_id)
+        session = db.get(SessionRecord, task.session_id)
+        user_message = db.scalar(
+            select(ConversationMessage).where(
+                ConversationMessage.task_id == task.id,
+                ConversationMessage.role == "user",
+            )
+        )
+        assistant_message = db.scalar(
+            select(ConversationMessage).where(
+                ConversationMessage.task_id == task.id,
+                ConversationMessage.role == "assistant",
+            )
+        )
+        outbox = db.scalar(
+            select(ChannelOutboxMessage).where(
+                ChannelOutboxMessage.source_inbound_message_id == inbound.id
+            )
+        )
+        assert binding.status == "active"
+        assert inbound.command_status == "completed"
+        assert task.project_id is None
+        assert task.description == prompt
+        assert session.conversation_id == conversation_id
+        assert session.project_id is None
+        assert session.workspace_root
+        assert user_message.conversation_id == conversation_id
+        assert user_message.source_inbound_message_id == inbound.id
+        assert user_message.client_message_id == f"wecom:{inbound.id}"
+        assert user_message.task_id == task.id
+        assert assistant_message.status == "pending"
+        assert assistant_message.task_id == task.id
+        assert link.task_id == task.id
+        assert outbox.message_kind == "inbound_natural_language_task_created"
+        assert outbox.task_id == task.id
+
+
+def test_bound_workspace_preparation_happens_before_inbound_claim(
+    inbox_env,
+    monkeypatch,
+):
+    _conversation_id, _binding_id = _bind_conversation(inbox_env)
+    original = ConversationWorkspaceService.ensure_workspace
+    observed_statuses = []
+
+    def probing_ensure_workspace(service, conversation_id):
+        with inbox_env.session_factory() as db:
+            inbound = db.scalar(select(ChannelInboundMessage))
+            observed_statuses.append(
+                inbound.command_status if inbound is not None else None
+            )
+        return original(service, conversation_id)
+
+    monkeypatch.setattr(
+        ConversationWorkspaceService,
+        "ensure_workspace",
+        probing_ensure_workspace,
+    )
+
+    async def scenario():
+        runner = _runner(
+            inbox_env,
+            task_intent_interpreter=_CountingInterpreter(),
+        )
+        token = runner.activate_connection(FakeHandle())
+        runner.submit_frame(
+            token,
+            _frame(
+                inbox_env,
+                msgid="bound-workspace-order",
+                content="Prepare workspace before claim",
+            ),
+        )
+        return await asyncio.wait_for(runner.run_once(), timeout=10.0)
+
+    result = asyncio.run(scenario())
+    assert result.outcome == "completed"
+    assert observed_statuses == ["received"]
+
+
+def test_command_message_stays_on_existing_path_when_identity_is_bound(
+    inbox_env,
+):
+    conversation_id, _binding_id = _bind_conversation(inbox_env)
+
+    async def scenario():
+        runner = _runner(inbox_env)
+        token = runner.activate_connection(FakeHandle())
+        submitted = runner.submit_frame(
+            token,
+            _frame(
+                inbox_env,
+                msgid="bound-run-command",
+            ),
+        )
+        assert submitted.accepted is True
+        return await asyncio.wait_for(runner.run_once(), timeout=10.0)
+
+    result = asyncio.run(scenario())
+    assert result.outcome == "completed"
+    with inbox_env.session_factory() as db:
+        task = db.scalar(select(Task))
+        assert task.project_id == inbox_env.project_id
+        assert task.session_id == inbox_env.session_id
+        assert db.scalar(
+            select(func.count())
+            .select_from(ConversationMessage)
+            .where(
+                ConversationMessage.conversation_id == conversation_id
+            )
+        ) == 0
+
+
+def test_bound_duplicate_inbound_creates_one_conversation_task(inbox_env):
+    conversation_id, _binding_id = _bind_conversation(inbox_env)
+    interpreter = _CountingInterpreter()
+    frame = _frame(
+        inbox_env,
+        msgid="bound-duplicate",
+        content="Only one task may be created.",
+    )
+
+    async def scenario():
+        runner = _runner(
+            inbox_env,
+            task_intent_interpreter=interpreter,
+        )
+        token = runner.activate_connection(FakeHandle())
+        assert runner.submit_frame(token, frame).accepted is True
+        first = await asyncio.wait_for(runner.run_once(), timeout=10.0)
+        assert runner.submit_frame(token, frame).accepted is True
+        second = await asyncio.wait_for(runner.run_once(), timeout=10.0)
+        return first, second
+
+    first, second = asyncio.run(scenario())
+    assert first.outcome == "completed"
+    assert second.outcome == "duplicate_terminal"
+    assert interpreter.calls == []
+    assert _count(inbox_env.session_factory, Task) == 1
+    assert _count(inbox_env.session_factory, ChannelTaskLink) == 1
+    with inbox_env.session_factory() as db:
+        messages = list(
+            db.scalars(
+                select(ConversationMessage).where(
+                    ConversationMessage.conversation_id
+                    == conversation_id
+                )
+            )
+        )
+        assert [(item.role, item.status) for item in messages] == [
+            ("user", "completed"),
+            ("assistant", "pending"),
+        ]
+
+
+def test_bound_conversation_busy_rejects_without_m3_fallback(inbox_env):
+    conversation_id, _binding_id = _bind_conversation(inbox_env)
+    interpreter = _CountingInterpreter()
+
+    async def scenario():
+        runner = _runner(
+            inbox_env,
+            task_intent_interpreter=interpreter,
+        )
+        token = runner.activate_connection(FakeHandle())
+        runner.submit_frame(
+            token,
+            _frame(
+                inbox_env,
+                msgid="bound-busy-first",
+                content="First turn keeps the conversation busy",
+            ),
+        )
+        first = await asyncio.wait_for(runner.run_once(), timeout=10.0)
+        runner.submit_frame(
+            token,
+            _frame(
+                inbox_env,
+                msgid="bound-busy-second",
+                content="Second turn while first is pending",
+            ),
+        )
+        second = await asyncio.wait_for(runner.run_once(), timeout=10.0)
+        return first, second
+
+    first, second = asyncio.run(scenario())
+    assert first.outcome == "completed"
+    assert second.outcome == "rejected"
+    assert second.result_code == "task_target_unavailable"
+    assert interpreter.calls == []
+    assert _count(inbox_env.session_factory, Task) == 1
+    with inbox_env.session_factory() as db:
+        assert db.scalar(
+            select(func.count())
+            .select_from(ConversationMessage)
+            .where(
+                ConversationMessage.conversation_id == conversation_id
+            )
+        ) == 2
+
+
+def test_revoked_binding_sends_new_message_to_m3_task_intent_path(
+    inbox_env,
+):
+    conversation_id, binding_id = _bind_conversation(inbox_env)
+    first_prompt = "Bound first message"
+    second_prompt = "After revoke use M3 path"
+
+    async def bound_first():
+        runner = _runner(
+            inbox_env,
+            task_intent_interpreter=_CountingInterpreter(),
+        )
+        token = runner.activate_connection(FakeHandle())
+        runner.submit_frame(
+            token,
+            _frame(
+                inbox_env,
+                msgid="bound-before-revoke",
+                content=first_prompt,
+            ),
+        )
+        return await asyncio.wait_for(runner.run_once(), timeout=10.0)
+
+    assert asyncio.run(bound_first()).outcome == "completed"
+    with inbox_env.session_factory() as db:
+        user = db.get(User, inbox_env.user_id)
+        ConversationChannelBindingService(db).revoke(
+            user,
+            conversation_id,
+            binding_id,
+        )
+
+    class RecordingInterpreter:
+        def __init__(self):
+            self.calls = []
+
+        def interpret(self, text):
+            self.calls.append(text)
+            return TaskIntent(
+                intent="submit_task",
+                prompt=second_prompt,
+                project_hint=str(inbox_env.project_id),
+                session_hint=str(inbox_env.session_id),
+            )
+
+    interpreter = RecordingInterpreter()
+
+    async def unbound_second():
+        runner = _runner(
+            inbox_env,
+            task_intent_interpreter=interpreter,
+        )
+        token = runner.activate_connection(FakeHandle())
+        runner.submit_frame(
+            token,
+            _frame(
+                inbox_env,
+                msgid="m3-after-revoke",
+                content=second_prompt,
+            ),
+        )
+        return await asyncio.wait_for(runner.run_once(), timeout=10.0)
+
+    result = asyncio.run(unbound_second())
+    assert result.outcome == "completed"
+    assert interpreter.calls == [second_prompt]
+    assert _count(inbox_env.session_factory, Task) == 2
+    with inbox_env.session_factory() as db:
+        latest_link = db.scalar(
+            select(ChannelTaskLink).where(
+                ChannelTaskLink.origin_inbound_message_id
+                == result.inbound_id
+            )
+        )
+        latest_task = db.get(Task, latest_link.task_id)
+        conversation_messages = db.scalar(
+            select(func.count())
+            .select_from(ConversationMessage)
+            .where(
+                ConversationMessage.conversation_id == conversation_id
+            )
+        )
+        assert latest_task.project_id == inbox_env.project_id
+        assert latest_task.description == second_prompt
+        assert conversation_messages == 2
+
+
+def test_foreign_identity_binding_cannot_route_into_another_users_conversation(
+    inbox_env,
+):
+    conversation_id, _binding_id = _bind_conversation(inbox_env)
+    with inbox_env.session_factory() as db:
+        foreign_user = User(
+            username=f"foreign-reader-{uuid4().hex[:8]}",
+            display_name="Foreign",
+            status="active",
+        )
+        db.add(foreign_user)
+        db.flush()
+        foreign_identity = ChannelIdentity(
+            connector_id=inbox_env.connector_id,
+            platform_user_id="foreign-platform-user",
+            user_id=foreign_user.id,
+        )
+        db.add(foreign_identity)
+        db.flush()
+        db.add(
+            ConversationChannelBinding(
+                conversation_id=conversation_id,
+                connector_id=inbox_env.connector_id,
+                identity_id=foreign_identity.id,
+                external_conversation_id=None,
+                conversation_type="direct",
+                status="active",
+            )
+        )
+        db.commit()
+
+    async def scenario():
+        runner = _runner(inbox_env)
+        token = runner.activate_connection(FakeHandle())
+        runner.submit_frame(
+            token,
+            _frame(
+                inbox_env,
+                msgid="foreign-bound-attempt",
+                userid="foreign-platform-user",
+                content="Must not reach the conversation.",
+            ),
+        )
+        return await asyncio.wait_for(runner.run_once(), timeout=10.0)
+
+    result = asyncio.run(scenario())
+    assert result.outcome == "rejected"
+    assert result.result_code == "resource_unavailable"
+    assert _count(inbox_env.session_factory, Task) == 0
+    with inbox_env.session_factory() as db:
+        assert db.scalar(
+            select(func.count())
+            .select_from(ConversationMessage)
+            .where(
+                ConversationMessage.conversation_id == conversation_id
+            )
+        ) == 0
+
+
 def test_completed_natural_language_replay_skips_interpreter_and_task_creation(
     inbox_env,
     monkeypatch,
@@ -1923,3 +2355,400 @@ def test_transaction_failure_rolls_back_all_natural_language_records_and_recover
     assert _count(inbox_env.session_factory, Approval) == 1
     assert _count(inbox_env.session_factory, ChannelTaskLink) == 1
     assert _count(inbox_env.session_factory, ChannelOutboxMessage) == 1
+
+
+def test_conversation_management_commands_share_service_and_return_outbox(
+    inbox_env,
+):
+    interpreter = _CountingInterpreter()
+
+    async def scenario():
+        runner = _runner(
+            inbox_env,
+            task_intent_interpreter=interpreter,
+        )
+        token = runner.activate_connection(FakeHandle())
+        results = []
+        for index, message in enumerate(
+            (
+                "/new 文献检索",
+                "/new 超算计算",
+                "/list",
+                "/rename 超算计算研究",
+                "/switch 2",
+                "/current",
+                "/archive",
+                "/list",
+                "/restore 1",
+                "/current",
+                "/help",
+            )
+        ):
+            assert runner.submit_frame(
+                token,
+                _frame(
+                    inbox_env,
+                    msgid=f"management-command-{index}",
+                    content=message,
+                ),
+            ).accepted is True
+            results.append(
+                await asyncio.wait_for(
+                    runner.run_once(),
+                    timeout=10.0,
+                )
+            )
+        return results
+
+    results = asyncio.run(scenario())
+    assert all(result.outcome == "completed" for result in results)
+    assert interpreter.calls == []
+    assert _count(inbox_env.session_factory, Task) == 0
+    with inbox_env.session_factory() as db:
+        conversations = list(
+            db.scalars(
+                select(Conversation).where(
+                    Conversation.user_id == inbox_env.user_id
+                )
+            )
+        )
+        assert {item.title for item in conversations} == {
+            "文献检索",
+            "超算计算研究",
+        }
+        active_bindings = list(
+            db.scalars(
+                select(ConversationChannelBinding).where(
+                    ConversationChannelBinding.connector_id
+                    == inbox_env.connector_id,
+                    ConversationChannelBinding.identity_id
+                    == inbox_env.identity_id,
+                    ConversationChannelBinding.status == "active",
+                )
+            )
+        )
+        assert len(active_bindings) == 1
+        active_conversation = db.get(
+            Conversation,
+            active_bindings[0].conversation_id,
+        )
+        assert active_conversation.title == "文献检索"
+        outbox = list(
+            db.scalars(
+                select(ChannelOutboxMessage)
+                .where(
+                    ChannelOutboxMessage.message_kind
+                    == "inbound_conversation_management"
+                )
+                .order_by(ChannelOutboxMessage.created_at.asc())
+            )
+        )
+        assert len(outbox) == len(results)
+        messages = [item.payload_summary or "" for item in outbox]
+        assert any("已新建并切换到聊天" in item for item in messages)
+        assert any("聊天列表" in item for item in messages)
+        assert any("已切换到聊天：文献检索" in item for item in messages)
+        assert any("当前聊天：文献检索" in item for item in messages)
+        assert any("已归档聊天" in item for item in messages)
+        assert any("已恢复并切换到聊天" in item for item in messages)
+        assert any("可用聊天命令" in item for item in messages)
+
+
+def test_natural_language_conversation_management_precedes_task_creation(
+    inbox_env,
+):
+    interpreter = _CountingInterpreter()
+
+    async def scenario():
+        runner = _runner(
+            inbox_env,
+            task_intent_interpreter=interpreter,
+        )
+        token = runner.activate_connection(FakeHandle())
+        results = []
+        for index, message in enumerate(
+            (
+                "新建一个专门检索 arXiv 文献的聊天。",
+                "我想另外开一个聊天讨论 DMRG 计算。",
+                "回到刚才检索 arXiv 文献的聊天。",
+                "把当前聊天改名为蜂窝 t-J 模型研究。",
+                "切换到 DMRG 计算聊天。",
+                "归档当前聊天。",
+                "恢复之前归档的 DMRG 计算聊天。",
+                "帮我处理一下聊天设置。",
+            )
+        ):
+            assert runner.submit_frame(
+                token,
+                _frame(
+                    inbox_env,
+                    msgid=f"management-natural-{index}",
+                    content=message,
+                ),
+            ).accepted is True
+            results.append(
+                await asyncio.wait_for(
+                    runner.run_once(),
+                    timeout=10.0,
+                )
+            )
+        return results
+
+    results = asyncio.run(scenario())
+    assert all(result.outcome == "completed" for result in results)
+    assert results[-1].result_code == "conversation_clarification"
+    assert interpreter.calls == []
+    assert _count(inbox_env.session_factory, Task) == 0
+    with inbox_env.session_factory() as db:
+        conversations = list(
+            db.scalars(
+                select(Conversation).where(
+                    Conversation.user_id == inbox_env.user_id
+                )
+            )
+        )
+        assert {item.title for item in conversations} == {
+            "蜂窝 t-J 模型研究",
+            "DMRG 计算",
+        }
+        active = db.scalar(
+            select(ConversationChannelBinding).where(
+                ConversationChannelBinding.connector_id
+                == inbox_env.connector_id,
+                ConversationChannelBinding.identity_id
+                == inbox_env.identity_id,
+                ConversationChannelBinding.status == "active",
+            )
+        )
+        assert db.get(Conversation, active.conversation_id).title == (
+            "DMRG 计算"
+        )
+        assert db.scalar(
+            select(func.count())
+            .select_from(ConversationChannelBinding)
+            .where(
+                ConversationChannelBinding.connector_id
+                == inbox_env.connector_id,
+                ConversationChannelBinding.identity_id
+                == inbox_env.identity_id,
+                ConversationChannelBinding.status == "active",
+            )
+        ) == 1
+        clarification = db.scalar(
+            select(ChannelOutboxMessage).where(
+                ChannelOutboxMessage.source_inbound_message_id
+                == results[-1].inbound_id
+            )
+        )
+        assert clarification.message_kind == "inbound_conversation_management"
+        assert "请明确" in clarification.payload_summary
+
+
+def test_concurrent_conversation_switches_keep_one_active_binding(inbox_env):
+    created = []
+    with inbox_env.session_factory() as db:
+        user = db.get(User, inbox_env.user_id)
+        service = ConversationManagementService(db)
+        for title in ("目标一", "目标二", "当前"):
+            result = service.execute(
+                user,
+                connector_id=inbox_env.connector_id,
+                identity_id=inbox_env.identity_id,
+                intent=ConversationManagementIntent(
+                    action="new",
+                    title=title,
+                ),
+            )
+            created.append(result.conversation_id)
+
+    barrier = threading.Barrier(2)
+
+    def switch(target_id):
+        barrier.wait(timeout=5)
+        with inbox_env.session_factory() as db:
+            user = db.get(User, inbox_env.user_id)
+            try:
+                result = ConversationManagementService(db).execute(
+                    user,
+                    connector_id=inbox_env.connector_id,
+                    identity_id=inbox_env.identity_id,
+                    intent=ConversationManagementIntent(
+                        action="switch",
+                        selector=str(target_id),
+                    ),
+                )
+            except DomainError as exc:
+                return ("error", exc.status_code)
+            return ("ok", result.conversation_id)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(switch, created[:2]))
+
+    assert any(status == "ok" for status, _value in results)
+    assert all(
+        status == "ok" or (status == "error" and code == 409)
+        for status, code in results
+    )
+    assert _count(inbox_env.session_factory, Task) == 0
+    with inbox_env.session_factory() as db:
+        active = list(
+            db.scalars(
+                select(ConversationChannelBinding).where(
+                    ConversationChannelBinding.connector_id
+                    == inbox_env.connector_id,
+                    ConversationChannelBinding.identity_id
+                    == inbox_env.identity_id,
+                    ConversationChannelBinding.status == "active",
+                )
+            )
+        )
+        assert len(active) == 1
+        assert active[0].conversation_id in created[:2]
+
+
+def test_managed_identity_without_active_binding_prompts_instead_of_m3(
+    inbox_env,
+):
+    interpreter = _CountingInterpreter()
+
+    async def scenario():
+        runner = _runner(
+            inbox_env,
+            task_intent_interpreter=interpreter,
+        )
+        token = runner.activate_connection(FakeHandle())
+
+        async def send(message_id, content):
+            assert runner.submit_frame(
+                token,
+                _frame(
+                    inbox_env,
+                    msgid=message_id,
+                    content=content,
+                ),
+            ).accepted is True
+            return await asyncio.wait_for(
+                runner.run_once(),
+                timeout=10.0,
+            )
+
+        results = {}
+        results["new"] = await send("m47a-new", "/new 归档目标")
+        results["archive"] = await send("m47a-archive", "/archive")
+        results["no_active"] = await send(
+            "m47a-no-active",
+            "请分析一个普通问题。",
+        )
+        results["restore"] = await send(
+            "m47a-restore",
+            "恢复之前归档的归档目标聊天。",
+        )
+        results["restored_message"] = await send(
+            "m47a-restored-message",
+            "这是一条普通问题。",
+        )
+        with inbox_env.session_factory() as db:
+            link = db.scalar(
+                select(ChannelTaskLink).where(
+                    ChannelTaskLink.origin_inbound_message_id
+                    == results["restored_message"].inbound_id
+                )
+            )
+            user = db.get(User, inbox_env.user_id)
+            TaskService(db).cancel(user, link.task_id)
+        results["archive_again"] = await send(
+            "m47a-archive-again",
+            "/archive",
+        )
+        results["natural_new"] = await send(
+            "m47a-natural-new",
+            "新建一个专门讨论 DMRG 计算的聊天。",
+        )
+        results["new_message"] = await send(
+            "m47a-new-message",
+            "新聊天中的普通消息。",
+        )
+        return results
+
+    results = asyncio.run(scenario())
+    assert results["new"].result_code == "conversation_created"
+    assert results["archive"].result_code == "conversation_archived"
+    assert results["no_active"].outcome == "completed"
+    assert results["no_active"].result_code == "conversation_clarification"
+    assert results["restore"].result_code == "conversation_restored"
+    assert results["restored_message"].result_code == "task_created"
+    assert results["natural_new"].result_code == "conversation_created"
+    assert results["new_message"].result_code == "task_created"
+    assert interpreter.calls == []
+    assert _count(inbox_env.session_factory, Task) == 2
+    with inbox_env.session_factory() as db:
+        tasks = list(db.scalars(select(Task)))
+        assert {task.project_id for task in tasks} == {None}
+        no_active_link = db.scalar(
+            select(ChannelTaskLink.id).where(
+                ChannelTaskLink.origin_inbound_message_id
+                == results["no_active"].inbound_id
+            )
+        )
+        assert no_active_link is None
+        no_active_outbox = db.scalar(
+            select(ChannelOutboxMessage).where(
+                ChannelOutboxMessage.source_inbound_message_id
+                == results["no_active"].inbound_id
+            )
+        )
+        assert no_active_outbox.message_kind == "inbound_conversation_management"
+        assert no_active_outbox.payload_summary == (
+            NO_ACTIVE_CONVERSATION_MESSAGE
+        )
+        assert no_active_outbox.task_id is None
+        conversations = list(
+            db.scalars(
+                select(Conversation).where(
+                    Conversation.user_id == inbox_env.user_id
+                )
+            )
+        )
+        assert {item.title for item in conversations} == {
+            "归档目标",
+            "DMRG 计算",
+        }
+        active_binding = db.scalar(
+            select(ConversationChannelBinding).where(
+                ConversationChannelBinding.connector_id
+                == inbox_env.connector_id,
+                ConversationChannelBinding.identity_id
+                == inbox_env.identity_id,
+                ConversationChannelBinding.status == "active",
+            )
+        )
+        active_conversation = db.get(
+            Conversation,
+            active_binding.conversation_id,
+        )
+        assert active_conversation.title == "DMRG 计算"
+        for result_key, expected_title in (
+            ("restored_message", "归档目标"),
+            ("new_message", "DMRG 计算"),
+        ):
+            link = db.scalar(
+                select(ChannelTaskLink).where(
+                    ChannelTaskLink.origin_inbound_message_id
+                    == results[result_key].inbound_id
+                )
+            )
+            task = db.get(Task, link.task_id)
+            session = db.get(SessionRecord, task.session_id)
+            conversation = db.get(
+                Conversation,
+                session.conversation_id,
+            )
+            assert conversation.title == expected_title
+            assert db.scalar(
+                select(func.count())
+                .select_from(ConversationMessage)
+                .where(
+                    ConversationMessage.conversation_id
+                    == conversation.id
+                )
+            ) == 2

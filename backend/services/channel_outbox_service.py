@@ -13,6 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend.channels.task_intent import NATURAL_LANGUAGE_TASK_COMMAND
+from backend.security.redaction import redact_text
 from backend.services.db import transaction
 from backend.services.errors import DomainError
 from backend.storage.models import (
@@ -346,6 +347,51 @@ class ChannelOutboxService:
             source_inbound_message_id=inbound.id,
             source_task_event_id=None,
             task_id=task_id,
+            payload_summary=payload,
+        )
+        return self._insert_or_duplicate(outbox)
+
+    def enqueue_conversation_management_response(
+        self,
+        inbound_id: UUID,
+        text: str,
+        *,
+        message_type: str = "markdown",
+    ) -> OutboxEnqueueResult:
+        """Queue a bounded, redacted response to a chat-management request."""
+        self._require_caller_transaction()
+        inbound = self.db.scalar(
+            select(ChannelInboundMessage)
+            .where(ChannelInboundMessage.id == inbound_id)
+            .execution_options(populate_existing=True)
+        )
+        if inbound is None:
+            raise DomainError(404, "Channel inbound message not found")
+        message_type = self._validate_connector_message_type(
+            inbound.connector_id,
+            message_type,
+        )
+        if inbound.command_status != "completed":
+            raise DomainError(
+                409,
+                "Conversation management response requires completed inbound",
+            )
+        identity = self.db.get(ChannelIdentity, inbound.identity_id)
+        if identity is None or identity.connector_id != inbound.connector_id:
+            raise DomainError(409, "Inbound identity relationship is inconsistent")
+        payload = redact_text(text).strip()
+        if not payload:
+            raise DomainError(422, "Conversation management response is empty")
+        payload = payload[:4000]
+        outbox = ChannelOutboxMessage(
+            connector_id=inbound.connector_id,
+            identity_id=inbound.identity_id,
+            message_kind="inbound_conversation_management",
+            message_type=message_type,
+            dedupe_key=f"inbound-response:{inbound.id}",
+            source_inbound_message_id=inbound.id,
+            source_task_event_id=None,
+            task_id=None,
             payload_summary=payload,
         )
         return self._insert_or_duplicate(outbox)

@@ -22,6 +22,8 @@ from backend.storage.database import get_db
 from backend.storage.models import (
     Approval,
     AuthSession,
+    ChannelConnector,
+    ChannelIdentity,
     ConversationMessage,
     SessionRecord,
     Task,
@@ -223,6 +225,75 @@ def test_conversation_api_crud_and_message_flow(
         assert db.scalar(
             select(func.count()).select_from(ConversationMessage)
         ) == 2
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_conversation_api_channel_binding_lifecycle(
+    db,
+    user,
+    monkeypatch,
+):
+    connector = ChannelConnector(
+        channel_type="wecom",
+        enabled=True,
+        bot_id=f"api-bot-{uuid4().hex}",
+        secret_target=f"RemoteAgent/Channels/WeCom/{uuid4()}",
+    )
+    db.add(connector)
+    db.flush()
+    identity = ChannelIdentity(
+        connector_id=connector.id,
+        platform_user_id=f"api-platform-{uuid4().hex}",
+        user_id=user.id,
+    )
+    db.add(identity)
+    db.commit()
+    _install_api(db, monkeypatch, user.id)
+    try:
+        async def flow(client):
+            me = await client.get("/api/auth/me")
+            headers = {"X-CSRF-Token": me.json()["csrf_token"]}
+            conversation = await client.post(
+                "/api/conversations",
+                json={"title": "Bound API conversation"},
+                headers=headers,
+            )
+            conversation_id = conversation.json()["id"]
+            created = await client.post(
+                (
+                    f"/api/conversations/{conversation_id}"
+                    "/channel-bindings"
+                ),
+                json={
+                    "connector_id": str(connector.id),
+                    "identity_id": str(identity.id),
+                },
+                headers=headers,
+            )
+            assert created.status_code == 201
+            binding = created.json()
+            assert binding["status"] == "active"
+            assert binding["conversation_type"] == "direct"
+            assert binding["identity_id"] == str(identity.id)
+            listed = await client.get(
+                f"/api/conversations/{conversation_id}/channel-bindings"
+            )
+            assert listed.status_code == 200
+            assert [item["id"] for item in listed.json()] == [
+                binding["id"]
+            ]
+            revoked = await client.post(
+                (
+                    f"/api/conversations/{conversation_id}"
+                    f"/channel-bindings/{binding['id']}/revoke"
+                ),
+                headers=headers,
+            )
+            assert revoked.status_code == 200
+            assert revoked.json()["status"] == "archived"
+
+        _request(flow)
     finally:
         app.dependency_overrides.clear()
 

@@ -9,6 +9,8 @@ from sqlalchemy.orm import Session
 from backend.api.csrf import require_csrf
 from backend.api.dependencies import get_current_user
 from backend.schemas.conversation import (
+    ConversationChannelBindingCreate,
+    ConversationChannelBindingRead,
     ConversationCreate,
     ConversationMessageCreate,
     ConversationMessageRead,
@@ -17,6 +19,9 @@ from backend.schemas.conversation import (
 )
 from backend.services.conversation_message_service import (
     ConversationMessageService,
+)
+from backend.services.conversation_channel_binding_service import (
+    ConversationChannelBindingService,
 )
 from backend.services.conversation_service import ConversationService
 from backend.storage.database import get_db
@@ -77,6 +82,57 @@ def archive_conversation(
     user: User = Depends(get_current_user),
 ):
     return ConversationService(db).archive(user, conversation_id)
+
+
+@router.post(
+    "/{conversation_id}/channel-bindings",
+    response_model=ConversationChannelBindingRead,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_conversation_channel_binding(
+    conversation_id: UUID,
+    payload: ConversationChannelBindingCreate,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    return ConversationChannelBindingService(db).create(
+        user,
+        conversation_id,
+        connector_id=payload.connector_id,
+        identity_id=payload.identity_id,
+    )
+
+
+@router.get(
+    "/{conversation_id}/channel-bindings",
+    response_model=list[ConversationChannelBindingRead],
+)
+def list_conversation_channel_bindings(
+    conversation_id: UUID,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    return ConversationChannelBindingService(db).list(
+        user,
+        conversation_id,
+    )
+
+
+@router.post(
+    "/{conversation_id}/channel-bindings/{binding_id}/revoke",
+    response_model=ConversationChannelBindingRead,
+)
+def revoke_conversation_channel_binding(
+    conversation_id: UUID,
+    binding_id: UUID,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    return ConversationChannelBindingService(db).revoke(
+        user,
+        conversation_id,
+        binding_id,
+    )
 
 
 @router.get(
