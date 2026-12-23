@@ -242,6 +242,7 @@ def test_valid_frame_creates_inbox_task_approval_link_and_outbox(inbox_env):
         assert inbound.normalized_command["template_id"] == "inspect_project"
         assert task.user_id == inbox_env.user_id
         assert task.status == "pending_approval"
+        assert task.timeout_seconds == 60
         assert approval is not None
         assert link is not None and link.task_id == task.id
         assert outbox is not None
@@ -1237,7 +1238,7 @@ def test_natural_language_text_creates_task_through_existing_policy_and_approval
     assert task.agent_type == "codex"
     assert task.task_type == "agent_task"
     assert task.priority == 5
-    assert task.timeout_seconds == 60
+    assert task.timeout_seconds == 300
     assert task.status == "pending_approval"
     decision = parse_policy_decision(task.policy_decision_json)
     assert decision.risk is RiskLevel.HIGH
