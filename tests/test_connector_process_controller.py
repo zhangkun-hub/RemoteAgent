@@ -866,6 +866,7 @@ def test_connector_worker_environment_matches_parent_settings(monkeypatch):
     monkeypatch.setenv("SYSTEMROOT", "C:/Windows")
     monkeypatch.setenv("TEMP", "C:/Temp")
     monkeypatch.setenv("OPENAI_API_KEY", "fake-provider-secret")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "fake-deepseek-secret")
     monkeypatch.setenv("WECOM_SECRET", "fake-wecom-secret")
     monkeypatch.setenv("REMOTE_AGENT_API_TOKEN", "fake-other-secret")
     monkeypatch.setenv(
@@ -879,6 +880,12 @@ def test_connector_worker_environment_matches_parent_settings(monkeypatch):
         app_env="production",
         worker_adapter="mock",
         codex_sandbox="workspace-write",
+        codex_deepseek_model="deepseek-flash",
+        codex_proxy_url="http://127.0.0.1:7897",
+        codex_no_proxy="localhost,api.deepseek.com",
+        deepseek_task_intent_enabled=True,
+        deepseek_task_intent_timeout_seconds=12.5,
+        deepseek_task_intent_max_output_tokens=768,
     )
     environment = connector_worker_environment(settings)
 
@@ -888,7 +895,32 @@ def test_connector_worker_environment_matches_parent_settings(monkeypatch):
     assert environment["REMOTE_AGENT_APP_ENV"] == "production"
     assert environment["REMOTE_AGENT_WORKER_ADAPTER"] == "mock"
     assert environment["REMOTE_AGENT_CODEX_SANDBOX"] == "workspace-write"
+    assert environment["REMOTE_AGENT_CODEX_DEEPSEEK_MODEL"] == "deepseek-flash"
+    assert (
+        environment["REMOTE_AGENT_CODEX_PROXY_URL"]
+        == "http://127.0.0.1:7897"
+    )
+    assert (
+        environment["REMOTE_AGENT_CODEX_NO_PROXY"]
+        == "localhost,api.deepseek.com"
+    )
+    assert (
+        environment["REMOTE_AGENT_DEEPSEEK_TASK_INTENT_ENABLED"] == "true"
+    )
+    assert (
+        environment[
+            "REMOTE_AGENT_DEEPSEEK_TASK_INTENT_TIMEOUT_SECONDS"
+        ]
+        == "12.5"
+    )
+    assert (
+        environment[
+            "REMOTE_AGENT_DEEPSEEK_TASK_INTENT_MAX_OUTPUT_TOKENS"
+        ]
+        == "768"
+    )
     for forbidden in (
+        "DEEPSEEK_API_KEY",
         "OPENAI_API_KEY",
         "WECOM_SECRET",
         "REMOTE_AGENT_API_TOKEN",
@@ -901,6 +933,12 @@ def test_connector_worker_environment_matches_parent_settings(monkeypatch):
         "REMOTE_AGENT_APP_ENV",
         "REMOTE_AGENT_WORKER_ADAPTER",
         "REMOTE_AGENT_CODEX_SANDBOX",
+        "REMOTE_AGENT_CODEX_DEEPSEEK_MODEL",
+        "REMOTE_AGENT_CODEX_PROXY_URL",
+        "REMOTE_AGENT_CODEX_NO_PROXY",
+        "REMOTE_AGENT_DEEPSEEK_TASK_INTENT_ENABLED",
+        "REMOTE_AGENT_DEEPSEEK_TASK_INTENT_TIMEOUT_SECONDS",
+        "REMOTE_AGENT_DEEPSEEK_TASK_INTENT_MAX_OUTPUT_TOKENS",
     ):
         monkeypatch.setenv(key, environment[key])
     child_settings = Settings(_env_file=None)
@@ -908,6 +946,66 @@ def test_connector_worker_environment_matches_parent_settings(monkeypatch):
     assert child_settings.app_env == settings.app_env
     assert child_settings.worker_adapter == settings.worker_adapter
     assert child_settings.codex_sandbox == settings.codex_sandbox
+    assert child_settings.codex_deepseek_model == settings.codex_deepseek_model
+    assert child_settings.codex_proxy_url == settings.codex_proxy_url
+    assert child_settings.codex_no_proxy == settings.codex_no_proxy
+    assert (
+        child_settings.deepseek_task_intent_enabled
+        is settings.deepseek_task_intent_enabled
+    )
+    assert (
+        child_settings.deepseek_task_intent_timeout_seconds
+        == settings.deepseek_task_intent_timeout_seconds
+    )
+    assert (
+        child_settings.deepseek_task_intent_max_output_tokens
+        == settings.deepseek_task_intent_max_output_tokens
+    )
+
+
+def test_connector_worker_environment_omits_unset_proxy_and_preserves_defaults():
+    database_path = Path.cwd() / "data" / "contract test.sqlite"
+    settings = Settings(
+        _env_file=None,
+        database_url=f"sqlite:///{database_path.as_posix()}",
+    )
+    environment = connector_worker_environment(settings)
+
+    assert environment["REMOTE_AGENT_DEEPSEEK_TASK_INTENT_ENABLED"] == "false"
+    assert (
+        environment[
+            "REMOTE_AGENT_DEEPSEEK_TASK_INTENT_TIMEOUT_SECONDS"
+        ]
+        == "15.0"
+    )
+    assert (
+        environment[
+            "REMOTE_AGENT_DEEPSEEK_TASK_INTENT_MAX_OUTPUT_TOKENS"
+        ]
+        == "1024"
+    )
+    assert "REMOTE_AGENT_CODEX_PROXY_URL" not in environment
+    assert (
+        environment["REMOTE_AGENT_CODEX_NO_PROXY"]
+        == "127.0.0.1,localhost,::1"
+    )
+    assert "DEEPSEEK_API_KEY" not in environment
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"deepseek_task_intent_timeout_seconds": True},
+        {"deepseek_task_intent_timeout_seconds": 0},
+        {"deepseek_task_intent_timeout_seconds": 61},
+        {"deepseek_task_intent_max_output_tokens": True},
+        {"deepseek_task_intent_max_output_tokens": 127},
+        {"deepseek_task_intent_max_output_tokens": 2049},
+    ],
+)
+def test_deepseek_task_intent_settings_are_bounded(overrides):
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, **overrides)
 
 
 @pytest.mark.parametrize(

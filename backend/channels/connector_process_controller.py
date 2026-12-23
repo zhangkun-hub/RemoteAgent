@@ -344,8 +344,37 @@ def connector_worker_environment(settings: Settings) -> dict[str, str]:
                 "REMOTE_AGENT_CODEX_SANDBOX",
                 settings.codex_sandbox,
             ),
+            "REMOTE_AGENT_DEEPSEEK_TASK_INTENT_ENABLED": (
+                "true" if settings.deepseek_task_intent_enabled else "false"
+            ),
+            "REMOTE_AGENT_DEEPSEEK_TASK_INTENT_TIMEOUT_SECONDS": str(
+                settings.deepseek_task_intent_timeout_seconds
+            ),
+            "REMOTE_AGENT_DEEPSEEK_TASK_INTENT_MAX_OUTPUT_TOKENS": str(
+                settings.deepseek_task_intent_max_output_tokens
+            ),
+            "REMOTE_AGENT_CODEX_DEEPSEEK_MODEL": (
+                _validated_environment_value(
+                    "REMOTE_AGENT_CODEX_DEEPSEEK_MODEL",
+                    settings.codex_deepseek_model,
+                )
+            ),
+            "REMOTE_AGENT_CODEX_NO_PROXY": _validated_environment_value(
+                "REMOTE_AGENT_CODEX_NO_PROXY",
+                settings.codex_no_proxy,
+            ),
         }
     )
+    if (
+        isinstance(settings.codex_proxy_url, str)
+        and settings.codex_proxy_url.strip()
+    ):
+        environment["REMOTE_AGENT_CODEX_PROXY_URL"] = (
+            _validated_environment_value(
+                "REMOTE_AGENT_CODEX_PROXY_URL",
+                settings.codex_proxy_url,
+            )
+        )
     return environment
 
 

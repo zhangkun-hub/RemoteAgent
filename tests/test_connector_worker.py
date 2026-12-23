@@ -29,6 +29,7 @@ from backend.channels.connector_worker import (
     _runtime_failure_code,
     build_connector_runtime,
 )
+from backend.channels.deepseek_task_intent import DeepSeekTaskIntentInterpreter
 from backend.channels.inbound_staging import InboundStagingQueue
 from backend.channels.main import (
     build_argument_parser,
@@ -897,6 +898,7 @@ def test_runtime_builder_injects_fake_sdk_and_credentials_without_reading_secret
         sdk_loader=sdk_loader,
     )
     assert store.get_calls == 0
+    assert runtime._inbox_runner._task_intent_interpreter is None
 
     callbacks = GenerationCallbacks(
         generation=1,
@@ -941,6 +943,46 @@ def test_runtime_builder_injects_fake_sdk_and_credentials_without_reading_secret
     )
     runner = runtime._outbox_runner_builder(1, handle, Sender())
     assert isinstance(runner, OutboxRunner)
+    engine.dispose()
+
+
+def test_runtime_builder_injects_deepseek_interpreter_without_reading_secret():
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    connector_id = uuid4()
+    with factory() as db:
+        db.add(
+            ChannelConnector(
+                id=connector_id,
+                channel_type="wecom",
+                enabled=True,
+                bot_id="connector-worker-bot",
+                secret_target=get_channel_secret_target(connector_id),
+            )
+        )
+        db.commit()
+
+    store = TrackingCredentialStore()
+    runtime = build_connector_runtime(
+        connector_id,
+        worker_generation=uuid4(),
+        session_factory=factory,
+        settings=Settings(
+            deepseek_task_intent_enabled=True,
+            deepseek_task_intent_timeout_seconds=12.5,
+            deepseek_task_intent_max_output_tokens=768,
+            codex_deepseek_model="deepseek-flash",
+            codex_proxy_url="http://127.0.0.1:7897",
+            codex_no_proxy="localhost,api.deepseek.com",
+        ),
+        credential_store=store,
+        sdk_loader=lambda: (object, object),
+    )
+
+    interpreter = runtime._inbox_runner._task_intent_interpreter
+    assert isinstance(interpreter, DeepSeekTaskIntentInterpreter)
+    assert store.get_calls == 0
     engine.dispose()
 
 

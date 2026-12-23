@@ -75,16 +75,29 @@ class Settings(BaseSettings):
     codex_deepseek_model_catalog: str = "D:/RemoteAgent/config/codex/deepseek_models.json"
     codex_proxy_url: str | None = None
     codex_no_proxy: str = "127.0.0.1,localhost,::1"
+    deepseek_task_intent_enabled: bool = False
+    deepseek_task_intent_timeout_seconds: float = Field(
+        default=15.0,
+        gt=0,
+        le=60,
+    )
+    deepseek_task_intent_max_output_tokens: int = Field(
+        default=1024,
+        ge=128,
+        le=2048,
+    )
 
     @field_validator(
         "connector_runtime_poll_interval_seconds",
+        "deepseek_task_intent_timeout_seconds",
+        "deepseek_task_intent_max_output_tokens",
         mode="before",
     )
     @classmethod
-    def _reject_bool_connector_poll_interval(cls, value):
+    def _reject_bool_numeric_setting(cls, value):
         if isinstance(value, bool):
             raise ValueError(
-                "connector_runtime_poll_interval_seconds must be a number"
+                "numeric settings must not be booleans"
             )
         return value
 
