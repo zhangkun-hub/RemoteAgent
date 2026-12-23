@@ -9,7 +9,8 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import JSON, select, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import selectinload, sessionmaker
 
 from backend.adapters.base import AdapterResult, TaskCancelled, TaskInput, TaskTimedOut
@@ -38,6 +39,10 @@ from backend.security.redaction import (
     secret_values_from_env,
 )
 from backend.services.session_service import SessionService
+from backend.services.conversation_context_builder import (
+    ConversationContext,
+    ConversationContextBuilder,
+)
 from backend.services.conversation_workspace_service import (
     ConversationWorkspaceService,
 )
@@ -48,12 +53,14 @@ from backend.services.workspace_directory_guard import (
 )
 from backend.settings import Settings
 from backend.storage.models import AgentSession, Task, User
+from backend.storage.models.base import utc_now
 
 logger = logging.getLogger(__name__)
 
 # Upper bound (in Unicode characters) for the in-memory final answer handed to a
 # validator.  Longer answers are truncated and flagged, never silently dropped.
 FINAL_ANSWER_CHAR_LIMIT = 100_000
+_CURRENT_REQUEST_SEPARATOR = "\n\n[CURRENT REQUEST]\n"
 
 
 class CodexAdapter:
@@ -96,6 +103,7 @@ class CodexAdapter:
         paths.verify_version()
 
         workspace_lease = None
+        conversation_context: ConversationContext | None = None
         try:
             (
                 working_directory,
@@ -104,12 +112,26 @@ class CodexAdapter:
                 session_id,
                 user_id,
                 workspace_lease,
-            ) = self._prepare_agent_session(task.id)
+            ) = self._prepare_agent_session(
+                task.id,
+                provider_name=spec.name,
+            )
+            resume_id = native_session_id
+            execution_input = task.description
+            if spec.stateless_responses:
+                resume_id = None
+                conversation_context = self._load_conversation_context(
+                    task.id
+                )
+                execution_input = self._execution_input(
+                    task.description,
+                    conversation_context,
+                )
             argv = build_argv(
                 paths,
                 cwd=working_directory,
                 sandbox=self.sandbox,
-                resume_id=native_session_id,
+                resume_id=resume_id,
                 model=spec.model,
                 skip_git_repo_check=self.settings.codex_skip_git_repo_check,
             )
@@ -133,6 +155,14 @@ class CodexAdapter:
                     else None,
                 )
 
+            safe_emit(
+                "task.context",
+                None,
+                self._context_audit_metadata(
+                    spec=spec,
+                    context=conversation_context,
+                ),
+            )
             safe_emit(
                 "task.progress",
                 "Starting Codex CLI",
@@ -166,7 +196,10 @@ class CodexAdapter:
             if workspace_lease is not None:
                 workspace_lease.close()
 
-        if not self._deliver_prompt(process_supervisor, task.description.encode("utf-8")):
+        if not self._deliver_prompt(
+            process_supervisor,
+            execution_input.encode("utf-8"),
+        ):
             process_supervisor.terminate(managed)
             return AdapterResult(
                 False,
@@ -305,6 +338,107 @@ class CodexAdapter:
             final_answer_truncated=final_answer_truncated,
         )
 
+    def _load_conversation_context(
+        self,
+        task_id: UUID,
+    ) -> ConversationContext:
+        try:
+            with self.session_factory() as db:
+                return ConversationContextBuilder(
+                    db,
+                    self.settings,
+                ).build_for_task(task_id)
+        except DomainError as exc:
+            raise CodexCliError(
+                "Conversation context is unavailable"
+            ) from exc
+
+    @staticmethod
+    def _execution_input(
+        current_request: str,
+        context: ConversationContext,
+    ) -> str:
+        if not context.has_history:
+            return current_request
+        return (
+            f"{context.history_text}"
+            f"{_CURRENT_REQUEST_SEPARATOR}"
+            f"{current_request}"
+        )
+
+    @staticmethod
+    def _context_audit_metadata(
+        *,
+        spec,
+        context: ConversationContext | None,
+    ) -> dict[str, Any]:
+        """Describe the final execution_input preparation.
+
+        ``history_injected`` and ``context_injected`` mean that history was
+        included in the final execution_input. They do not prove that the
+        Supervisor process started or that stdin delivery completed.
+        """
+        stateless = bool(spec.stateless_responses)
+        metadata: dict[str, Any] = {
+            "provider": spec.name,
+            "provider_mode": "stateless" if stateless else "stateful",
+            "history_loaded": bool(
+                stateless and context is not None
+            ),
+            "history_injected": bool(
+                stateless
+                and context is not None
+                and context.has_history
+            ),
+            "context_injected": bool(
+                stateless
+                and context is not None
+                and context.has_history
+            ),
+            "has_history": (
+                context.has_history
+                if stateless and context is not None
+                else None
+            ),
+            "included_round_count": (
+                context.included_round_count
+                if stateless and context is not None
+                else 0
+            ),
+            "included_message_count": (
+                context.included_message_count
+                if stateless and context is not None
+                else 0
+            ),
+            "first_sequence": (
+                context.first_sequence
+                if stateless and context is not None
+                else None
+            ),
+            "last_sequence": (
+                context.last_sequence
+                if stateless and context is not None
+                else None
+            ),
+            "history_char_count": (
+                context.history_char_count
+                if stateless and context is not None
+                else 0
+            ),
+            "truncated": bool(
+                stateless
+                and context is not None
+                and context.truncated
+            ),
+        }
+        if (
+            stateless
+            and context is not None
+            and context.conversation_id is not None
+        ):
+            metadata["conversation_id"] = str(context.conversation_id)
+        return metadata
+
     def _deliver_prompt(self, supervisor, prompt: bytes) -> bool:
         chunk_size = 64 * 1024
         deadline = time.monotonic() + self.settings.supervisor_stdin_flush_timeout
@@ -398,6 +532,8 @@ class CodexAdapter:
     def _prepare_agent_session(
         self,
         task_id: UUID,
+        *,
+        provider_name: str,
     ) -> tuple[
         str,
         UUID | None,
@@ -475,6 +611,7 @@ class CodexAdapter:
                         agent_type="codex",
                         working_directory=working_directory,
                         native_session_id=None,
+                        metadata_json={"provider": provider_name},
                     )
                     db.commit()
                     return (
@@ -484,6 +621,65 @@ class CodexAdapter:
                         task.session_id,
                         task.user.id,
                         workspace_lease,
+                    )
+                metadata = agent.metadata_json
+                if metadata is not None and not isinstance(metadata, dict):
+                    raise CodexCliError(
+                        "AgentSession metadata is invalid"
+                    )
+                metadata = dict(metadata or {})
+                stored_provider = metadata.get("provider")
+                if stored_provider is None:
+                    session_id = task.session_id
+                    user_id = task.user.id
+                    agent_id = agent.id
+                    claimed_metadata = (
+                        self._claim_agent_session_provider(
+                            db,
+                            agent_session_id=agent_id,
+                            observed_metadata=agent.metadata_json,
+                            observed_updated_at=agent.updated_at,
+                            provider_name=provider_name,
+                        )
+                    )
+                    if claimed_metadata.get("provider") != provider_name:
+                        raise CodexCliError(
+                            "AgentSession provider claim could not be confirmed"
+                        )
+                    latest = db.scalar(
+                        select(AgentSession)
+                        .where(AgentSession.id == agent_id)
+                        .execution_options(populate_existing=True)
+                    )
+                    if latest is None:
+                        raise CodexCliError(
+                            "AgentSession disappeared after provider claim"
+                        )
+                    latest_metadata = latest.metadata_json
+                    if (
+                        not isinstance(latest_metadata, dict)
+                        or latest_metadata.get("provider") != provider_name
+                    ):
+                        raise CodexCliError(
+                            "AgentSession provider claim could not be confirmed"
+                        )
+                    native = (
+                        latest.native_session_id
+                        if latest.status == "active"
+                        else None
+                    )
+                    return (
+                        working_directory,
+                        native,
+                        agent_id,
+                        session_id,
+                        user_id,
+                        workspace_lease,
+                    )
+                elif stored_provider != provider_name:
+                    raise CodexCliError(
+                        "AgentSession belongs to a different provider; "
+                        "create a new Session"
                     )
                 native = agent.native_session_id if agent.status == "active" else None
                 return (
@@ -498,3 +694,76 @@ class CodexAdapter:
                 if workspace_lease is not None:
                     workspace_lease.close()
                 raise
+
+    @staticmethod
+    def _claim_agent_session_provider(
+        db,
+        *,
+        agent_session_id: UUID,
+        observed_metadata: dict[str, Any] | None,
+        observed_updated_at,
+        provider_name: str,
+    ) -> dict[str, Any]:
+        """Claim an unmarked AgentSession with a compare-and-swap update."""
+        metadata = dict(observed_metadata or {})
+        metadata["provider"] = provider_name
+        if observed_metadata is None:
+            # SQLAlchemy JSON stores Python None as JSON "null" by default,
+            # while legacy rows may contain a real SQL NULL.
+            metadata_condition = (
+                AgentSession.metadata_json.is_(None)
+                | (AgentSession.metadata_json == JSON.NULL)
+            )
+        else:
+            metadata_condition = (
+                AgentSession.metadata_json == observed_metadata
+            )
+        # End the preceding read transaction so the conditional UPDATE is the
+        # first SQLite statement in the new transaction. This avoids SQLite
+        # read-to-write upgrade deadlocks between concurrent claimers.
+        db.rollback()
+        try:
+            claimed = db.execute(
+                update(AgentSession)
+                .where(
+                    AgentSession.id == agent_session_id,
+                    AgentSession.updated_at == observed_updated_at,
+                    metadata_condition,
+                )
+                .values(
+                    metadata_json=metadata,
+                    updated_at=utc_now(),
+                )
+                .execution_options(synchronize_session=False)
+            )
+        except OperationalError as exc:
+            db.rollback()
+            raise CodexCliError(
+                "AgentSession provider claim conflicted; retry"
+            ) from exc
+        if claimed.rowcount == 1:
+            db.commit()
+            return metadata
+
+        db.rollback()
+        latest = db.scalar(
+            select(AgentSession)
+            .where(AgentSession.id == agent_session_id)
+            .execution_options(populate_existing=True)
+        )
+        if latest is None:
+            raise CodexCliError(
+                "AgentSession disappeared during provider claim"
+            )
+        latest_metadata = latest.metadata_json
+        if not isinstance(latest_metadata, dict):
+            raise CodexCliError(
+                "AgentSession provider claim could not be confirmed"
+            )
+        latest_provider = latest_metadata.get("provider")
+        if latest_provider != provider_name:
+            raise CodexCliError(
+                "AgentSession belongs to a different provider; "
+                "create a new Session"
+            )
+        return latest_metadata

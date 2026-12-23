@@ -1127,6 +1127,22 @@ Provider 维度，前提是：
 
 这一项列为 P1，不作为 M4 P0 的阻断条件。
 
+历史兼容限制：旧 `AgentSession` 没有 `metadata.provider` 标记时，现有记录
+无法证明其 `native_session_id` 最初由哪个 Provider 创建。首次执行会按当前
+Provider 认领该记录，这是历史数据缺少来源元信息导致的兼容限制，不表示已经
+验证旧 native session ID 的真实来源。由 `CodexAdapter` 自动为执行创建的
+`AgentSession` 会持久化 `metadata.provider`；后续 Provider 不一致时拒绝复用。
+通过公开 API 手动创建的 `AgentSession` 若没有 Provider 标记，仍遵循 Legacy
+首次认领规则。
+
+`task.context` 审计字段语义：
+
+- `history_loaded`：是否调用 `ConversationContextBuilder` 并成功取得结果；
+- `history_injected` / `context_injected`：历史是否已纳入最终
+  `execution_input`，不表示 Supervisor 已启动或 stdin 已确认交付；
+- `has_history`：仅在 `history_loaded=true` 时提供布尔值；未读取历史时为
+  `null`。
+
 ---
 
 ## 9. ConversationChannelBinding 设计

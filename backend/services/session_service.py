@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import select, update
@@ -194,7 +195,16 @@ class SessionService:
         self.db.flush()
         return item
 
-    def create_agent_session(self, user: User, session_id: UUID, *, agent_type: str, working_directory: str, native_session_id: str | None) -> AgentSession:
+    def create_agent_session(
+        self,
+        user: User,
+        session_id: UUID,
+        *,
+        agent_type: str,
+        working_directory: str,
+        native_session_id: str | None,
+        metadata_json: dict[str, Any] | None = None,
+    ) -> AgentSession:
         if agent_type not in AGENT_TYPES:
             raise DomainError(422, "Unsupported agent_type")
         session = self.get(user, session_id)
@@ -236,6 +246,7 @@ class SessionService:
                 native_session_id=native_session_id,
                 working_directory=str(expected),
                 status="active",
+                metadata_json=metadata_json,
             )
             try:
                 with transaction(self.db):
@@ -261,7 +272,14 @@ class SessionService:
             in_project = False
         if not workdir.is_dir() or not in_project:
             raise DomainError(403, "Working directory must be inside the project")
-        record = AgentSession(session_id=session.id, agent_type=agent_type, native_session_id=native_session_id, working_directory=str(workdir), status="active")
+        record = AgentSession(
+            session_id=session.id,
+            agent_type=agent_type,
+            native_session_id=native_session_id,
+            working_directory=str(workdir),
+            status="active",
+            metadata_json=metadata_json,
+        )
         try:
             with transaction(self.db):
                 self.db.add(record)

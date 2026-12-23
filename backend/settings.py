@@ -2,7 +2,7 @@
 
 from functools import lru_cache
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -27,6 +27,16 @@ class Settings(BaseSettings):
     allowed_project_roots: list[str] = Field(default_factory=list)
     managed_projects_root: str = "D:/RemoteAgent/projects"
     conversation_workspace_root: str = "D:/RemoteAgentData/Workspace"
+    conversation_history_max_chars: int = Field(
+        default=32_000,
+        ge=512,
+        le=1_000_000,
+    )
+    conversation_history_max_message_chars: int = Field(
+        default=8_000,
+        ge=256,
+        le=100_000,
+    )
     connector_runtime_enabled: bool = False
     connector_runtime_poll_interval_seconds: float = Field(
         default=1.0,
@@ -90,6 +100,8 @@ class Settings(BaseSettings):
 
     @field_validator(
         "connector_runtime_poll_interval_seconds",
+        "conversation_history_max_chars",
+        "conversation_history_max_message_chars",
         "deepseek_task_intent_timeout_seconds",
         "deepseek_task_intent_max_output_tokens",
         mode="before",
@@ -101,6 +113,18 @@ class Settings(BaseSettings):
                 "numeric settings must not be booleans"
             )
         return value
+
+    @model_validator(mode="after")
+    def _validate_conversation_history_budget(self):
+        if (
+            self.conversation_history_max_message_chars
+            > self.conversation_history_max_chars
+        ):
+            raise ValueError(
+                "conversation history message budget cannot exceed "
+                "the total history budget"
+            )
+        return self
 
     model_config = SettingsConfigDict(
         env_prefix="REMOTE_AGENT_",
