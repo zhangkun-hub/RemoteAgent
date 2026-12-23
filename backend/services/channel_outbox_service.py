@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Literal
@@ -12,6 +12,7 @@ from sqlalchemy import and_, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from backend.channels.task_intent import NATURAL_LANGUAGE_TASK_COMMAND
 from backend.services.db import transaction
 from backend.services.errors import DomainError
 from backend.storage.models import (
@@ -62,14 +63,25 @@ PERMANENT_OUTBOX_ERROR_CODES = frozenset(
     }
 )
 
-_INBOUND_FAILURE_MESSAGES = {
+INBOUND_FAILURE_MESSAGES = {
     "invalid_command": "无法处理该命令。",
     "unknown_template": "无法识别该任务模板。",
     "resource_unavailable": "无法创建任务：指定的项目或会话不可用。",
     "invalid_task_command": "无法创建任务：任务参数无效。",
     "task_conflict_or_policy": "无法创建任务：当前任务策略或状态不允许创建。",
     "task_failed": "无法创建任务。",
+    "inbound_unauthorized": "当前企业微信身份或绑定用户不可用，无法创建任务。",
+    "task_intent_timeout": "自然语言任务解析超时，未创建任务，请稍后重试。",
+    "task_intent_unavailable": "自然语言任务解析暂不可用，未创建任务。",
+    "invalid_task_intent": "无法识别该任务提交内容，请说明要执行的任务和已登记 Project。",
+    "project_not_found": "未找到可用的已登记 Project，请提供准确的 Project 名称或完整路径。",
+    "project_ambiguous": "匹配到多个 Project，请提供更明确的 Project 名称或完整路径。",
+    "session_not_found": "未找到该项目下可用的 active Session，请先通过 Mobile Web 创建 Session，或明确提供已有 Session。",
+    "session_ambiguous": "当前 Project 存在多个 active Session，请明确选择要使用的 Session。",
+    "session_project_mismatch": "指定的 Session 不属于该 Project，请重新选择 Session。",
+    "task_target_unavailable": "指定的 Project 或 Session 不可用，请检查后重试。",
 }
+_INBOUND_FAILURE_MESSAGES = INBOUND_FAILURE_MESSAGES
 
 _TASK_EVENT_MESSAGES = {
     "task.started": "任务已开始运行。Task ID: {task_id}",
@@ -287,7 +299,21 @@ class ChannelOutboxService:
                 or task.user_id != identity.user_id
             ):
                 raise DomainError(409, "Inbound task response relationship is inconsistent")
-            if task.status == "pending_approval":
+            normalized_command = inbound.normalized_command
+            is_natural_language = (
+                isinstance(normalized_command, Mapping)
+                and normalized_command.get("name")
+                == NATURAL_LANGUAGE_TASK_COMMAND
+            )
+            if is_natural_language:
+                if task.status not in {"pending_approval", "queued"}:
+                    raise DomainError(
+                        409,
+                        "Task status is not valid for a creation response",
+                    )
+                message_kind = "inbound_natural_language_task_created"
+                payload = None
+            elif task.status == "pending_approval":
                 message_kind = "inbound_task_created"
                 payload = (
                     f"任务已创建（Task ID: {task.id}），"
@@ -306,7 +332,7 @@ class ChannelOutboxService:
                 if inbound.command_status == "rejected"
                 else "inbound_command_failed"
             )
-            payload = _INBOUND_FAILURE_MESSAGES.get(
+            payload = INBOUND_FAILURE_MESSAGES.get(
                 inbound.result_code,
                 "无法处理该命令。",
             )

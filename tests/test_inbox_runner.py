@@ -14,9 +14,19 @@ from sqlalchemy.orm import sessionmaker
 
 from backend.channels.connector import ConnectorRuntime, ConnectorState
 from backend.channels.inbox_runner import InboxRunner
+from backend.channels.task_intent import (
+    FakeTaskIntentInterpreter,
+    TaskIntent,
+    TaskIntentErrorCode,
+)
 from backend.channels.wecom_client import WeComClientHandle
+from backend.security.policy_engine import ApprovalScope, RiskLevel
+from backend.security.policy_runtime import parse_policy_decision
 from backend.services.channel_inbox_service import ChannelInboxService
-from backend.services.channel_outbox_service import ChannelOutboxService
+from backend.services.channel_outbox_service import (
+    INBOUND_FAILURE_MESSAGES,
+    ChannelOutboxService,
+)
 from backend.services.errors import DomainError
 from backend.services.task_service import TaskService
 from backend.settings import Settings
@@ -31,6 +41,7 @@ from backend.storage.models import (
     Project,
     SessionRecord,
     Task,
+    TaskEvent,
     User,
 )
 
@@ -181,6 +192,7 @@ def _runner(
     queue_capacity=100,
     event_sink=None,
     recovery_clock=None,
+    task_intent_interpreter=None,
 ):
     return InboxRunner(
         session_factory or env.session_factory,
@@ -190,6 +202,7 @@ def _runner(
         queue_capacity=queue_capacity,
         event_sink=event_sink,
         recovery_clock=recovery_clock,
+        task_intent_interpreter=task_intent_interpreter,
     )
 
 
@@ -243,7 +256,7 @@ def test_invalid_command_is_rejected_before_queue_and_database(inbox_env):
         token = runner.activate_connection(FakeHandle())
         submitted = runner.submit_frame(
             token,
-            _frame(inbox_env, content=MARKER),
+            _frame(inbox_env, content=f"/unknown {MARKER}"),
         )
         assert submitted.accepted is False
         assert submitted.code == "invalid_command"
@@ -1149,3 +1162,763 @@ def test_two_sessions_are_created_and_closed_in_worker_thread(inbox_env):
     assert all(thread_id != main_thread for thread_id in tracking.threads)
     assert len({event[1] for event in tracking.events[:2]}) == 1
     assert len({event[1] for event in tracking.events[2:]}) == 1
+
+
+def test_natural_language_text_creates_task_through_existing_policy_and_approval(
+    inbox_env,
+):
+    prompt = "Inspect the runner project for potential problems."
+    interpreter = FakeTaskIntentInterpreter(
+        {
+            prompt: TaskIntent(
+                intent="submit_task",
+                prompt=prompt,
+                project_hint=str(inbox_env.project_id),
+                session_hint=str(inbox_env.session_id),
+            )
+        }
+    )
+
+    async def scenario():
+        runner = _runner(
+            inbox_env,
+            task_intent_interpreter=interpreter,
+        )
+        token = runner.activate_connection(FakeHandle())
+        submitted = runner.submit_frame(
+            token,
+            _frame(
+                inbox_env,
+                msgid="natural-language-success",
+                content=prompt,
+            ),
+        )
+        assert submitted.accepted is True
+        return await asyncio.wait_for(runner.run_once(), timeout=1.0)
+
+    result = asyncio.run(scenario())
+    assert result.outcome == "completed"
+    assert result.result_code == "task_created"
+    with inbox_env.session_factory() as db:
+        inbound = db.get(ChannelInboundMessage, result.inbound_id)
+        link = db.scalar(
+            select(ChannelTaskLink).where(
+                ChannelTaskLink.origin_inbound_message_id == inbound.id
+            )
+        )
+        assert link is not None
+        task = db.get(Task, link.task_id)
+        approval = db.scalar(
+            select(Approval).where(Approval.task_id == task.id)
+        )
+        outbox = db.scalar(
+            select(ChannelOutboxMessage).where(
+                ChannelOutboxMessage.source_inbound_message_id == inbound.id
+            )
+        )
+        events = list(
+            db.scalars(
+                select(TaskEvent)
+                .where(TaskEvent.task_id == task.id)
+                .order_by(TaskEvent.sequence)
+            )
+        )
+
+    assert inbound.normalized_command == {
+        "name": "natural_language_task",
+        "version": 1,
+        "text": prompt,
+    }
+    assert inbound.command_status == "completed"
+    assert task.user_id == inbox_env.user_id
+    assert task.project_id == inbox_env.project_id
+    assert task.session_id == inbox_env.session_id
+    assert task.description == prompt
+    assert task.agent_type == "codex"
+    assert task.task_type == "agent_task"
+    assert task.priority == 5
+    assert task.timeout_seconds == 60
+    assert task.status == "pending_approval"
+    decision = parse_policy_decision(task.policy_decision_json)
+    assert decision.risk is RiskLevel.HIGH
+    assert decision.approval_required is True
+    assert decision.approval_scope is ApprovalScope.OWNER
+    assert decision.rule_id == "generic_agent_prompt"
+    assert approval is not None
+    assert approval.status == "pending"
+    assert approval.requested_by == inbox_env.user_id
+    assert link is not None
+    assert link.task_id == task.id
+    assert [event.event_type for event in events] == [
+        "task.created",
+        "task.policy_decision",
+        "task.approval_requested",
+    ]
+    assert outbox is not None
+    assert outbox.message_kind == "inbound_natural_language_task_created"
+    assert outbox.task_id == task.id
+    assert outbox.payload_summary is None
+
+
+def test_deterministic_and_unknown_slash_commands_never_call_interpreter(
+    inbox_env,
+):
+    class ForbiddenInterpreter:
+        def __init__(self):
+            self.calls = 0
+
+        def interpret(self, _text):
+            self.calls += 1
+            raise AssertionError("Slash commands must not reach the interpreter")
+
+    interpreter = ForbiddenInterpreter()
+
+    async def scenario():
+        runner = _runner(
+            inbox_env,
+            task_intent_interpreter=interpreter,
+        )
+        token = runner.activate_connection(FakeHandle())
+        run_submission = runner.submit_frame(
+            token,
+            _frame(inbox_env, msgid="compat-run"),
+        )
+        status_submission = runner.submit_frame(
+            token,
+            _frame(
+                inbox_env,
+                msgid="compat-status",
+                content=f"/status {uuid4()}",
+            ),
+        )
+        unknown_submission = runner.submit_frame(
+            token,
+            _frame(
+                inbox_env,
+                msgid="compat-unknown",
+                content="/unknown DO_NOT_INTERPRET",
+            ),
+        )
+        assert run_submission.accepted is True
+        assert status_submission.accepted is True
+        assert unknown_submission.accepted is False
+        assert unknown_submission.code == "invalid_command"
+        first = await asyncio.wait_for(runner.run_once(), timeout=1.0)
+        second = await asyncio.wait_for(runner.run_once(), timeout=1.0)
+        return first, second
+
+    first, second = asyncio.run(scenario())
+    assert first.outcome == "completed"
+    assert first.result_code == "task_created"
+    assert second.outcome == "completed"
+    assert second.result_code == "task_unavailable"
+    assert interpreter.calls == 0
+    assert _count(inbox_env.session_factory, ChannelInboundMessage) == 2
+    assert _count(inbox_env.session_factory, Task) == 1
+
+
+def test_missing_production_interpreter_returns_fixed_failure_without_task(
+    inbox_env,
+):
+    prompt = "PRIVATE_USER_PROMPT_MUST_ONLY_BE_STORED_IN_INBOX"
+
+    async def scenario():
+        runner = _runner(inbox_env)
+        token = runner.activate_connection(FakeHandle())
+        assert runner.submit_frame(
+            token,
+            _frame(
+                inbox_env,
+                msgid="natural-language-no-provider",
+                content=prompt,
+            ),
+        ).accepted
+        return await asyncio.wait_for(runner.run_once(), timeout=1.0)
+
+    result = asyncio.run(scenario())
+    assert result.outcome == "failed"
+    assert result.result_code == "task_intent_unavailable"
+    with inbox_env.session_factory() as db:
+        inbound = db.get(ChannelInboundMessage, result.inbound_id)
+        outbox = db.scalar(
+            select(ChannelOutboxMessage).where(
+                ChannelOutboxMessage.source_inbound_message_id == inbound.id
+            )
+        )
+    assert inbound.normalized_command == {
+        "name": "natural_language_task",
+        "version": 1,
+        "text": prompt,
+    }
+    assert inbound.command_status == "failed"
+    assert inbound.result_code == "task_intent_unavailable"
+    assert outbox is not None
+    assert outbox.message_kind == "inbound_command_failed"
+    assert outbox.payload_summary == INBOUND_FAILURE_MESSAGES[
+        "task_intent_unavailable"
+    ]
+    assert prompt not in outbox.payload_summary
+    assert _count(inbox_env.session_factory, Task) == 0
+    assert _count(inbox_env.session_factory, Approval) == 0
+    assert _count(inbox_env.session_factory, ChannelTaskLink) == 0
+
+
+def test_unbound_platform_user_cannot_reach_natural_language_interpreter(
+    inbox_env,
+):
+    class ForbiddenInterpreter:
+        def __init__(self):
+            self.calls = 0
+
+        def interpret(self, _text):
+            self.calls += 1
+            raise AssertionError("Unauthorized text must not be interpreted")
+
+    interpreter = ForbiddenInterpreter()
+
+    async def scenario():
+        runner = _runner(
+            inbox_env,
+            task_intent_interpreter=interpreter,
+        )
+        token = runner.activate_connection(FakeHandle())
+        assert runner.submit_frame(
+            token,
+            _frame(
+                inbox_env,
+                msgid="natural-language-unauthorized",
+                userid="unregistered-user",
+                content="PRIVATE_UNAUTHORIZED_TEXT",
+            ),
+        ).accepted
+        return await asyncio.wait_for(runner.run_once(), timeout=1.0)
+
+    result = asyncio.run(scenario())
+    assert result.outcome == "rejected"
+    assert result.result_code == "inbound_unauthorized"
+    assert interpreter.calls == 0
+    assert _count(inbox_env.session_factory, ChannelInboundMessage) == 0
+    assert _count(inbox_env.session_factory, Task) == 0
+    assert _count(inbox_env.session_factory, Approval) == 0
+    assert _count(inbox_env.session_factory, ChannelTaskLink) == 0
+    assert _count(inbox_env.session_factory, ChannelOutboxMessage) == 0
+
+
+@pytest.mark.parametrize(
+    ("interpreter_response", "expected_code", "expected_outcome"),
+    [
+        (
+            TaskIntentErrorCode.INTERPRETER_TIMEOUT,
+            "task_intent_timeout",
+            "failed",
+        ),
+        (
+            TaskIntentErrorCode.INTERPRETER_UNAVAILABLE,
+            "task_intent_unavailable",
+            "failed",
+        ),
+        (
+            {"intent": "submit_task"},
+            "invalid_task_intent",
+            "rejected",
+        ),
+        (
+            {
+                "intent": "delete_task",
+                "prompt": "MODEL_OUTPUT_SENSITIVE_VALUE",
+            },
+            "invalid_task_intent",
+            "rejected",
+        ),
+        (
+            {"intent": "submit_task", "prompt": ""},
+            "invalid_task_intent",
+            "rejected",
+        ),
+        (
+            {
+                "intent": "submit_task",
+                "prompt": "x" * 513,
+            },
+            "invalid_task_intent",
+            "rejected",
+        ),
+    ],
+)
+def test_interpreter_failures_create_only_a_fixed_outbox_reply(
+    inbox_env,
+    interpreter_response,
+    expected_code,
+    expected_outcome,
+):
+    prompt = f"private prompt for {expected_code}"
+    interpreter = FakeTaskIntentInterpreter({prompt: interpreter_response})
+
+    async def scenario():
+        runner = _runner(
+            inbox_env,
+            task_intent_interpreter=interpreter,
+        )
+        token = runner.activate_connection(FakeHandle())
+        assert runner.submit_frame(
+            token,
+            _frame(
+                inbox_env,
+                msgid=f"interpreter-failure-{expected_code}-{uuid4()}",
+                content=prompt,
+            ),
+        ).accepted
+        return await asyncio.wait_for(runner.run_once(), timeout=1.0)
+
+    result = asyncio.run(scenario())
+    assert result.outcome == expected_outcome
+    assert result.result_code == expected_code
+    with inbox_env.session_factory() as db:
+        inbound = db.get(ChannelInboundMessage, result.inbound_id)
+        outbox = db.scalar(
+            select(ChannelOutboxMessage).where(
+                ChannelOutboxMessage.source_inbound_message_id == inbound.id
+            )
+        )
+    assert inbound.normalized_command["text"] == prompt
+    assert inbound.command_status == expected_outcome
+    assert outbox is not None
+    assert outbox.payload_summary == INBOUND_FAILURE_MESSAGES[expected_code]
+    assert "MODEL_OUTPUT_SENSITIVE_VALUE" not in outbox.payload_summary
+    assert prompt not in outbox.payload_summary
+    assert _count(inbox_env.session_factory, Task) == 0
+    assert _count(inbox_env.session_factory, Approval) == 0
+    assert _count(inbox_env.session_factory, ChannelTaskLink) == 0
+
+
+def test_unexpected_interpreter_exception_is_not_forwarded_to_outbox(
+    inbox_env,
+):
+    prompt = "private prompt for exception"
+    marker = "RAW_INTERPRETER_EXCEPTION_MARKER"
+
+    class RaisingInterpreter:
+        def interpret(self, _text):
+            raise RuntimeError(marker)
+
+    async def scenario():
+        runner = _runner(
+            inbox_env,
+            task_intent_interpreter=RaisingInterpreter(),
+        )
+        token = runner.activate_connection(FakeHandle())
+        assert runner.submit_frame(
+            token,
+            _frame(
+                inbox_env,
+                msgid="interpreter-exception",
+                content=prompt,
+            ),
+        ).accepted
+        return await asyncio.wait_for(runner.run_once(), timeout=1.0)
+
+    result = asyncio.run(scenario())
+    assert result.outcome == "failed"
+    assert result.result_code == "task_intent_unavailable"
+    with inbox_env.session_factory() as db:
+        outbox = db.scalar(select(ChannelOutboxMessage))
+    assert outbox is not None
+    assert outbox.payload_summary == INBOUND_FAILURE_MESSAGES[
+        "task_intent_unavailable"
+    ]
+    assert marker not in outbox.payload_summary
+    assert prompt not in outbox.payload_summary
+    assert _count(inbox_env.session_factory, Task) == 0
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_code"),
+    [
+        ("missing_project_hint", "invalid_task_intent"),
+        ("project_missing", "project_not_found"),
+        ("project_ambiguous", "project_ambiguous"),
+        ("project_cross_owner", "task_target_unavailable"),
+        ("project_inactive", "project_not_found"),
+        ("session_missing", "session_not_found"),
+        ("session_ambiguous", "session_ambiguous"),
+        ("session_cross_owner", "task_target_unavailable"),
+        ("session_project_mismatch", "session_project_mismatch"),
+        ("session_inactive", "session_not_found"),
+    ],
+)
+def test_owner_scoped_resolution_failures_never_create_task(
+    inbox_env,
+    case,
+    expected_code,
+):
+    prompt = f"private project selection for {case}"
+    hidden_marker = "OTHER_OWNER_PRIVATE_PROJECT_INFO"
+    with inbox_env.session_factory() as db:
+        project = db.get(Project, inbox_env.project_id)
+        remote_session = db.get(SessionRecord, inbox_env.session_id)
+        project_hint = str(project.id)
+        session_hint = str(remote_session.id)
+        if case == "missing_project_hint":
+            project_hint = None
+            session_hint = None
+        elif case == "project_missing":
+            project_hint = f"missing-{uuid4()}"
+            session_hint = None
+        elif case == "project_ambiguous":
+            duplicate = Project(
+                owner_id=inbox_env.user_id,
+                name=f"duplicate-path-{uuid4()}",
+                root_path=f"{project.root_path}/.",
+                project_type="mapped",
+                status="active",
+            )
+            db.add(duplicate)
+            project_hint = project.root_path
+            session_hint = None
+        elif case == "project_cross_owner":
+            other_user = User(
+                username=f"other-{uuid4().hex[:8]}",
+                display_name=hidden_marker,
+                status="active",
+            )
+            other_project = Project(
+                owner=other_user,
+                name=hidden_marker,
+                root_path=f"D:/{hidden_marker}/{uuid4()}",
+                project_type="mapped",
+                status="active",
+            )
+            db.add_all([other_user, other_project])
+            db.flush()
+            project_hint = str(other_project.id)
+            session_hint = None
+        elif case == "project_inactive":
+            project.status = "archived"
+            session_hint = None
+        elif case == "session_missing":
+            session_hint = str(uuid4())
+        elif case == "session_ambiguous":
+            db.add(
+                SessionRecord(
+                    user_id=inbox_env.user_id,
+                    project_id=project.id,
+                    title=f"second-{uuid4()}",
+                    status="active",
+                )
+            )
+            session_hint = None
+        elif case == "session_cross_owner":
+            other_user = User(
+                username=f"other-{uuid4().hex[:8]}",
+                display_name=hidden_marker,
+                status="active",
+            )
+            other_project = Project(
+                owner=other_user,
+                name=hidden_marker,
+                root_path=f"D:/{hidden_marker}/{uuid4()}",
+                project_type="mapped",
+                status="active",
+            )
+            other_session = SessionRecord(
+                user=other_user,
+                project=other_project,
+                title=hidden_marker,
+                status="active",
+            )
+            db.add_all([other_user, other_project, other_session])
+            db.flush()
+            session_hint = str(other_session.id)
+        elif case == "session_project_mismatch":
+            second_project = Project(
+                owner_id=inbox_env.user_id,
+                name=f"second-project-{uuid4()}",
+                root_path=f"D:/second/{uuid4()}",
+                project_type="mapped",
+                status="active",
+            )
+            db.add(second_project)
+            db.flush()
+            second_session = SessionRecord(
+                user_id=inbox_env.user_id,
+                project_id=second_project.id,
+                title=f"second-session-{uuid4()}",
+                status="active",
+            )
+            db.add(second_session)
+            db.flush()
+            session_hint = str(second_session.id)
+        elif case == "session_inactive":
+            remote_session.status = "closed"
+        db.commit()
+
+    interpreter = FakeTaskIntentInterpreter(
+        {
+            prompt: TaskIntent(
+                intent="submit_task",
+                prompt=prompt,
+                project_hint=project_hint,
+                session_hint=session_hint,
+            )
+        }
+    )
+
+    async def scenario():
+        runner = _runner(
+            inbox_env,
+            task_intent_interpreter=interpreter,
+        )
+        token = runner.activate_connection(FakeHandle())
+        assert runner.submit_frame(
+            token,
+            _frame(
+                inbox_env,
+                msgid=f"resolution-{case}",
+                content=prompt,
+            ),
+        ).accepted
+        return await asyncio.wait_for(runner.run_once(), timeout=1.0)
+
+    result = asyncio.run(scenario())
+    assert result.outcome == "rejected"
+    assert result.result_code == expected_code
+    with inbox_env.session_factory() as db:
+        inbound = db.get(ChannelInboundMessage, result.inbound_id)
+        outbox = db.scalar(
+            select(ChannelOutboxMessage).where(
+                ChannelOutboxMessage.source_inbound_message_id == inbound.id
+            )
+        )
+    assert inbound.command_status == "rejected"
+    assert inbound.result_code == expected_code
+    assert outbox is not None
+    assert outbox.payload_summary == INBOUND_FAILURE_MESSAGES[expected_code]
+    assert hidden_marker not in outbox.payload_summary
+    assert prompt not in outbox.payload_summary
+    assert _count(inbox_env.session_factory, Task) == 0
+    assert _count(inbox_env.session_factory, Approval) == 0
+    assert _count(inbox_env.session_factory, ChannelTaskLink) == 0
+
+
+def test_concurrent_natural_language_delivery_creates_at_most_one_task(
+    inbox_env,
+    monkeypatch,
+):
+    prompt = "Run one concurrent natural language task."
+    intent = TaskIntent(
+        intent="submit_task",
+        prompt=prompt,
+        project_hint=str(inbox_env.project_id),
+        session_hint=str(inbox_env.session_id),
+    )
+    with inbox_env.session_factory() as db:
+        recorded = ChannelInboxService(
+            db,
+            task_service=TaskService(db, SETTINGS),
+        ).record_inbound(
+            inbox_env.connector_id,
+            inbox_env.platform_user_id,
+            "concurrent-natural-language",
+            {
+                "name": "natural_language_task",
+                "version": 1,
+                "text": prompt,
+            },
+        )
+
+    barrier = threading.Barrier(2)
+
+    class BarrierInterpreter:
+        def __init__(self):
+            self.calls = 0
+            self._lock = threading.Lock()
+
+        def interpret(self, text):
+            assert text == prompt
+            with self._lock:
+                self.calls += 1
+            barrier.wait(timeout=3.0)
+            return intent
+
+    interpreter = BarrierInterpreter()
+    original_create = TaskService.create
+    create_calls = 0
+    create_lock = threading.Lock()
+
+    def counting_create(self, *args, **kwargs):
+        nonlocal create_calls
+        with create_lock:
+            create_calls += 1
+        return original_create(self, *args, **kwargs)
+
+    monkeypatch.setattr(TaskService, "create", counting_create)
+
+    async def scenario():
+        first = _runner(
+            inbox_env,
+            task_intent_interpreter=interpreter,
+        )
+        second = _runner(
+            inbox_env,
+            task_intent_interpreter=interpreter,
+        )
+        return await asyncio.wait_for(
+            asyncio.gather(
+                first.recover_persisted_once(),
+                second.recover_persisted_once(),
+            ),
+            timeout=6.0,
+        )
+
+    first_result, second_result = asyncio.run(scenario())
+    assert interpreter.calls == 2
+    assert {first_result.outcome, second_result.outcome} == {
+        "completed",
+        "not_claimed",
+    }
+    assert {first_result.inbound_id, second_result.inbound_id} == {
+        recorded.inbound_id
+    }
+    assert create_calls == 1
+    assert _count(inbox_env.session_factory, Task) == 1
+    assert _count(inbox_env.session_factory, Approval) == 1
+    assert _count(inbox_env.session_factory, ChannelTaskLink) == 1
+    assert _count(inbox_env.session_factory, ChannelOutboxMessage) == 1
+
+
+def test_completed_natural_language_replay_skips_interpreter_and_task_creation(
+    inbox_env,
+    monkeypatch,
+):
+    prompt = "Execute this natural language request once."
+
+    class CountingInterpreter:
+        def __init__(self):
+            self.calls = 0
+
+        def interpret(self, _text):
+            self.calls += 1
+            return TaskIntent(
+                intent="submit_task",
+                prompt=prompt,
+                project_hint=str(inbox_env.project_id),
+                session_hint=str(inbox_env.session_id),
+            )
+
+    interpreter = CountingInterpreter()
+    original_create = TaskService.create
+    create_calls = 0
+
+    def counting_create(self, *args, **kwargs):
+        nonlocal create_calls
+        create_calls += 1
+        return original_create(self, *args, **kwargs)
+
+    monkeypatch.setattr(TaskService, "create", counting_create)
+    frame = _frame(
+        inbox_env,
+        msgid="natural-language-replay",
+        content=prompt,
+    )
+
+    async def scenario():
+        runner = _runner(
+            inbox_env,
+            task_intent_interpreter=interpreter,
+        )
+        token = runner.activate_connection(FakeHandle())
+        assert runner.submit_frame(token, frame).accepted
+        assert runner.submit_frame(token, frame).accepted
+        first = await asyncio.wait_for(runner.run_once(), timeout=1.0)
+        replay = await asyncio.wait_for(runner.run_once(), timeout=1.0)
+        return first, replay
+
+    first, replay = asyncio.run(scenario())
+    assert first.outcome == "completed"
+    assert replay.outcome == "duplicate_terminal"
+    assert replay.result_code == "already_completed"
+    assert interpreter.calls == 1
+    assert create_calls == 1
+    assert _count(inbox_env.session_factory, Task) == 1
+    assert _count(inbox_env.session_factory, Approval) == 1
+    assert _count(inbox_env.session_factory, ChannelTaskLink) == 1
+    assert _count(inbox_env.session_factory, ChannelOutboxMessage) == 1
+
+
+def test_transaction_failure_rolls_back_all_natural_language_records_and_recovers(
+    inbox_env,
+    monkeypatch,
+):
+    prompt = "Recover this natural language task after a transaction failure."
+
+    class CountingInterpreter:
+        def __init__(self):
+            self.calls = 0
+
+        def interpret(self, _text):
+            self.calls += 1
+            return TaskIntent(
+                intent="submit_task",
+                prompt=prompt,
+                project_hint=str(inbox_env.project_id),
+                session_hint=str(inbox_env.session_id),
+            )
+
+    interpreter = CountingInterpreter()
+    original = ChannelOutboxService.enqueue_inbound_response
+    outbox_calls = 0
+
+    def fail_once(self, *args, **kwargs):
+        nonlocal outbox_calls
+        outbox_calls += 1
+        if outbox_calls == 1:
+            busy = sqlite3.OperationalError("database is locked")
+            busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            raise OperationalError("INSERT outbox", {}, busy)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(
+        ChannelOutboxService,
+        "enqueue_inbound_response",
+        fail_once,
+    )
+
+    async def scenario():
+        runner = _runner(
+            inbox_env,
+            task_intent_interpreter=interpreter,
+        )
+        token = runner.activate_connection(FakeHandle())
+        assert runner.submit_frame(
+            token,
+            _frame(
+                inbox_env,
+                msgid="natural-language-transaction-retry",
+                content=prompt,
+            ),
+        ).accepted
+        first = await asyncio.wait_for(runner.run_once(), timeout=1.0)
+        assert first.outcome == "retryable"
+        assert first.result_code == "database_busy"
+        assert _count(inbox_env.session_factory, ChannelInboundMessage) == 1
+        assert _count(inbox_env.session_factory, Task) == 0
+        assert _count(inbox_env.session_factory, Approval) == 0
+        assert _count(inbox_env.session_factory, ChannelTaskLink) == 0
+        assert _count(inbox_env.session_factory, ChannelOutboxMessage) == 0
+        with inbox_env.session_factory() as db:
+            inbound = db.scalar(select(ChannelInboundMessage))
+            assert inbound.command_status == "received"
+        second = await asyncio.wait_for(runner.run_once(), timeout=1.0)
+        return first, second
+
+    first, recovered = asyncio.run(scenario())
+    assert first.outcome == "retryable"
+    assert first.result_code == "database_busy"
+    assert recovered.outcome == "completed"
+    assert recovered.result_code == "task_created"
+    assert interpreter.calls == 2
+    assert outbox_calls == 2
+    assert _count(inbox_env.session_factory, Task) == 1
+    assert _count(inbox_env.session_factory, Approval) == 1
+    assert _count(inbox_env.session_factory, ChannelTaskLink) == 1
+    assert _count(inbox_env.session_factory, ChannelOutboxMessage) == 1

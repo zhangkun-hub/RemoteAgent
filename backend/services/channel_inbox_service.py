@@ -14,6 +14,13 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
+from backend.channels.task_intent import (
+    MAX_TASK_INTENT_PROMPT_CHARACTERS,
+    NATURAL_LANGUAGE_TASK_COMMAND,
+    PreparedTaskSubmission,
+    RejectedTaskSubmission,
+    TaskSubmissionFailureCode,
+)
 from backend.security.policy_engine import KNOWN_TASK_TYPES
 from backend.services.channel_outbox_service import ChannelOutboxService
 from backend.services.db import transaction
@@ -37,6 +44,7 @@ _RUN_COMMAND_KEYS = frozenset(
     {"name", "version", "project_id", "session_id", "template_id"}
 )
 _STATUS_COMMAND_KEYS = frozenset({"name", "version", "task_id"})
+_NATURAL_LANGUAGE_TASK_KEYS = frozenset({"name", "version", "text"})
 _RESPONSE_FAILURE_CODES = frozenset(
     {
         "invalid_command",
@@ -46,7 +54,11 @@ _RESPONSE_FAILURE_CODES = frozenset(
         "task_conflict_or_policy",
         "task_failed",
     }
-)
+) | frozenset(code.value for code in TaskSubmissionFailureCode)
+_NATURAL_LANGUAGE_AGENT_TYPE = "codex"
+_NATURAL_LANGUAGE_TASK_TYPE = "agent_task"
+_NATURAL_LANGUAGE_PRIORITY = 5
+_NATURAL_LANGUAGE_TIMEOUT_SECONDS = 60
 
 
 @dataclass(frozen=True)
@@ -63,6 +75,15 @@ class InboundProcessingResult:
     inbound_id: UUID
     task_id: UUID | None = None
     result_code: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class InboundPreparationRequest:
+    connector_id: UUID
+    inbound_id: UUID
+    user_id: UUID | None
+    command_name: str
+    text: str | None
 
 
 @dataclass(frozen=True)
@@ -240,6 +261,29 @@ class ChannelInboxService:
                 "task_id": canonical_task_id,
             }
 
+        if name == NATURAL_LANGUAGE_TASK_COMMAND:
+            if set(normalized_command) != _NATURAL_LANGUAGE_TASK_KEYS:
+                raise DomainError(422, "Invalid normalized command fields")
+            version = normalized_command["version"]
+            if (
+                isinstance(version, bool)
+                or not isinstance(version, int)
+                or version != 1
+            ):
+                raise DomainError(422, "Unsupported normalized command version")
+            text = normalized_command["text"]
+            if (
+                not isinstance(text, str)
+                or not text.strip()
+                or len(text) > MAX_TASK_INTENT_PROMPT_CHARACTERS
+            ):
+                raise DomainError(422, "Invalid natural language task text")
+            return {
+                "name": NATURAL_LANGUAGE_TASK_COMMAND,
+                "version": 1,
+                "text": text,
+            }
+
         raise DomainError(422, "Unsupported normalized command")
 
     def next_recoverable_inbound_id(
@@ -262,6 +306,52 @@ class ChannelInboxService:
                 ChannelInboundMessage.created_at.asc(),
                 ChannelInboundMessage.id.asc(),
             ).limit(1)
+        )
+
+    def load_task_preparation_request(
+        self,
+        connector_id: UUID,
+        inbound_id: UUID,
+    ) -> InboundPreparationRequest | None:
+        """Read one received command without claiming or mutating it."""
+        inbound = self.db.scalar(
+            select(ChannelInboundMessage)
+            .where(
+                ChannelInboundMessage.id == inbound_id,
+                ChannelInboundMessage.connector_id == connector_id,
+                ChannelInboundMessage.command_status == "received",
+            )
+            .execution_options(populate_existing=True)
+        )
+        if inbound is None:
+            return None
+        try:
+            canonical = self._normalize_command(
+                inbound.normalized_command  # type: ignore[arg-type]
+            )
+        except DomainError:
+            return InboundPreparationRequest(
+                connector_id=connector_id,
+                inbound_id=inbound_id,
+                user_id=None,
+                command_name="invalid",
+                text=None,
+            )
+        try:
+            _connector, _identity, user = self._load_processing_context(
+                connector_id,
+                inbound,
+            )
+        except _InboundRejected:
+            user_id = None
+        else:
+            user_id = user.id
+        return InboundPreparationRequest(
+            connector_id=connector_id,
+            inbound_id=inbound_id,
+            user_id=user_id,
+            command_name=canonical["name"],
+            text=canonical.get("text"),
         )
 
     def _process_status_command(
@@ -509,10 +599,78 @@ class ChannelInboxService:
         ):
             self.outbox_service.enqueue_inbound_response(inbound.id)
 
+    def _create_task_for_inbound(
+        self,
+        inbound: ChannelInboundMessage,
+        identity: ChannelIdentity,
+        user: User,
+        *,
+        project_id: UUID,
+        session_id: UUID,
+        agent_type: str | None,
+        task_type: str,
+        description: str,
+        priority: int,
+        timeout_seconds: int | None,
+    ) -> InboundProcessingResult:
+        try:
+            task = self.task_service.create(
+                user,
+                project_id=project_id,
+                session_id=session_id,
+                agent_type=agent_type,
+                task_type=task_type,
+                description=description,
+                priority=priority,
+                timeout_seconds=timeout_seconds,
+                validation=None,
+            )
+        except DomainError as exc:
+            if _is_sqlite_busy_domain_error(exc):
+                raise
+            outcome, result_code = _classify_task_domain_error(exc)
+            result = self._finish_rejected(
+                inbound,
+                outcome=outcome,
+                result_code=result_code,
+            )
+            self._enqueue_terminal_response(inbound, result)
+            self.db.flush()
+            return result
+
+        if task.user_id != identity.user_id or user.id != identity.user_id:
+            raise RuntimeError("Channel task owner invariant mismatch")
+
+        link = ChannelTaskLink(
+            task_id=task.id,
+            connector_id=inbound.connector_id,
+            identity_id=identity.id,
+            origin_inbound_message_id=inbound.id,
+        )
+        self.db.add(link)
+        self.db.flush()
+
+        inbound.command_status = "completed"
+        inbound.result_code = "task_created"
+        inbound.completed_at = utc_now()
+        result = InboundProcessingResult(
+            outcome="completed",
+            inbound_id=inbound.id,
+            task_id=task.id,
+            result_code="task_created",
+        )
+        self._enqueue_terminal_response(inbound, result)
+        self.db.flush()
+        return result
+
     def process_task_creation(
         self,
         connector_id: UUID,
         inbound_id: UUID,
+        *,
+        prepared_submission: (
+            PreparedTaskSubmission | RejectedTaskSubmission | None
+        ) = None,
     ) -> InboundProcessingResult:
         if self.task_service.db is not self.db:
             raise RuntimeError("TaskService no longer shares the Channel Session")
@@ -595,6 +753,38 @@ class ChannelInboxService:
                     canonical,
                 )
 
+            if canonical["name"] == NATURAL_LANGUAGE_TASK_COMMAND:
+                if isinstance(prepared_submission, PreparedTaskSubmission):
+                    return self._create_task_for_inbound(
+                        inbound,
+                        identity,
+                        user,
+                        project_id=prepared_submission.project_id,
+                        session_id=prepared_submission.session_id,
+                        agent_type=_NATURAL_LANGUAGE_AGENT_TYPE,
+                        task_type=_NATURAL_LANGUAGE_TASK_TYPE,
+                        description=prepared_submission.prompt,
+                        priority=_NATURAL_LANGUAGE_PRIORITY,
+                        timeout_seconds=_NATURAL_LANGUAGE_TIMEOUT_SECONDS,
+                    )
+                if isinstance(prepared_submission, RejectedTaskSubmission):
+                    result = self._finish_rejected(
+                        inbound,
+                        outcome=prepared_submission.outcome,
+                        result_code=prepared_submission.code.value,
+                    )
+                else:
+                    result = self._finish_rejected(
+                        inbound,
+                        outcome="failed",
+                        result_code=(
+                            TaskSubmissionFailureCode.TASK_INTENT_UNAVAILABLE.value
+                        ),
+                    )
+                self._enqueue_terminal_response(inbound, result)
+                self.db.flush()
+                return result
+
             try:
                 canonical, template = self._resolve_template(canonical)
             except _InboundRejected as rejected:
@@ -607,52 +797,15 @@ class ChannelInboxService:
                 self.db.flush()
                 return result
 
-            try:
-                task = self.task_service.create(
-                    user,
-                    project_id=UUID(canonical["project_id"]),
-                    session_id=UUID(canonical["session_id"]),
-                    agent_type=template.agent_type,
-                    task_type=template.task_type,
-                    description=template.description,
-                    priority=template.priority,
-                    timeout_seconds=template.timeout_seconds,
-                    validation=None,
-                )
-            except DomainError as exc:
-                if _is_sqlite_busy_domain_error(exc):
-                    raise
-                outcome, result_code = _classify_task_domain_error(exc)
-                result = self._finish_rejected(
-                    inbound,
-                    outcome=outcome,
-                    result_code=result_code,
-                )
-                self._enqueue_terminal_response(inbound, result)
-                self.db.flush()
-                return result
-
-            if task.user_id != identity.user_id or user.id != identity.user_id:
-                raise RuntimeError("Channel task owner invariant mismatch")
-
-            link = ChannelTaskLink(
-                task_id=task.id,
-                connector_id=inbound.connector_id,
-                identity_id=identity.id,
-                origin_inbound_message_id=inbound.id,
+            return self._create_task_for_inbound(
+                inbound,
+                identity,
+                user,
+                project_id=UUID(canonical["project_id"]),
+                session_id=UUID(canonical["session_id"]),
+                agent_type=template.agent_type,
+                task_type=template.task_type,
+                description=template.description,
+                priority=template.priority,
+                timeout_seconds=template.timeout_seconds,
             )
-            self.db.add(link)
-            self.db.flush()
-
-            inbound.command_status = "completed"
-            inbound.result_code = "task_created"
-            inbound.completed_at = utc_now()
-            result = InboundProcessingResult(
-                outcome="completed",
-                inbound_id=inbound.id,
-                task_id=task.id,
-                result_code="task_created",
-            )
-            self._enqueue_terminal_response(inbound, result)
-            self.db.flush()
-            return result

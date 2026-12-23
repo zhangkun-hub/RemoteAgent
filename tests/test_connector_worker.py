@@ -1013,6 +1013,7 @@ def test_runtime_builder_logs_fixed_inbound_events_without_message_content(
     assert len(client.handlers["message.text"]) == 2
     message_marker = "SYNTHETIC_PRIVATE_MESSAGE_BODY"
     inbox = runtime._inbox_runner
+    assert inbox._task_intent_interpreter is None
     token = inbox.activate_connection(
         WeComClientHandle(connector_id=connector_id, client=client)
     )
@@ -1027,7 +1028,7 @@ def test_runtime_builder_logs_fixed_inbound_events_without_message_content(
     )
     rejected = inbox.submit_frame(
         token,
-        frame("platform-message-2", message_marker),
+        frame("platform-message-2", f"/unknown {message_marker}"),
     )
     assert rejected.accepted is False
     assert rejected.code == "invalid_command"
@@ -1076,7 +1077,7 @@ def test_runtime_builder_logs_fixed_inbound_events_without_message_content(
     monkeypatch.setattr(worker_module.logger, "info", fail_log)
     assert inbox.submit_frame(
         token,
-        frame("platform-message-4", message_marker),
+        frame("platform-message-4", f"/unknown {message_marker}"),
     ).code == "invalid_command"
     client.emit(
         "message.text",

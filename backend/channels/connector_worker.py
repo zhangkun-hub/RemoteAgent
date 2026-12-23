@@ -31,6 +31,7 @@ from backend.channels.outbox_consumer import ChannelOutboxConsumer
 from backend.channels.outbox_runner import OutboxRunner
 from backend.channels.safe_logger import SAFE_LOG_EVENTS
 from backend.channels.task_event_scanner import ChannelTaskEventScanner
+from backend.channels.task_intent import TaskSubmissionFailureCode
 from backend.channels.wecom_client import (
     WeComClientFactory,
     WeComClientSetupError,
@@ -69,6 +70,10 @@ _INBOX_RESULT_EVENTS = {
     "queue_full": "queue_full",
     "stale_connection": "stale_connection",
     "connection_unavailable": "connection_unavailable",
+    **{
+        code.value: code.value
+        for code in TaskSubmissionFailureCode
+    },
 }
 _INBOX_EVENT_NAMES = frozenset(
     {
@@ -846,6 +851,9 @@ def build_connector_runtime(
         expected_bot_id,
         settings=settings,
         event_sink=inbox_event_sink,
+        # M3-4-C ships with no production interpreter. Fake implementations
+        # are injected only by tests; a real provider is a later batch.
+        task_intent_interpreter=None,
     )
 
     def log_sdk_event(event_code: str) -> None:

@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from backend.channels.transport import MessageTransport, SenderError
 from backend.channels.wecom_sender import WECOM_SAFE_MARKDOWN_BYTES
 from backend.services.channel_outbox_service import (
+    INBOUND_FAILURE_MESSAGES,
     ChannelOutboxService,
     OutboxClaim,
 )
@@ -53,16 +54,7 @@ class _ValidatedDelivery:
 
 _INBOUND_TASK_PENDING = "任务已创建（Task ID: {task_id}），正在等待 Owner Approval。"
 _INBOUND_TASK_QUEUED = "任务已创建（Task ID: {task_id}），已进入执行队列。"
-_COMMAND_RESPONSE_TEXTS = frozenset(
-    {
-        "无法处理该命令。",
-        "无法识别该任务模板。",
-        "无法创建任务：指定的项目或会话不可用。",
-        "无法创建任务：任务参数无效。",
-        "无法创建任务：当前任务策略或状态不允许创建。",
-        "无法创建任务。",
-    }
-)
+_COMMAND_RESPONSE_TEXTS = frozenset(INBOUND_FAILURE_MESSAGES.values())
 _TASK_EVENT_BY_KIND = {
     "task_started": "任务已开始运行。Task ID: {task_id}",
     "task_succeeded": "任务已成功完成。Task ID: {task_id}",
@@ -203,6 +195,21 @@ def _render_task_success(task: Task) -> str:
     )
 
 
+def _render_natural_language_task_created(task: Task) -> str:
+    description = _TASK_STATUS_DESCRIPTIONS.get(task.status)
+    if description is None:
+        raise _InvalidMessage("unsupported_message_format")
+    return _bounded_markdown(
+        "**任务已创建**\n"
+        f"Task ID: {task.id}\n"
+        f"Project ID: {task.project_id}\n"
+        f"Session ID: {task.session_id}\n"
+        f"Task Status: {task.status}\n"
+        f"说明：{description}\n",
+        "",
+    )
+
+
 def _render_safe_message(claim: OutboxClaim, *, task: Task | None = None) -> str:
     """Regenerate text from fixed templates; never transmit payload directly."""
     kind = claim.message_kind
@@ -217,6 +224,12 @@ def _render_safe_message(claim: OutboxClaim, *, task: Task | None = None) -> str
         if payload == queued:
             return queued
         raise _InvalidMessage("unsupported_message_format")
+    if kind == "inbound_natural_language_task_created":
+        if claim.task_id is None or payload is not None:
+            raise _InvalidMessage("unsupported_message_format")
+        if task is None or task.id != claim.task_id:
+            raise _InvalidMessage("unsupported_message_format")
+        return _render_natural_language_task_created(task)
     if kind in {"inbound_command_rejected", "inbound_command_failed"}:
         if claim.task_id is not None or payload not in _COMMAND_RESPONSE_TEXTS:
             raise _InvalidMessage("unsupported_message_format")
@@ -387,13 +400,17 @@ class ChannelOutboxConsumer:
             if claim.message_kind in {
                 "task_succeeded",
                 "inbound_status_response",
+                "inbound_natural_language_task_created",
             }:
                 if claim.task_id is None:
                     return None, "unsupported_message_format", False
                 task = db.get(Task, claim.task_id)
                 if task is None or task.user_id != identity.user_id:
                     return None, "unsupported_message_format", False
-                if claim.message_kind == "task_succeeded":
+                if claim.message_kind in {
+                    "task_succeeded",
+                    "inbound_natural_language_task_created",
+                }:
                     link_id = db.scalar(
                         select(ChannelTaskLink.id).where(
                             ChannelTaskLink.task_id == task.id,

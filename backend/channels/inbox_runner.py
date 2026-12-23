@@ -20,6 +20,19 @@ from backend.channels.inbound import (
     InboundRejectedError,
     QueuedInboundCommand,
 )
+from backend.channels.task_intent import (
+    NATURAL_LANGUAGE_TASK_COMMAND,
+    PreparedTaskSubmission,
+    RejectedTaskSubmission,
+    TaskIntentErrorCode,
+    TaskIntentInterpreter,
+    TaskIntentInterpreterError,
+    TaskIntentValidationError,
+    TaskSubmissionFailureCode,
+    TaskTargetResolutionCode,
+    TaskTargetResolver,
+    validate_task_intent,
+)
 from backend.channels.wecom_client import WeComClientHandle
 from backend.channels.wecom_inbound import WeComInboundAdapter
 from backend.services.channel_inbox_service import (
@@ -31,6 +44,7 @@ from backend.services.channel_inbox_service import (
 from backend.services.errors import DomainError
 from backend.services.task_service import TaskService
 from backend.settings import Settings
+from backend.storage.models import User
 
 
 _FIXED_RESULT_CODE = re.compile(r"[a-z0-9_]{1,80}")
@@ -109,6 +123,7 @@ class InboxRunner:
         queue_capacity: int = 100,
         event_sink: Callable[[str], None] | None = None,
         recovery_clock: Callable[[], float] | None = None,
+        task_intent_interpreter: TaskIntentInterpreter | None = None,
     ) -> None:
         if (
             isinstance(queue_capacity, bool)
@@ -122,6 +137,7 @@ class InboxRunner:
         self._templates = dict(templates) if templates is not None else None
         self._settings = settings
         self._event_sink = event_sink
+        self._task_intent_interpreter = task_intent_interpreter
         self._recovery_clock = recovery_clock or time.monotonic
         self._state_lock = threading.Lock()
         self._generation = 0
@@ -306,7 +322,16 @@ class InboxRunner:
             try:
                 normalized = parse_command(message.text)
             except CommandParseError:
-                return self._submit_rejected("invalid_command")
+                if (
+                    message.text.lstrip().startswith("/")
+                    or not message.text.strip()
+                ):
+                    return self._submit_rejected("invalid_command")
+                normalized = {
+                    "name": NATURAL_LANGUAGE_TASK_COMMAND,
+                    "version": 1,
+                    "text": message.text,
+                }
 
             item = QueuedInboundCommand(
                 connector_id=message.connector_id,
@@ -370,12 +395,126 @@ class InboxRunner:
         self,
         connector_id: UUID,
         inbound_id: UUID,
+        *,
+        prepared_submission: (
+            PreparedTaskSubmission | RejectedTaskSubmission | None
+        ) = None,
     ) -> InboundProcessingResult:
         with self._session_factory() as db:
-            return self._new_inbox_service(db).process_task_creation(
+            service = self._new_inbox_service(db)
+            if prepared_submission is None:
+                return service.process_task_creation(
+                    connector_id,
+                    inbound_id,
+                )
+            return service.process_task_creation(
+                connector_id,
+                inbound_id,
+                prepared_submission=prepared_submission,
+            )
+
+    def _prepare_task_submission(
+        self,
+        connector_id: UUID,
+        inbound_id: UUID,
+        *,
+        known_command: Mapping[str, Any] | None = None,
+    ) -> PreparedTaskSubmission | RejectedTaskSubmission | None:
+        if (
+            known_command is not None
+            and known_command.get("name") != NATURAL_LANGUAGE_TASK_COMMAND
+        ):
+            return None
+        with self._session_factory() as db:
+            request = self._new_inbox_service(db).load_task_preparation_request(
                 connector_id,
                 inbound_id,
             )
+        if request is None or request.command_name != NATURAL_LANGUAGE_TASK_COMMAND:
+            return None
+        if request.user_id is None:
+            return RejectedTaskSubmission(
+                TaskSubmissionFailureCode.INBOUND_UNAUTHORIZED
+            )
+        interpreter = self._task_intent_interpreter
+        if interpreter is None:
+            return RejectedTaskSubmission(
+                TaskSubmissionFailureCode.TASK_INTENT_UNAVAILABLE
+            )
+        if not isinstance(request.text, str):
+            return RejectedTaskSubmission(
+                TaskSubmissionFailureCode.INVALID_TASK_INTENT
+            )
+        try:
+            interpreted = interpreter.interpret(request.text)
+        except TaskIntentInterpreterError as error:
+            if error.code is TaskIntentErrorCode.INTERPRETER_TIMEOUT:
+                return RejectedTaskSubmission(
+                    TaskSubmissionFailureCode.TASK_INTENT_TIMEOUT
+                )
+            return RejectedTaskSubmission(
+                TaskSubmissionFailureCode.TASK_INTENT_UNAVAILABLE
+            )
+        except (TaskIntentValidationError, ValueError):
+            return RejectedTaskSubmission(
+                TaskSubmissionFailureCode.INVALID_TASK_INTENT
+            )
+        except Exception:
+            return RejectedTaskSubmission(
+                TaskSubmissionFailureCode.TASK_INTENT_UNAVAILABLE
+            )
+        try:
+            intent = validate_task_intent(interpreted)
+        except TaskIntentValidationError:
+            return RejectedTaskSubmission(
+                TaskSubmissionFailureCode.INVALID_TASK_INTENT
+            )
+        if self._settings is None:
+            return RejectedTaskSubmission(
+                TaskSubmissionFailureCode.TASK_INTENT_UNAVAILABLE
+            )
+        with self._session_factory() as db:
+            user = db.get(User, request.user_id)
+            if user is None or user.status != "active":
+                return RejectedTaskSubmission(
+                    TaskSubmissionFailureCode.INBOUND_UNAUTHORIZED
+                )
+            resolution = TaskTargetResolver(db, self._settings).resolve(
+                user,
+                intent,
+            )
+        if resolution.resolved:
+            assert resolution.project_id is not None
+            assert resolution.session_id is not None
+            return PreparedTaskSubmission(
+                prompt=intent.prompt,
+                project_id=resolution.project_id,
+                session_id=resolution.session_id,
+            )
+        failure = {
+            TaskTargetResolutionCode.PROJECT_NOT_FOUND: (
+                TaskSubmissionFailureCode.PROJECT_NOT_FOUND
+            ),
+            TaskTargetResolutionCode.PROJECT_AMBIGUOUS: (
+                TaskSubmissionFailureCode.PROJECT_AMBIGUOUS
+            ),
+            TaskTargetResolutionCode.SESSION_NOT_FOUND: (
+                TaskSubmissionFailureCode.SESSION_NOT_FOUND
+            ),
+            TaskTargetResolutionCode.SESSION_AMBIGUOUS: (
+                TaskSubmissionFailureCode.SESSION_AMBIGUOUS
+            ),
+            TaskTargetResolutionCode.SESSION_PROJECT_MISMATCH: (
+                TaskSubmissionFailureCode.SESSION_PROJECT_MISMATCH
+            ),
+            TaskTargetResolutionCode.OWNER_MISMATCH: (
+                TaskSubmissionFailureCode.TASK_TARGET_UNAVAILABLE
+            ),
+        }.get(
+            resolution.outcome,
+            TaskSubmissionFailureCode.INVALID_TASK_INTENT,
+        )
+        return RejectedTaskSubmission(failure)
 
     def _active_recovery_deferrals(self, now: float) -> frozenset[UUID]:
         return frozenset(
@@ -516,10 +655,21 @@ class InboxRunner:
             )
 
         try:
-            processed = self._process_task_creation(
+            prepared = self._prepare_task_submission(
                 self._connector_id,
                 inbound_id,
             )
+            if prepared is None:
+                processed = self._process_task_creation(
+                    self._connector_id,
+                    inbound_id,
+                )
+            else:
+                processed = self._process_task_creation(
+                    self._connector_id,
+                    inbound_id,
+                    prepared_submission=prepared,
+                )
         except Exception as error:
             return self._defer_recovery(
                 inbound_id,
@@ -681,10 +831,26 @@ class InboxRunner:
                 )
 
         try:
-            processed = self._process_task_creation(
+            prepared = self._prepare_task_submission(
                 item.connector_id,
                 recorded.inbound_id,
+                known_command=item.normalized_command,
             )
+        except Exception as error:
+            return self._process_error_summary(error, recorded.inbound_id)
+
+        try:
+            if prepared is None:
+                processed = self._process_task_creation(
+                    item.connector_id,
+                    recorded.inbound_id,
+                )
+            else:
+                processed = self._process_task_creation(
+                    item.connector_id,
+                    recorded.inbound_id,
+                    prepared_submission=prepared,
+                )
         except Exception as error:
             return self._process_error_summary(error, recorded.inbound_id)
 

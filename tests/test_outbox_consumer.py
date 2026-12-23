@@ -9,6 +9,7 @@ from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import sessionmaker
 
 from backend.channels.outbox_consumer import ChannelOutboxConsumer
+from backend.channels.task_intent import PreparedTaskSubmission
 from backend.channels.transport import SendReceipt, SenderError
 from backend.channels.wecom_sender import WeComSdkSender
 from backend.services.channel_inbox_service import (
@@ -20,11 +21,13 @@ from backend.services.errors import DomainError
 from backend.services.task_service import TaskService
 from backend.settings import Settings
 from backend.storage.models import (
+    Approval,
     Base,
     ChannelConnector,
     ChannelIdentity,
     ChannelInboundMessage,
     ChannelOutboxMessage,
+    ChannelTaskLink,
     Project,
     SessionRecord,
     Task,
@@ -34,6 +37,17 @@ from backend.storage.models import (
 
 
 NOW = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+EXPECTED_TASK_STATUS_DESCRIPTIONS = {
+    "pending_approval": "等待 Owner 在现有 Mobile Web/API 审批。",
+    "pending": "任务等待执行。",
+    "queued": "任务已进入执行队列，等待 Worker。",
+    "running": "任务正在执行。",
+    "succeeded": "任务执行成功。",
+    "failed": "任务执行失败。",
+    "cancelled": "任务已取消。",
+    "timed_out": "任务执行超时。",
+    "interrupted": "任务执行中断。",
+}
 SETTINGS = Settings(
     app_env="development",
     worker_adapter="codex",
@@ -148,6 +162,71 @@ def _setup(db, user, project, remote_session):
     return ids
 
 
+def _setup_natural_language(db, user, project, remote_session):
+    connector = ChannelConnector(
+        channel_type="wecom",
+        enabled=True,
+        bot_id=f"natural-consumer-bot-{uuid4()}",
+        secret_target=f"RemoteAgent/Channels/WeCom/{uuid4()}",
+    )
+    db.add(connector)
+    db.flush()
+    identity = ChannelIdentity(
+        connector_id=connector.id,
+        platform_user_id=f"natural-consumer-{uuid4().hex[:8]}",
+        user_id=user.id,
+    )
+    db.add(identity)
+    db.commit()
+    prompt = "PRIVATE_NATURAL_LANGUAGE_PROMPT_MUST_NOT_BE_SENT"
+    service = ChannelInboxService(
+        db,
+        task_service=TaskService(db, SETTINGS),
+        templates=TEMPLATES,
+    )
+    inbound = service.record_inbound(
+        connector.id,
+        identity.platform_user_id,
+        f"natural-consumer-message-{uuid4()}",
+        {
+            "name": "natural_language_task",
+            "version": 1,
+            "text": prompt,
+        },
+    )
+    processed = service.process_task_creation(
+        connector.id,
+        inbound.inbound_id,
+        prepared_submission=PreparedTaskSubmission(
+            prompt=prompt,
+            project_id=project.id,
+            session_id=remote_session.id,
+        ),
+    )
+    assert processed.outcome == "completed"
+    outbox = db.scalar(
+        select(ChannelOutboxMessage).where(
+            ChannelOutboxMessage.source_inbound_message_id
+            == inbound.inbound_id
+        )
+    )
+    assert outbox is not None
+    assert outbox.message_kind == "inbound_natural_language_task_created"
+    assert outbox.payload_summary is None
+    ids = {
+        "connector_id": connector.id,
+        "identity_id": identity.id,
+        "user_id": user.id,
+        "task_id": processed.task_id,
+        "project_id": project.id,
+        "session_id": remote_session.id,
+        "outbox_id": outbox.id,
+        "platform_user_id": identity.platform_user_id,
+    }
+    db.rollback()
+    return ids, prompt
+
+
 def _consume(engine, ids, sender, *, owner="consumer-1", clock=lambda: NOW):
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     consumer = ChannelOutboxConsumer(
@@ -251,6 +330,288 @@ def test_consumer_sends_safe_text_and_marks_sent(
     assert outbox.claim_token is None
     assert outbox.sent_at == NOW
     assert "Consumer test template description" not in sender.calls[0][1]
+
+
+def test_natural_language_creation_reply_is_fixed_and_retries_without_duplicates(
+    engine,
+    db,
+    user,
+    project,
+    remote_session,
+):
+    ids, prompt = _setup_natural_language(
+        db,
+        user,
+        project,
+        remote_session,
+    )
+    first_sender = FakeSender(
+        exception=SenderError("request_timeout", retryable=True)
+    )
+    _consumer, first = _consume(engine, ids, first_sender)
+
+    assert first.outcome == "retry_scheduled"
+    db.expire_all()
+    pending = db.get(ChannelOutboxMessage, ids["outbox_id"])
+    assert pending.status == "pending"
+    assert pending.attempt_count == 1
+    assert pending.last_error_code == "request_timeout"
+
+    second_sender = FakeSender()
+    _consumer, second = _consume(
+        engine,
+        ids,
+        second_sender,
+        owner="natural-consumer-retry",
+        clock=lambda: NOW + timedelta(seconds=31),
+    )
+
+    assert second.outcome == "sent"
+    assert len(second_sender.calls) == 1
+    recipient, safe_text = second_sender.calls[0]
+    assert recipient == ids["platform_user_id"]
+    assert f"Task ID: {ids['task_id']}" in safe_text
+    assert f"Project ID: {ids['project_id']}" in safe_text
+    assert f"Session ID: {ids['session_id']}" in safe_text
+    assert "Task Status: pending_approval" in safe_text
+    assert "Owner" in safe_text
+    assert prompt not in safe_text
+    assert "PRIVATE" not in safe_text
+    db.expire_all()
+    assert db.get(ChannelOutboxMessage, ids["outbox_id"]).status == "sent"
+    assert len(list(db.scalars(select(Task)))) == 1
+    assert len(list(db.scalars(select(ChannelInboundMessage)))) == 1
+
+
+@pytest.mark.parametrize(
+    ("task_status", "expected_description"),
+    list(EXPECTED_TASK_STATUS_DESCRIPTIONS.items()),
+)
+def test_natural_language_creation_reply_accepts_every_known_task_status(
+    engine,
+    db,
+    user,
+    project,
+    remote_session,
+    task_status,
+    expected_description,
+):
+    ids, prompt = _setup_natural_language(
+        db,
+        user,
+        project,
+        remote_session,
+    )
+    task = db.get(Task, ids["task_id"])
+    task.status = task_status
+    db.commit()
+    sender = FakeSender()
+
+    _consumer, result = _consume(engine, ids, sender)
+
+    assert result.outcome == "sent"
+    assert len(sender.calls) == 1
+    _recipient, safe_text = sender.calls[0]
+    assert f"Task ID: {ids['task_id']}" in safe_text
+    assert f"Project ID: {ids['project_id']}" in safe_text
+    assert f"Session ID: {ids['session_id']}" in safe_text
+    assert f"Task Status: {task_status}" in safe_text
+    assert expected_description in safe_text
+    assert prompt not in safe_text
+    assert "PRIVATE" not in safe_text
+    db.expire_all()
+    outbox = db.get(ChannelOutboxMessage, ids["outbox_id"])
+    assert outbox.status == "sent"
+    assert outbox.last_error_code is None
+
+
+@pytest.mark.parametrize(
+    "advanced_status",
+    ["queued", "running", "succeeded", "cancelled"],
+)
+def test_natural_language_creation_retry_survives_task_state_progression(
+    engine,
+    db,
+    user,
+    project,
+    remote_session,
+    advanced_status,
+):
+    ids, prompt = _setup_natural_language(
+        db,
+        user,
+        project,
+        remote_session,
+    )
+    first_sender = FakeSender(
+        exception=SenderError("request_timeout", retryable=True)
+    )
+    _consumer, first = _consume(engine, ids, first_sender)
+    assert first.outcome == "retry_scheduled"
+
+    db.expire_all()
+    task = db.get(Task, ids["task_id"])
+    task.status = advanced_status
+    db.commit()
+
+    second_sender = FakeSender()
+    _consumer, second = _consume(
+        engine,
+        ids,
+        second_sender,
+        owner="natural-state-retry",
+        clock=lambda: NOW + timedelta(seconds=31),
+    )
+
+    assert second.outcome == "sent"
+    assert len(second_sender.calls) == 1
+    _recipient, safe_text = second_sender.calls[0]
+    assert f"Task Status: {advanced_status}" in safe_text
+    assert (
+        EXPECTED_TASK_STATUS_DESCRIPTIONS[advanced_status] in safe_text
+    )
+    assert prompt not in safe_text
+    db.expire_all()
+    outbox = db.get(ChannelOutboxMessage, ids["outbox_id"])
+    assert outbox.status == "sent"
+    assert outbox.last_error_code is None
+    assert outbox.attempt_count == 2
+    assert len(list(db.scalars(select(Task)))) == 1
+    assert len(list(db.scalars(select(Approval)))) == 1
+    assert len(list(db.scalars(select(ChannelTaskLink)))) == 1
+    assert len(list(db.scalars(select(ChannelOutboxMessage)))) == 1
+
+
+def test_natural_language_creation_reply_rejects_unknown_task_status(
+    engine,
+    db,
+    user,
+    project,
+    remote_session,
+):
+    ids, _prompt = _setup_natural_language(
+        db,
+        user,
+        project,
+        remote_session,
+    )
+    task = db.get(Task, ids["task_id"])
+    task.status = "unexpected_status"
+    db.commit()
+    sender = FakeSender()
+
+    _consumer, result = _consume(engine, ids, sender)
+
+    assert result.outcome == "failed"
+    assert result.error_code == "unsupported_message_format"
+    assert sender.calls == []
+    db.expire_all()
+    outbox = db.get(ChannelOutboxMessage, ids["outbox_id"])
+    assert outbox.status == "failed"
+    assert outbox.last_error_code == "unsupported_message_format"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "wrong_owner",
+        "wrong_connector",
+        "wrong_identity",
+        "missing_link",
+        "wrong_link",
+    ],
+)
+def test_natural_language_status_relaxation_keeps_identity_and_link_checks(
+    engine,
+    db,
+    user,
+    other_user,
+    project,
+    remote_session,
+    case,
+):
+    ids, prompt = _setup_natural_language(
+        db,
+        user,
+        project,
+        remote_session,
+    )
+    task = db.get(Task, ids["task_id"])
+    task.status = "running"
+    link = db.scalar(
+        select(ChannelTaskLink).where(
+            ChannelTaskLink.task_id == task.id
+        )
+    )
+    assert link is not None
+
+    if case == "wrong_owner":
+        task.user_id = other_user.id
+    elif case == "wrong_connector":
+        other_connector = ChannelConnector(
+            channel_type="wecom",
+            enabled=True,
+            bot_id=f"wrong-connector-{uuid4()}",
+            secret_target=f"RemoteAgent/Channels/WeCom/{uuid4()}",
+        )
+        db.add(other_connector)
+        db.flush()
+        other_identity = ChannelIdentity(
+            connector_id=other_connector.id,
+            platform_user_id=f"wrong-identity-{uuid4().hex[:8]}",
+            user_id=user.id,
+        )
+        db.add(other_identity)
+        db.flush()
+        other_inbound = ChannelInboundMessage(
+            connector_id=other_connector.id,
+            identity_id=other_identity.id,
+            platform_message_id=f"wrong-connector-message-{uuid4()}",
+            command_status="completed",
+            normalized_command={
+                "name": "natural_language_task",
+                "version": 1,
+                "text": prompt,
+            },
+        )
+        db.add(other_inbound)
+        db.flush()
+        link.connector_id = other_connector.id
+        link.identity_id = other_identity.id
+        link.origin_inbound_message_id = other_inbound.id
+    elif case == "wrong_identity":
+        identity = db.get(ChannelIdentity, ids["identity_id"])
+        identity.user_id = other_user.id
+    elif case == "missing_link":
+        db.delete(link)
+    else:
+        other_task = Task(
+            session_id=remote_session.id,
+            project_id=project.id,
+            user_id=user.id,
+            agent_type="codex",
+            task_type="agent_task",
+            description="another task owned by the same user",
+            status="running",
+            priority=5,
+            timeout_seconds=60,
+            policy_decision_required=False,
+        )
+        db.add(other_task)
+        db.flush()
+        link.task_id = other_task.id
+    db.commit()
+    sender = FakeSender()
+
+    _consumer, result = _consume(engine, ids, sender)
+
+    assert result.outcome == "failed"
+    assert result.error_code == "unsupported_message_format"
+    assert sender.calls == []
+    db.expire_all()
+    outbox = db.get(ChannelOutboxMessage, ids["outbox_id"])
+    assert outbox.status == "failed"
+    assert outbox.last_error_code == "unsupported_message_format"
 
 
 @pytest.mark.parametrize(
