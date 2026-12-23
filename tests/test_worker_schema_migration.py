@@ -11,13 +11,36 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
-from backend.storage.models import Base, Project, SessionRecord, User, Worker
+from backend.storage.models import Base, Project, User, Worker
 from backend.storage.models.base import utc_now
 
 
 PREVIOUS_REVISION = "e663574735dd"
 WORKER_REVISION = "a8f3c2d9e4b1"
 HISTORICAL_TASK_COLUMNS = {"final_answer", "final_answer_truncated"}
+CONVERSATION_TABLES = {
+    "conversations",
+    "conversation_messages",
+    "conversation_channel_bindings",
+}
+CONVERSATION_INDEXES = {
+    "ix_conversations_user_status_updated",
+    "ix_conversations_user_last_message",
+    "ix_conversation_messages_conversation_created",
+    "ix_conversation_messages_task",
+    "uq_conversation_messages_client_id",
+    "uq_conversation_messages_source_inbound",
+    "uq_conversation_messages_task_role",
+    "uq_conversation_channel_direct_active",
+    "uq_conversation_channel_external_active",
+    "ix_conversation_channel_conversation",
+    "ix_conversation_channel_connector",
+    "ix_sessions_conversation_id",
+}
+CONVERSATION_CONSTRAINTS = {
+    "ck_sessions_execution_context",
+    "fk_sessions_conversation_id",
+}
 
 
 def _migrate(engine, revision: str, *, downgrade: bool = False) -> None:
@@ -32,16 +55,30 @@ def _migrate(engine, revision: str, *, downgrade: bool = False) -> None:
 
 
 def _worker_metadata_context(connection):
-    """Compare the historical worker schema without future channel tables."""
+    """Compare the historical worker schema without later M3/M4 additions."""
 
     def include_object(_object, name, _type, _reflected, _compare_to):
-        return not (
-            isinstance(name, str)
-            and (
-                name.startswith(("channel_", "ix_channel_", "uq_channel_"))
-                or (_type == "column" and name in HISTORICAL_TASK_COLUMNS)
-            )
-        )
+        if isinstance(name, str):
+            if _type == "table" and name in CONVERSATION_TABLES:
+                return False
+            if name.startswith(
+                ("channel_", "ix_channel_", "uq_channel_")
+            ):
+                return False
+            if name in CONVERSATION_INDEXES:
+                return False
+            if name in CONVERSATION_CONSTRAINTS:
+                return False
+            if _type == "column" and name in (
+                HISTORICAL_TASK_COLUMNS
+                | {"conversation_id", "workspace_root"}
+            ):
+                return False
+            if _type == "column" and name == "project_id":
+                table = getattr(_object, "table", None)
+                if getattr(table, "name", None) in {"sessions", "tasks"}:
+                    return False
+        return True
 
     return MigrationContext.configure(
         connection,
@@ -342,9 +379,24 @@ def test_worker_schema_migration_and_constraints():
                 project_type="managed",
                 status="active",
             )
-            remote_session = SessionRecord(user=user, project=project, title="test", status="active")
-            db.add_all([user, project, remote_session])
+            db.add_all([user, project])
             db.flush()
+            session_id = uuid4()
+            db.execute(
+                text(
+                    "INSERT INTO sessions "
+                    "(id, user_id, project_id, title, status, created_at, "
+                    "updated_at) "
+                    "VALUES (:id, :user_id, :project_id, 'test', 'active', "
+                    ":now, :now)"
+                ),
+                {
+                    "id": session_id.hex,
+                    "user_id": user.id.hex,
+                    "project_id": project.id.hex,
+                    "now": now.replace(tzinfo=None),
+                },
+            )
             task_id = uuid4()
             second_task_id = uuid4()
             for legacy_task_id, description in (
@@ -361,7 +413,7 @@ def test_worker_schema_migration_and_constraints():
                     ),
                     {
                         "id": legacy_task_id.hex,
-                        "session_id": remote_session.id.hex,
+                        "session_id": session_id.hex,
                         "project_id": project.id.hex,
                         "user_id": user.id.hex,
                         "description": description,

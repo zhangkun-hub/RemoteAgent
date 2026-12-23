@@ -24,14 +24,19 @@ GENERIC_CODEX_READ_ONLY_PROFILE = "codex.generic.read_only"
 GENERIC_CODEX_WORKSPACE_WRITE_PROFILE = "codex.generic.workspace_write"
 MOCK_PROFILE = "mock.deterministic"
 
-GENERIC_CODEX_REQUIRED_CAPABILITIES = frozenset(
+GENERIC_CODEX_BASE_CAPABILITIES = frozenset(
     {
         "agent.unstructured_prompt",
         "network.model_provider",
         "credential.provider_injected",
-        "project.cwd_access",
         "host.read_boundary_unverified",
     }
+)
+GENERIC_CODEX_REQUIRED_CAPABILITIES = frozenset(
+    GENERIC_CODEX_BASE_CAPABILITIES | {"project.cwd_access"}
+)
+GENERIC_CODEX_WORKSPACE_REQUIRED_CAPABILITIES = frozenset(
+    GENERIC_CODEX_BASE_CAPABILITIES | {"workspace.cwd_access"}
 )
 GENERIC_CODEX_SANDBOX_CAPABILITIES = frozenset(
     {
@@ -43,6 +48,7 @@ MOCK_CAPABILITIES = frozenset({"mock.deterministic_no_external_io"})
 
 KNOWN_CAPABILITIES = (
     GENERIC_CODEX_REQUIRED_CAPABILITIES
+    | GENERIC_CODEX_WORKSPACE_REQUIRED_CAPABILITIES
     | GENERIC_CODEX_SANDBOX_CAPABILITIES
     | MOCK_CAPABILITIES
 )
@@ -225,7 +231,7 @@ GENERIC_CODEX_RULE = RegisteredRule(
     operation_type=GENERIC_AGENT_OPERATION,
     adapter_type="codex",
     environments=ALLOWED_ENVIRONMENTS,
-    required_capabilities=GENERIC_CODEX_REQUIRED_CAPABILITIES,
+    required_capabilities=GENERIC_CODEX_BASE_CAPABILITIES,
     optional_capabilities=GENERIC_CODEX_SANDBOX_CAPABILITIES,
     exact_capabilities=None,
     risk=RiskLevel.HIGH,
@@ -345,11 +351,24 @@ class PolicyEngine:
         rule: RegisteredRule,
     ) -> PolicyDecision:
         capabilities = context.execution_capabilities
-        if not rule.required_capabilities.issubset(capabilities):
+        project_access = "project.cwd_access" in capabilities
+        workspace_access = "workspace.cwd_access" in capabilities
+        if project_access and workspace_access:
+            return self._fail_context(context, "conflicting_capabilities")
+        if not project_access and not workspace_access:
             return self._fail_context(
                 context, "incomplete_capability_profile"
             )
-        extra = capabilities - rule.required_capabilities
+        required = (
+            GENERIC_CODEX_WORKSPACE_REQUIRED_CAPABILITIES
+            if workspace_access
+            else GENERIC_CODEX_REQUIRED_CAPABILITIES
+        )
+        if not required.issubset(capabilities):
+            return self._fail_context(
+                context, "incomplete_capability_profile"
+            )
+        extra = capabilities - required
         if extra - rule.optional_capabilities:
             return self._fail_context(
                 context, "unknown_capability_profile_member"

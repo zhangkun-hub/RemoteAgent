@@ -60,7 +60,7 @@ class AgentSessionRead(ORMModel):
 class SessionRead(ORMModel):
     id: UUID
     user_id: UUID
-    project_id: UUID
+    project_id: UUID | None
     title: str | None
     status: str
     last_activity_at: datetime | None

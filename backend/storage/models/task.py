@@ -29,7 +29,7 @@ class Task(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
 
     session_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True, native_uuid=False), ForeignKey("sessions.id", ondelete="RESTRICT"), nullable=False)
-    project_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True, native_uuid=False), ForeignKey("projects.id", ondelete="RESTRICT"), nullable=False)
+    project_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True, native_uuid=False), ForeignKey("projects.id", ondelete="RESTRICT"), nullable=True)
     user_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True, native_uuid=False), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
     agent_type: Mapped[str | None] = mapped_column(String(30), nullable=True)
     task_type: Mapped[str] = mapped_column(String(40), nullable=False)
@@ -59,7 +59,7 @@ class Task(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
 
     session: Mapped["SessionRecord"] = relationship(back_populates="tasks")
-    project: Mapped["Project"] = relationship(back_populates="tasks")
+    project: Mapped["Project | None"] = relationship(back_populates="tasks")
     user: Mapped["User"] = relationship(back_populates="tasks")
     events: Mapped[list["TaskEvent"]] = relationship(back_populates="task")
     approvals: Mapped[list["Approval"]] = relationship(back_populates="task")

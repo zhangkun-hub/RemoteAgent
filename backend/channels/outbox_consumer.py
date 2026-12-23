@@ -24,6 +24,8 @@ from backend.storage.models import (
     ChannelIdentity,
     ChannelOutboxMessage,
     ChannelTaskLink,
+    Conversation,
+    SessionRecord,
     Task,
     User,
 )
@@ -151,7 +153,36 @@ def _task_result_text(task: Task) -> tuple[str, bool]:
     return _SUCCESS_FALLBACK_MESSAGE, False
 
 
-def _task_status_message(task: Task) -> str:
+def _conversation_display_title(value: str | None) -> str:
+    if not isinstance(value, str):
+        return "未命名对话"
+    normalized = " ".join(
+        "".join(
+            character if ord(character) >= 32 else " "
+            for character in value
+        ).split()
+    )
+    if not normalized:
+        return "未命名对话"
+    if len(normalized) > 80:
+        return normalized[:79] + "…"
+    return normalized
+
+
+def _task_scope_line(
+    task: Task,
+    conversation_title: str | None = None,
+) -> str:
+    if task.project_id is not None:
+        return f"Project ID: {task.project_id}"
+    return f"对话：{_conversation_display_title(conversation_title)}"
+
+
+def _task_status_message(
+    task: Task,
+    *,
+    conversation_title: str | None = None,
+) -> str:
     description = _TASK_STATUS_DESCRIPTIONS.get(
         task.status,
         "未知任务状态。",
@@ -161,7 +192,7 @@ def _task_status_message(task: Task) -> str:
             "**任务状态**",
             f"Task ID: {task.id}",
             f"Task Status: {task.status}",
-            f"Project ID: {task.project_id}",
+            _task_scope_line(task, conversation_title),
             f"Session ID: {task.session_id}",
             f"Created At: {_format_task_timestamp(task.created_at)}",
             f"Started At: {_format_task_timestamp(task.started_at)}",
@@ -186,23 +217,37 @@ def _task_status_message(task: Task) -> str:
     return _bounded_markdown(f"{header}\n", "")
 
 
-def _render_task_success(task: Task) -> str:
+def _render_task_success(
+    task: Task,
+    *,
+    conversation_title: str | None = None,
+) -> str:
     body, stored_truncated = _task_result_text(task)
+    header_lines = ["任务已成功完成。"]
+    if task.project_id is None:
+        header_lines.append(
+            _task_scope_line(task, conversation_title)
+        )
+    header_lines.append(f"Task ID: {task.id}")
     return _bounded_markdown(
-        f"任务已成功完成。\nTask ID: {task.id}\n\n结果：\n",
+        "\n".join(header_lines) + "\n\n结果：\n",
         body,
         stored_truncated=stored_truncated,
     )
 
 
-def _render_natural_language_task_created(task: Task) -> str:
+def _render_natural_language_task_created(
+    task: Task,
+    *,
+    conversation_title: str | None = None,
+) -> str:
     description = _TASK_STATUS_DESCRIPTIONS.get(task.status)
     if description is None:
         raise _InvalidMessage("unsupported_message_format")
     return _bounded_markdown(
         "**任务已创建**\n"
         f"Task ID: {task.id}\n"
-        f"Project ID: {task.project_id}\n"
+        f"{_task_scope_line(task, conversation_title)}\n"
         f"Session ID: {task.session_id}\n"
         f"Task Status: {task.status}\n"
         f"说明：{description}\n",
@@ -210,7 +255,12 @@ def _render_natural_language_task_created(task: Task) -> str:
     )
 
 
-def _render_safe_message(claim: OutboxClaim, *, task: Task | None = None) -> str:
+def _render_safe_message(
+    claim: OutboxClaim,
+    *,
+    task: Task | None = None,
+    conversation_title: str | None = None,
+) -> str:
     """Regenerate text from fixed templates; never transmit payload directly."""
     kind = claim.message_kind
     payload = claim.payload_summary
@@ -229,7 +279,10 @@ def _render_safe_message(claim: OutboxClaim, *, task: Task | None = None) -> str
             raise _InvalidMessage("unsupported_message_format")
         if task is None or task.id != claim.task_id:
             raise _InvalidMessage("unsupported_message_format")
-        return _render_natural_language_task_created(task)
+        return _render_natural_language_task_created(
+            task,
+            conversation_title=conversation_title,
+        )
     if kind in {"inbound_command_rejected", "inbound_command_failed"}:
         if claim.task_id is not None or payload not in _COMMAND_RESPONSE_TEXTS:
             raise _InvalidMessage("unsupported_message_format")
@@ -246,14 +299,20 @@ def _render_safe_message(claim: OutboxClaim, *, task: Task | None = None) -> str
         if kind == "task_succeeded":
             if task is None or task.id != claim.task_id:
                 raise _InvalidMessage("unsupported_message_format")
-            return _render_task_success(task)
+            return _render_task_success(
+                task,
+                conversation_title=conversation_title,
+            )
         return expected
     if kind == "inbound_status_response":
         if claim.task_id is None or payload is not None:
             raise _InvalidMessage("unsupported_message_format")
         if task is None or task.id != claim.task_id:
             raise _InvalidMessage("unsupported_message_format")
-        return _task_status_message(task)
+        return _task_status_message(
+            task,
+            conversation_title=conversation_title,
+        )
     if kind == "inbound_task_unavailable":
         if claim.task_id is not None or payload is not None:
             raise _InvalidMessage("unsupported_message_format")
@@ -397,6 +456,7 @@ class ChannelOutboxConsumer:
                 return None, "recipient_inactive", False
 
             task: Task | None = None
+            conversation_title = None
             if claim.message_kind in {
                 "task_succeeded",
                 "inbound_status_response",
@@ -407,6 +467,25 @@ class ChannelOutboxConsumer:
                 task = db.get(Task, claim.task_id)
                 if task is None or task.user_id != identity.user_id:
                     return None, "unsupported_message_format", False
+                if task.project_id is None:
+                    remote_session = db.get(
+                        SessionRecord,
+                        task.session_id,
+                    )
+                    if (
+                        remote_session is not None
+                        and remote_session.user_id == task.user_id
+                        and remote_session.conversation_id is not None
+                    ):
+                        conversation = db.get(
+                            Conversation,
+                            remote_session.conversation_id,
+                        )
+                        if (
+                            conversation is not None
+                            and conversation.user_id == task.user_id
+                        ):
+                            conversation_title = conversation.title
                 if claim.message_kind in {
                     "task_succeeded",
                     "inbound_natural_language_task_created",
@@ -424,7 +503,11 @@ class ChannelOutboxConsumer:
                 if claim.task_id is not None:
                     return None, "unsupported_message_format", False
             try:
-                safe_text = _render_safe_message(claim, task=task)
+                safe_text = _render_safe_message(
+                    claim,
+                    task=task,
+                    conversation_title=conversation_title,
+                )
             except _InvalidMessage as error:
                 return None, error.error_code, False
             return _ValidatedDelivery(

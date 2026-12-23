@@ -9,6 +9,9 @@ from sqlalchemy.orm import Session
 
 from backend.services.db import transaction
 from backend.services.errors import DomainError
+from backend.services.conversation_projection import (
+    project_task_assistant_message,
+)
 from backend.security.policy_runtime import (
     PolicyExecutionError,
     require_queue_transition_evidence,
@@ -60,6 +63,10 @@ class TaskStateMachine:
         error_message: str | None = None,
     ) -> Task:
         with transaction(self.db):
+            # Production sessions use autoflush=False. Flush pending task fields
+            # (notably Worker-written final_answer) before the transition refresh
+            # and assistant-message projection read the row back.
+            self.db.flush()
             try:
                 reservation = self.db.execute(
                     update(Task)
@@ -104,4 +111,6 @@ class TaskStateMachine:
                 raise DomainError(409, "Task state changed concurrently; refresh and retry")
             self.db.refresh(task)
             append_event(self.db, task, event_type, content, metadata)
+            if new_status in TERMINAL_STATES:
+                project_task_assistant_message(self.db, task)
         return task

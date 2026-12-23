@@ -11,10 +11,11 @@ if TYPE_CHECKING:
 @dataclass(frozen=True)
 class TaskInput:
     id: UUID
-    project_id: UUID
+    project_id: UUID | None
     task_type: str
     description: str
     timeout_seconds: int | None
+    workspace_root: str | None = None
 
 
 @dataclass(frozen=True)

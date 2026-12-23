@@ -26,7 +26,15 @@ from backend.security.redaction import redact_metadata, redact_text
 from backend.services.result_validator import ResultValidator, ValidationError
 from backend.services.task_state_machine import TaskStateMachine, append_event
 from backend.settings import Settings, get_settings
-from backend.storage.models import Approval, Project, SessionRecord, Task, TaskEvent, User
+from backend.storage.models import (
+    Approval,
+    Conversation,
+    Project,
+    SessionRecord,
+    Task,
+    TaskEvent,
+    User,
+)
 from backend.storage.models.base import utc_now
 
 
@@ -46,7 +54,7 @@ class TaskService:
         self,
         user: User,
         *,
-        project_id: UUID,
+        project_id: UUID | None,
         session_id: UUID,
         agent_type: str | None,
         task_type: str,
@@ -73,7 +81,7 @@ class TaskService:
         self,
         user: User,
         *,
-        project_id: UUID,
+        project_id: UUID | None,
         session_id: UUID,
         task_type: str = "mock",
         description: str,
@@ -99,7 +107,7 @@ class TaskService:
         self,
         user: User,
         *,
-        project_id: UUID,
+        project_id: UUID | None,
         session_id: UUID,
         agent_type: str | None,
         task_type: str,
@@ -133,6 +141,9 @@ class TaskService:
                 self.settings,
                 task_type=task_type,
                 operation_type=operation_type,
+                access_scope=(
+                    "workspace" if project_id is None else "project"
+                ),
             )
             decision = self.policy_engine.evaluate(policy_context)
         except PolicyEvaluationError:
@@ -158,30 +169,140 @@ class TaskService:
         decision_snapshot = policy_decision_snapshot(decision)
         approval_required = decision.approval_required
         with transaction(self.db):
-            self.db.execute(
-                update(Project)
-                .where(Project.id == project_id, Project.owner_id == user.id)
-                .values(updated_at=Project.updated_at)
-            )
-            project = self.db.scalar(select(Project).where(Project.id == project_id, Project.owner_id == user.id))
-            if project is None:
-                raise DomainError(404, "Project not found")
-            session = self.db.scalar(select(SessionRecord).where(SessionRecord.id == session_id, SessionRecord.user_id == user.id))
-            if session is None:
-                raise DomainError(404, "Session not found")
-            if session.project_id != project.id:
-                raise DomainError(409, "Session does not belong to the requested project")
-            if session.status != "active":
-                raise DomainError(409, "Session is closed")
-            if project.status != "active":
-                raise DomainError(409, "Project is inactive")
-            active_project = self.db.execute(update(Project).where(Project.id == project.id, Project.status == "active").values(updated_at=Project.updated_at))
-            active_session = self.db.execute(update(SessionRecord).where(SessionRecord.id == session.id, SessionRecord.status == "active").values(updated_at=SessionRecord.updated_at))
-            if active_project.rowcount != 1 or active_session.rowcount != 1:
-                raise DomainError(409, "Project or session became inactive; retry")
+            project: Project | None = None
+            if project_id is not None:
+                self.db.execute(
+                    update(Project)
+                    .where(
+                        Project.id == project_id,
+                        Project.owner_id == user.id,
+                    )
+                    .values(updated_at=Project.updated_at)
+                )
+                project = self.db.scalar(
+                    select(Project).where(
+                        Project.id == project_id,
+                        Project.owner_id == user.id,
+                    )
+                )
+                if project is None:
+                    raise DomainError(404, "Project not found")
+                session = self.db.scalar(
+                    select(SessionRecord).where(
+                        SessionRecord.id == session_id,
+                        SessionRecord.user_id == user.id,
+                    )
+                )
+                if session is None:
+                    raise DomainError(404, "Session not found")
+                if session.project_id != project.id:
+                    raise DomainError(
+                        409,
+                        "Session does not belong to the requested project",
+                    )
+                if session.status != "active":
+                    raise DomainError(409, "Session is closed")
+                if project.status != "active":
+                    raise DomainError(409, "Project is inactive")
+                active_project = self.db.execute(
+                    update(Project)
+                    .where(
+                        Project.id == project.id,
+                        Project.status == "active",
+                    )
+                    .values(updated_at=Project.updated_at)
+                )
+                active_session = self.db.execute(
+                    update(SessionRecord)
+                    .where(
+                        SessionRecord.id == session.id,
+                        SessionRecord.status == "active",
+                    )
+                    .values(updated_at=SessionRecord.updated_at)
+                )
+                if (
+                    active_project.rowcount != 1
+                    or active_session.rowcount != 1
+                ):
+                    raise DomainError(
+                        409,
+                        "Project or session became inactive; retry",
+                    )
+            else:
+                self.db.execute(
+                    update(SessionRecord)
+                    .where(
+                        SessionRecord.id == session_id,
+                        SessionRecord.user_id == user.id,
+                    )
+                    .values(updated_at=SessionRecord.updated_at)
+                )
+                session = self.db.scalar(
+                    select(SessionRecord)
+                    .where(
+                        SessionRecord.id == session_id,
+                        SessionRecord.user_id == user.id,
+                    )
+                    .execution_options(populate_existing=True)
+                )
+                if session is None:
+                    raise DomainError(404, "Session not found")
+                if session.project_id is not None:
+                    raise DomainError(
+                        409,
+                        "Session requires a project for this task",
+                    )
+                if session.status != "active":
+                    raise DomainError(409, "Session is closed")
+                if (
+                    session.conversation_id is None
+                    or not session.workspace_root
+                ):
+                    raise DomainError(
+                        409,
+                        "Projectless session is missing its workspace",
+                    )
+                conversation = self.db.scalar(
+                    select(Conversation).where(
+                        Conversation.id == session.conversation_id,
+                        Conversation.user_id == user.id,
+                    )
+                )
+                if conversation is None:
+                    raise DomainError(404, "Conversation not found")
+                if conversation.status != "active":
+                    raise DomainError(409, "Conversation is inactive")
+                active_conversation = self.db.execute(
+                    update(Conversation)
+                    .where(
+                        Conversation.id == conversation.id,
+                        Conversation.user_id == user.id,
+                        Conversation.status == "active",
+                    )
+                    .values(updated_at=Conversation.updated_at)
+                )
+                active_session = self.db.execute(
+                    update(SessionRecord)
+                    .where(
+                        SessionRecord.id == session.id,
+                        SessionRecord.user_id == user.id,
+                        SessionRecord.project_id.is_(None),
+                        SessionRecord.status == "active",
+                        SessionRecord.workspace_root.is_not(None),
+                    )
+                    .values(updated_at=SessionRecord.updated_at)
+                )
+                if (
+                    active_conversation.rowcount != 1
+                    or active_session.rowcount != 1
+                ):
+                    raise DomainError(
+                        409,
+                        "Conversation or session became inactive; retry",
+                    )
             task = Task(
                 session_id=session.id,
-                project_id=project.id,
+                project_id=project.id if project is not None else None,
                 user_id=user.id,
                 agent_type=agent_type,
                 task_type=task_type,
@@ -205,27 +326,35 @@ class TaskService:
                 decision_snapshot,
             )
             if approval_required:
+                request_details = {
+                    "task_type": task_type,
+                    "description": redact_text(description),
+                    "policy": {
+                        "risk": decision.risk.value,
+                        "approval_scope": decision.approval_scope.value,
+                        "rule_id": decision.rule_id,
+                        "rule_version": decision.rule_version,
+                        "operation_type": decision.operation_type,
+                        "adapter_type": decision.adapter_type,
+                        "execution_profile_id": (
+                            decision.execution_profile_id
+                        ),
+                    },
+                }
+                if project is not None:
+                    request_details["project_id"] = str(project.id)
+                else:
+                    request_details["project_id"] = None
+                    request_details["workspace_scope"] = "conversation"
+                    request_details["conversation_id"] = str(
+                        session.conversation_id
+                    )
                 approval = Approval(
                     task_id=task.id,
                     approval_type="task_execution",
                     status="pending",
                     requested_by=user.id,
-                    request_details={
-                        "task_type": task_type,
-                        "project_id": str(project.id),
-                        "description": redact_text(description),
-                        "policy": {
-                            "risk": decision.risk.value,
-                            "approval_scope": decision.approval_scope.value,
-                            "rule_id": decision.rule_id,
-                            "rule_version": decision.rule_version,
-                            "operation_type": decision.operation_type,
-                            "adapter_type": decision.adapter_type,
-                            "execution_profile_id": (
-                                decision.execution_profile_id
-                            ),
-                        },
-                    },
+                    request_details=request_details,
                 )
                 self.db.add(approval)
                 self.db.flush()

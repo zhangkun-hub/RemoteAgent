@@ -1,4 +1,5 @@
 import json
+import os
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -9,10 +10,14 @@ from sqlalchemy.orm import sessionmaker
 from backend.adapters.base import AdapterResult, TaskCancelled, TaskInput, TaskTimedOut
 from backend.adapters.codex_adapter import CodexAdapter
 from backend.adapters.codex_cli import CodexCliError, CodexCliPaths
+from backend.services.conversation_workspace_service import (
+    ConversationWorkspaceService,
+)
 from backend.services.task_state_machine import TaskStateMachine, append_event
 from backend.settings import Settings
 from backend.storage.models import (
     Base,
+    Conversation,
     Project,
     SessionRecord,
     Task,
@@ -68,6 +73,61 @@ def seed_codex_task(factory, root, *, agent_type="codex", timeout=None, descript
         db.add_all([user, project, remote_session, task])
         db.commit()
         return task.id, user.id, remote_session.id, project.id
+
+
+def seed_projectless_codex_task(
+    factory,
+    conversation_id,
+    workspace_root,
+    *,
+    description="hello in workspace",
+):
+    with factory() as db:
+        user = User(
+            username=f"u-{uuid4().hex}",
+            display_name="Projectless Codex test",
+            status="active",
+        )
+        db.add(user)
+        db.flush()
+        conversation = Conversation(
+            id=conversation_id,
+            user_id=user.id,
+            title="Projectless Codex",
+        )
+        db.add(conversation)
+        db.flush()
+        remote_session = SessionRecord(
+            user_id=user.id,
+            project_id=None,
+            conversation_id=conversation_id,
+            workspace_root=str(workspace_root),
+            status="active",
+            title="projectless",
+        )
+        db.add(remote_session)
+        db.flush()
+        task = Task(
+            user_id=user.id,
+            project_id=None,
+            session_id=remote_session.id,
+            agent_type="codex",
+            task_type="codex",
+            description=description,
+            priority=5,
+            timeout_seconds=30,
+            status="running",
+            queued_at=utc_now(),
+            policy_decision_required=False,
+        )
+        db.add(task)
+        db.commit()
+        return (
+            task.id,
+            user.id,
+            remote_session.id,
+            conversation_id,
+        )
 
 
 def make_cli_paths(tmp_path, version="0.148.0"):
@@ -175,6 +235,113 @@ def test_new_session_succeeds_and_persists_thread_id(db_factory, tmp_path):
         )
         assert agent is not None and agent.native_session_id == "thread-abc"
     assert any(kind == "agent.output" for kind, _c, _m in events)
+
+
+def test_projectless_task_uses_validated_session_workspace_as_cwd(
+    db_factory,
+    tmp_path,
+):
+    workspace_root = tmp_path / "workspaces"
+    conversation_id = uuid4()
+    settings = Settings(
+        codex_output_poll_interval=0.01,
+        conversation_workspace_root=str(workspace_root),
+    )
+    workspace = ConversationWorkspaceService(settings).ensure_workspace(
+        conversation_id
+    )
+    task_id, _user_id, session_id, _conversation_id = (
+        seed_projectless_codex_task(
+            db_factory,
+            conversation_id,
+            workspace,
+        )
+    )
+    adapter = CodexAdapter(
+        db_factory,
+        settings,
+        cli_paths=make_cli_paths(tmp_path / "cli-projectless"),
+        project_root=tmp_path,
+    )
+    class ProtectedStartSupervisor(FakeSupervisor):
+        def start(self, command, *, cwd=None, env=None, stdio=False):
+            self.removal_blocked = False
+            try:
+                os.rmdir(cwd)
+            except OSError:
+                self.removal_blocked = True
+            return super().start(
+                command,
+                cwd=cwd,
+                env=env,
+                stdio=stdio,
+            )
+
+    supervisor = ProtectedStartSupervisor(stdout=jsonl())
+
+    result = adapter.execute(
+        TaskInput(
+            task_id,
+            None,
+            "codex",
+            "inspect workspace",
+            30,
+            str(tmp_path / "untrusted-task-input-cwd"),
+        ),
+        emit=lambda _t, _c, _m: None,
+        cancellation_requested=lambda: False,
+        process_supervisor=supervisor,
+    )
+
+    assert result.succeeded is True
+    assert supervisor.cwd == str(workspace)
+    assert supervisor.removal_blocked is True
+    cwd_index = supervisor.argv.index("-C")
+    assert supervisor.argv[cwd_index + 1] == str(workspace)
+    assert "--skip-git-repo-check" not in supervisor.argv
+    with db_factory() as db:
+        task = db.get(Task, task_id)
+        assert task.project_id is None
+        agent = db.scalar(
+            select(AgentSession).where(
+                AgentSession.session_id == session_id,
+                AgentSession.agent_type == "codex",
+            )
+        )
+        assert agent is not None
+        assert agent.working_directory == str(workspace)
+    renamed = workspace.with_name("renamed-after-codex-start")
+    workspace.rename(renamed)
+    assert renamed.is_dir()
+
+
+def test_project_task_keeps_using_project_root_as_cwd(
+    db_factory,
+    tmp_path,
+):
+    project_root = tmp_path / "project-root"
+    project_root.mkdir()
+    task_id, _user_id, _session_id, project_id = seed_codex_task(
+        db_factory,
+        project_root,
+    )
+    adapter = CodexAdapter(
+        db_factory,
+        Settings(codex_output_poll_interval=0.01),
+        cli_paths=make_cli_paths(tmp_path / "cli-project"),
+        project_root=tmp_path,
+    )
+    supervisor = FakeSupervisor(stdout=jsonl())
+
+    result = adapter.execute(
+        TaskInput(task_id, project_id, "codex", "hello", 30),
+        emit=lambda _t, _c, _m: None,
+        cancellation_requested=lambda: False,
+        process_supervisor=supervisor,
+    )
+
+    assert result.succeeded is True
+    assert supervisor.cwd == str(project_root.resolve())
 
 
 def test_codex_adapter_redacts_exact_provider_secret_from_all_outputs(

@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     auth_last_seen_update_seconds: float = Field(default=300.0, ge=0, le=3600)
     allowed_project_roots: list[str] = Field(default_factory=list)
     managed_projects_root: str = "D:/RemoteAgent/projects"
+    conversation_workspace_root: str = "D:/RemoteAgentData/Workspace"
     connector_runtime_enabled: bool = False
     connector_runtime_poll_interval_seconds: float = Field(
         default=1.0,

@@ -31,7 +31,7 @@ from backend.storage.models.base import utc_now
 PREVIOUS_REVISION = "a8f3c2d9e4b1"
 CHANNEL_REVISION = "c1a7e6d4b902"
 WECOM_APP_REVISION = "4b2f8c7d9e1a"
-HEAD_REVISION = "2f6b9c4d8e1a"
+HEAD_REVISION = "9c6a4e2b7d10"
 
 
 def _migrate(engine, revision: str, *, downgrade: bool = False) -> None:
@@ -77,14 +77,24 @@ def test_channel_schema_migration_and_constraints(tmp_path: Path):
                 project_type="managed",
                 status="active",
             )
-            remote_session = SessionRecord(
-                user=user,
-                project=project,
-                title="schema-session",
-                status="active",
-            )
-            db.add_all([user, project, remote_session])
+            db.add_all([user, project])
             db.flush()
+            session_id = uuid4()
+            db.execute(
+                text(
+                    "INSERT INTO sessions "
+                    "(id, user_id, project_id, title, status, created_at, "
+                    "updated_at) "
+                    "VALUES (:id, :user_id, :project_id, 'schema-session', "
+                    "'active', :now, :now)"
+                ),
+                {
+                    "id": session_id.hex,
+                    "user_id": user.id.hex,
+                    "project_id": project.id.hex,
+                    "now": utc_now().replace(tzinfo=None),
+                },
+            )
             task_id = uuid4()
             db.execute(
                 text(
@@ -97,7 +107,7 @@ def test_channel_schema_migration_and_constraints(tmp_path: Path):
                 ),
                 {
                     "id": task_id.hex,
-                    "session_id": remote_session.id.hex,
+                    "session_id": session_id.hex,
                     "project_id": project.id.hex,
                     "user_id": user.id.hex,
                     "now": utc_now().replace(tzinfo=None),
@@ -121,7 +131,6 @@ def test_channel_schema_migration_and_constraints(tmp_path: Path):
             db.commit()
             user_id = user.id
             project_id = project.id
-            session_id = remote_session.id
             approval_id = approval.id
             task_event_id = task_event.id
 
@@ -145,6 +154,9 @@ def test_channel_schema_migration_and_constraints(tmp_path: Path):
             "channel_task_links",
             "channel_outbox_messages",
             "channel_callback_inbox",
+            "conversations",
+            "conversation_messages",
+            "conversation_channel_bindings",
             "alembic_version",
         }
 

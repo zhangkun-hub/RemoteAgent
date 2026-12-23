@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from uuid import UUID, uuid4
 
 from sqlalchemy import Integer, cast, exists, func, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from backend.security.policy_runtime import (
     PolicyExecutionError,
@@ -54,7 +54,22 @@ class Scheduler:
             if worker_result.rowcount != 1:
                 raise DomainError(409, "Worker is not idle or its instance has changed")
 
-            running_projects = select(Task.project_id).where(Task.status == "running")
+            project_running_task = aliased(Task)
+            session_running_task = aliased(Task)
+            project_slot_taken = exists(
+                select(project_running_task.id).where(
+                    Task.project_id.is_not(None),
+                    project_running_task.status == "running",
+                    project_running_task.project_id == Task.project_id,
+                )
+            )
+            session_slot_taken = exists(
+                select(session_running_task.id).where(
+                    Task.project_id.is_(None),
+                    session_running_task.status == "running",
+                    session_running_task.session_id == Task.session_id,
+                )
+            )
             blocked = exists(
                 select(TaskEvent.id).where(
                     TaskEvent.task_id == Task.id,
@@ -66,7 +81,8 @@ class Scheduler:
                     select(Task)
                     .where(
                         Task.status == "queued",
-                        Task.project_id.not_in(running_projects),
+                        ~project_slot_taken,
+                        ~session_slot_taken,
                         ~blocked,
                     )
                     .order_by(

@@ -11,6 +11,9 @@ from backend.security.policy_runtime import (
 )
 from backend.services.db import transaction
 from backend.services.errors import DomainError
+from backend.services.conversation_projection import (
+    project_task_assistant_message,
+)
 from backend.services.task_state_machine import append_event
 from backend.storage.models import Approval, Task, User
 from backend.storage.models.base import utc_now
@@ -90,4 +93,6 @@ class ApprovalService:
             append_event(self.db, task, "task.approval_approved" if approve else "task.approval_rejected", reason)
             if approve:
                 append_event(self.db, task, "task.queued", "Task queued after approval")
+            else:
+                project_task_assistant_message(self.db, task)
         return approval

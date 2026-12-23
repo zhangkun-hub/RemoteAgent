@@ -19,7 +19,15 @@ from backend.channels.parent_runtime import (
 from backend.logging_config import configure_logging
 from backend.settings import Settings, get_settings, validate_auth_settings
 from backend.storage.database import SessionLocal
-from backend.api.routes import admin, approvals, auth, projects, sessions, tasks
+from backend.api.routes import (
+    admin,
+    approvals,
+    auth,
+    conversations,
+    projects,
+    sessions,
+    tasks,
+)
 from backend.services.errors import DomainError
 
 logger = logging.getLogger(__name__)
@@ -197,6 +205,7 @@ app.include_router(projects.router)
 app.include_router(sessions.router)
 app.include_router(tasks.router)
 app.include_router(approvals.router)
+app.include_router(conversations.router)
 
 
 @app.exception_handler(DomainError)

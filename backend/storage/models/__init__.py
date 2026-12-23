@@ -12,6 +12,11 @@ from backend.storage.models.channel_identity import ChannelIdentity
 from backend.storage.models.channel_inbound_message import ChannelInboundMessage
 from backend.storage.models.channel_outbox_message import ChannelOutboxMessage
 from backend.storage.models.channel_task_link import ChannelTaskLink
+from backend.storage.models.conversation import Conversation
+from backend.storage.models.conversation_channel_binding import (
+    ConversationChannelBinding,
+)
+from backend.storage.models.conversation_message import ConversationMessage
 from backend.storage.models.project import Project
 from backend.storage.models.session import SessionRecord
 from backend.storage.models.task import Task
@@ -33,6 +38,9 @@ __all__ = [
     "ChannelInboundMessage",
     "ChannelOutboxMessage",
     "ChannelTaskLink",
+    "Conversation",
+    "ConversationChannelBinding",
+    "ConversationMessage",
     "Project",
     "SessionRecord",
     "Task",

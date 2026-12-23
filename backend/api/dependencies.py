@@ -8,6 +8,7 @@ from uuid import UUID
 
 from fastapi import Depends, Request
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from backend.services.auth_service import AuthService
@@ -51,10 +52,31 @@ def get_current_auth_context(
 
     token = request.cookies.get(session_cookie_name(settings))
     if token:
-        resolved = AuthService(db, settings).resolve_session(token)
-        if resolved is None:
-            raise DomainError(401, "Authentication required")
-        user, auth_session = resolved
+        auth_db = Session(
+            bind=db.get_bind(),
+            autoflush=False,
+            expire_on_commit=False,
+        )
+        try:
+            try:
+                resolved = AuthService(
+                    auth_db,
+                    settings,
+                ).resolve_session(token)
+                if resolved is None:
+                    raise DomainError(401, "Authentication required")
+                auth_db.commit()
+            except DomainError:
+                raise
+            except SQLAlchemyError as exc:
+                auth_db.rollback()
+                raise DomainError(
+                    503,
+                    "Authentication state unavailable",
+                ) from exc
+            user, auth_session = resolved
+        finally:
+            auth_db.close()
         return AuthContext(
             user=user,
             auth_session=auth_session,

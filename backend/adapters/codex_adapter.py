@@ -38,8 +38,16 @@ from backend.security.redaction import (
     secret_values_from_env,
 )
 from backend.services.session_service import SessionService
+from backend.services.conversation_workspace_service import (
+    ConversationWorkspaceService,
+)
+from backend.services.errors import DomainError
+from backend.services.workspace_directory_guard import (
+    DirectoryGuardError,
+    WorkspaceDirectoryLease,
+)
 from backend.settings import Settings
-from backend.storage.models import AgentSession, Project, Task, User
+from backend.storage.models import AgentSession, Task, User
 
 logger = logging.getLogger(__name__)
 
@@ -87,43 +95,76 @@ class CodexAdapter:
         paths.validate(self.project_root)
         paths.verify_version()
 
-        working_directory, native_session_id, agent_session_id, session_id, user_id = (
-            self._prepare_agent_session(task.id)
-        )
-        argv = build_argv(
-            paths,
-            cwd=working_directory,
-            sandbox=self.sandbox,
-            resume_id=native_session_id,
-            model=spec.model,
-            skip_git_repo_check=self.settings.codex_skip_git_repo_check,
-        )
-        assert_no_forbidden_arguments(argv)
-        provider_env = build_provider_env(self.settings, spec)
-        redaction_secrets = secret_values_from_env(provider_env)
-        env = build_env(paths, extra=provider_env)
-
-        def safe_emit(
-            event_type: str,
-            content: str | None,
-            metadata: dict | None,
-        ) -> None:
-            emit(
-                event_type,
-                redact_text(content, redaction_secrets)
-                if content is not None
-                else None,
-                redact_metadata(metadata, redaction_secrets)
-                if metadata is not None
-                else None,
-            )
-
-        safe_emit("task.progress", "Starting Codex CLI", {"agent": "codex", "phase": "start"})
+        workspace_lease = None
         try:
-            managed = process_supervisor.start(argv, cwd=working_directory, env=env, stdio=True)
-        except Exception as exc:
-            detail = redact_text(str(exc), redaction_secrets)
-            raise CodexCliError(f"Could not start Codex CLI: {detail}") from None
+            (
+                working_directory,
+                native_session_id,
+                agent_session_id,
+                session_id,
+                user_id,
+                workspace_lease,
+            ) = self._prepare_agent_session(task.id)
+            argv = build_argv(
+                paths,
+                cwd=working_directory,
+                sandbox=self.sandbox,
+                resume_id=native_session_id,
+                model=spec.model,
+                skip_git_repo_check=self.settings.codex_skip_git_repo_check,
+            )
+            assert_no_forbidden_arguments(argv)
+            provider_env = build_provider_env(self.settings, spec)
+            redaction_secrets = secret_values_from_env(provider_env)
+            env = build_env(paths, extra=provider_env)
+
+            def safe_emit(
+                event_type: str,
+                content: str | None,
+                metadata: dict | None,
+            ) -> None:
+                emit(
+                    event_type,
+                    redact_text(content, redaction_secrets)
+                    if content is not None
+                    else None,
+                    redact_metadata(metadata, redaction_secrets)
+                    if metadata is not None
+                    else None,
+                )
+
+            safe_emit(
+                "task.progress",
+                "Starting Codex CLI",
+                {"agent": "codex", "phase": "start"},
+            )
+            managed = None
+            try:
+                if workspace_lease is not None:
+                    workspace_lease.assert_current()
+                managed = process_supervisor.start(
+                    argv,
+                    cwd=working_directory,
+                    env=env,
+                    stdio=True,
+                )
+                if workspace_lease is not None:
+                    workspace_lease.assert_current()
+            except DirectoryGuardError as exc:
+                if managed is not None:
+                    try:
+                        process_supervisor.terminate(managed)
+                    except Exception:
+                        pass
+                raise CodexCliError(
+                    "Workspace protection failed during process start"
+                ) from None
+            except Exception as exc:
+                detail = redact_text(str(exc), redaction_secrets)
+                raise CodexCliError(f"Could not start Codex CLI: {detail}") from None
+        finally:
+            if workspace_lease is not None:
+                workspace_lease.close()
 
         if not self._deliver_prompt(process_supervisor, task.description.encode("utf-8")):
             process_supervisor.terminate(managed)
@@ -354,39 +395,106 @@ class CodexAdapter:
         except Exception:
             logger.exception("Could not persist Codex native_session_id session_id=%s", session_id)
 
-    def _prepare_agent_session(self, task_id: UUID) -> tuple[str, UUID | None, UUID | None, UUID, UUID]:
+    def _prepare_agent_session(
+        self,
+        task_id: UUID,
+    ) -> tuple[
+        str,
+        UUID | None,
+        UUID | None,
+        UUID,
+        UUID,
+        WorkspaceDirectoryLease | None,
+    ]:
+        workspace_lease = None
         with self.session_factory() as db:
             task = db.scalar(
                 select(Task)
                 .where(Task.id == task_id)
                 .options(selectinload(Task.user), selectinload(Task.project), selectinload(Task.session))
             )
-            if task is None or task.user is None or task.project is None:
-                raise CodexCliError("Task or its owner/project is missing")
+            if task is None or task.user is None or task.session is None:
+                raise CodexCliError(
+                    "Task or its owner/session is missing"
+                )
             if task.agent_type not in (None, "codex"):
                 raise CodexCliError(f"CodexAdapter cannot run agent_type {task.agent_type!r}")
-            if task.project.status != "active":
-                raise CodexCliError("Project is not active")
-            root = Path(task.project.root_path).resolve()
-            if not root.is_dir():
-                raise CodexCliError("Project root directory does not exist")
-            working_directory = str(root)
-            agent = db.scalar(
-                select(AgentSession).where(
-                    AgentSession.session_id == task.session_id,
-                    AgentSession.agent_type == "codex",
-                    AgentSession.working_directory == working_directory,
+            if task.project_id is not None:
+                if task.project is None:
+                    raise CodexCliError("Task project is missing")
+                if task.project.status != "active":
+                    raise CodexCliError("Project is not active")
+                root = Path(task.project.root_path).resolve()
+                if not root.is_dir():
+                    raise CodexCliError(
+                        "Project root directory does not exist"
+                    )
+                working_directory = str(root)
+            else:
+                remote_session = task.session
+                if (
+                    remote_session.user_id != task.user_id
+                    or remote_session.project_id is not None
+                    or remote_session.conversation_id is None
+                    or not remote_session.workspace_root
+                    or remote_session.status != "active"
+                ):
+                    raise CodexCliError(
+                        "Projectless session context is invalid"
+                    )
+                try:
+                    workspace_lease = ConversationWorkspaceService(
+                        self.settings
+                    ).acquire_existing_workspace(
+                        remote_session.workspace_root,
+                        remote_session.conversation_id,
+                    )
+                    workspace = workspace_lease.target_path
+                except (DirectoryGuardError, DomainError) as exc:
+                    if workspace_lease is not None:
+                        workspace_lease.close()
+                    raise CodexCliError(
+                        "Projectless workspace is unavailable"
+                    ) from exc
+                working_directory = str(workspace)
+            try:
+                agent = db.scalar(
+                    select(AgentSession).where(
+                        AgentSession.session_id == task.session_id,
+                        AgentSession.agent_type == "codex",
+                        AgentSession.working_directory == working_directory,
+                    )
                 )
-            )
-            if agent is None:
-                record = SessionService(db).create_agent_session(
-                    task.user,
+                if agent is None:
+                    record = SessionService(
+                        db,
+                        self.settings,
+                    ).create_agent_session(
+                        task.user,
+                        task.session_id,
+                        agent_type="codex",
+                        working_directory=working_directory,
+                        native_session_id=None,
+                    )
+                    db.commit()
+                    return (
+                        working_directory,
+                        None,
+                        record.id,
+                        task.session_id,
+                        task.user.id,
+                        workspace_lease,
+                    )
+                native = agent.native_session_id if agent.status == "active" else None
+                return (
+                    working_directory,
+                    native,
+                    agent.id,
                     task.session_id,
-                    agent_type="codex",
-                    working_directory=working_directory,
-                    native_session_id=None,
+                    task.user.id,
+                    workspace_lease,
                 )
-                db.commit()
-                return working_directory, None, record.id, task.session_id, task.user.id
-            native = agent.native_session_id if agent.status == "active" else None
-            return working_directory, native, agent.id, task.session_id, task.user.id
+            except Exception:
+                if workspace_lease is not None:
+                    workspace_lease.close()
+                raise

@@ -30,6 +30,7 @@ from backend.services.auth_service import AuthService
 from backend.services.errors import DomainError
 from backend.settings import Settings, get_settings, validate_auth_settings
 from backend.storage.database import get_db
+from backend.storage.models import User
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -168,8 +169,11 @@ def change_password(
     db: Session = Depends(get_db),
 ):
     settings = get_settings()
+    current_user = db.get(User, context.user.id)
+    if current_user is None or current_user.status != "active":
+        raise DomainError(401, "Authentication required")
     AuthService(db, settings).change_password(
-        context.user,
+        current_user,
         payload.current_password,
         payload.new_password,
         ip_address=_client_ip(request),

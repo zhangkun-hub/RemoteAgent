@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import case, select, update
+from sqlalchemy import case, exists, select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import sessionmaker
 
@@ -21,6 +21,9 @@ from backend.process.ipc import ExecutionLost, SupervisorClient, SupervisorNotRe
 from backend.process.supervisor import ProcessSupervisor
 from backend.security.policy_runtime import resolve_execution_profile
 from backend.security.redaction import redact_text
+from backend.services.conversation_workspace_service import (
+    ConversationWorkspaceService,
+)
 from backend.services.db import transaction
 from backend.services.errors import DomainError
 from backend.services.project_file_access import FileSystemAccessError, FileSystemContext
@@ -30,9 +33,20 @@ from backend.services.result_validator import (
     ValidationError,
     ValidationReport,
 )
-from backend.services.task_state_machine import TaskStateMachine, append_event
+from backend.services.task_state_machine import (
+    TERMINAL_STATES,
+    TaskStateMachine,
+    append_event,
+)
 from backend.settings import Settings
-from backend.storage.models import Project, Task, TaskEvent, Worker as WorkerRecord
+from backend.storage.models import (
+    Conversation,
+    Project,
+    SessionRecord,
+    Task,
+    TaskEvent,
+    Worker as WorkerRecord,
+)
 from backend.storage.models.base import utc_now
 from backend.workers.scheduler import ExecutionClaim, Scheduler
 
@@ -409,7 +423,7 @@ class Worker:
             raise ValidationSpecInvalid(f"invalid persisted validation spec: {exc}") from exc
 
     def _load_project_root(self, task_id: UUID) -> str:
-        """Load the Task's Project Root from trusted Project data."""
+        """Load the Task's validated Project or Projectless execution root."""
         try:
             with self.session_factory() as db:
                 task = db.get(Task, task_id)
@@ -417,8 +431,36 @@ class Worker:
                     raise ValidationSpecStorageUnavailable(
                         "task not found while loading project root"
                     )
+                if task.project_id is None:
+                    session = db.get(SessionRecord, task.session_id)
+                    if (
+                        session is None
+                        or session.user_id != task.user_id
+                        or session.project_id is not None
+                        or session.conversation_id is None
+                        or not session.workspace_root
+                    ):
+                        raise ValidationSpecStorageUnavailable(
+                            "projectless session is missing its workspace"
+                        )
+                    try:
+                        workspace = ConversationWorkspaceService(
+                            self.settings
+                        ).validate_existing_workspace(
+                            session.workspace_root,
+                            session.conversation_id,
+                        )
+                    except DomainError as exc:
+                        raise FileSystemAccessError(
+                            "workspace is unavailable"
+                        ) from exc
+                    return str(workspace)
                 project = db.get(Project, task.project_id)
-                if project is None or not project.root_path:
+                if (
+                    project is None
+                    or not project.root_path
+                    or project.owner_id != task.user_id
+                ):
                     raise ValidationSpecStorageUnavailable(
                         "project not found while loading project root"
                     )
@@ -648,13 +690,84 @@ class Worker:
             if task is None:
                 logger.error("Claimed task disappeared worker_id=%s task_id=%s", self.worker_id, task_id)
                 return
-            task_input = TaskInput(
-                id=task.id,
-                project_id=task.project_id,
-                task_type=task.task_type,
-                description=task.description,
-                timeout_seconds=task.timeout_seconds,
+            remote_session = db.get(SessionRecord, task.session_id)
+            task_id_value = task.id
+            task_project_id = task.project_id
+            task_type = task.task_type
+            task_description = task.description
+            task_timeout = task.timeout_seconds
+            task_user_id = task.user_id
+            task_status = task.status
+            session_conversation_id = (
+                remote_session.conversation_id
+                if remote_session is not None
+                else None
             )
+            session_workspace_root = (
+                remote_session.workspace_root
+                if remote_session is not None
+                else None
+            )
+            session_project_id = (
+                remote_session.project_id
+                if remote_session is not None
+                else None
+            )
+            session_user_id = (
+                remote_session.user_id
+                if remote_session is not None
+                else None
+            )
+            session_status = (
+                remote_session.status
+                if remote_session is not None
+                else None
+            )
+            project = (
+                db.get(Project, task_project_id)
+                if task_project_id is not None
+                else None
+            )
+            project_status = project.status if project is not None else None
+            project_owner_id = (
+                project.owner_id if project is not None else None
+            )
+            conversation = None
+            if task_project_id is None and session_conversation_id is not None:
+                conversation = db.get(
+                    Conversation,
+                    session_conversation_id,
+                )
+            conversation_status = (
+                conversation.status
+                if conversation is not None
+                else None
+            )
+            conversation_user_id = (
+                conversation.user_id
+                if conversation is not None
+                else None
+            )
+
+        if task_status != "running":
+            if task_status in TERMINAL_STATES:
+                if not self._confirm_execution_stopped(claim):
+                    logger.error(
+                        "Could not confirm stopped execution for terminal task "
+                        "worker_id=%s task_id=%s",
+                        self.worker_id,
+                        task_id,
+                    )
+                    return
+                self._release_terminal_task_ownership(task_id)
+            logger.warning(
+                "Refusing to execute task that is no longer running "
+                "worker_id=%s task_id=%s status=%s",
+                self.worker_id,
+                task_id,
+                task_status,
+            )
+            return
 
         def emit(event_type: str, content: str | None, metadata: dict | None) -> None:
             with self.session_factory() as event_db:
@@ -687,6 +800,59 @@ class Worker:
                 return False
 
         try:
+            workspace_root = None
+            if task_project_id is None:
+                if (
+                    session_status != "active"
+                    or session_user_id != task_user_id
+                ):
+                    raise DomainError(
+                        409,
+                        "Session is not active",
+                    )
+                if (
+                    session_conversation_id is None
+                    or not session_workspace_root
+                    or session_project_id is not None
+                ):
+                    raise DomainError(
+                        409,
+                        "Projectless session context is invalid",
+                    )
+                if (
+                    conversation_status != "active"
+                    or conversation_user_id != task_user_id
+                ):
+                    raise DomainError(
+                        409,
+                        "Conversation is not active",
+                    )
+                workspace = ConversationWorkspaceService(
+                    self.settings
+                ).validate_existing_workspace(
+                    session_workspace_root,
+                    session_conversation_id,
+                )
+                workspace_root = str(workspace)
+            elif (
+                project_status != "active"
+                or project_owner_id != task_user_id
+                or session_status != "active"
+                or session_user_id != task_user_id
+                or session_project_id != task_project_id
+            ):
+                raise DomainError(
+                    409,
+                    "Project or session is not active",
+                )
+            task_input = TaskInput(
+                id=task_id_value,
+                project_id=task_project_id,
+                task_type=task_type,
+                description=task_description,
+                timeout_seconds=task_timeout,
+                workspace_root=workspace_root,
+            )
             result = self.adapter.execute(
                 task_input,
                 emit=emit,
@@ -777,6 +943,42 @@ class Worker:
             claim=claim,
             execution_result=result,
         )
+
+    def _release_terminal_task_ownership(self, task_id: UUID) -> bool:
+        """Release Worker ownership only when the Task is already terminal."""
+        terminal_task_exists = exists(
+            select(Task.id).where(
+                Task.id == task_id,
+                Task.status.in_(TERMINAL_STATES),
+            )
+        )
+        now = utc_now()
+        with self.session_factory() as db:
+            with transaction(db):
+                released = db.execute(
+                    update(WorkerRecord)
+                    .where(
+                        WorkerRecord.worker_id == self.worker_id,
+                        WorkerRecord.instance_id == self.instance_id,
+                        WorkerRecord.current_task_id == task_id,
+                        terminal_task_exists,
+                    )
+                    .values(
+                        current_task_id=None,
+                        status="stopping" if self._stop.is_set() else "idle",
+                        last_heartbeat=now,
+                        updated_at=now,
+                    )
+                )
+        if released.rowcount == 1:
+            logger.info(
+                "Released ownership for already-terminal task "
+                "worker_id=%s task_id=%s",
+                self.worker_id,
+                task_id,
+            )
+            return True
+        return False
 
     def _confirm_execution_stopped(self, claim: ExecutionClaim) -> bool:
         try:

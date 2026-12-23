@@ -2,13 +2,20 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import sessionmaker
 
-from backend.channels.outbox_consumer import ChannelOutboxConsumer
+from backend.channels.outbox_consumer import (
+    ChannelOutboxConsumer,
+    _render_natural_language_task_created,
+    _render_safe_message,
+    _render_task_success,
+    _task_status_message,
+)
 from backend.channels.task_intent import PreparedTaskSubmission
 from backend.channels.transport import SendReceipt, SenderError
 from backend.channels.wecom_sender import WeComSdkSender
@@ -16,7 +23,10 @@ from backend.services.channel_inbox_service import (
     ChannelInboxService,
     ChannelTaskTemplate,
 )
-from backend.services.channel_outbox_service import ChannelOutboxService
+from backend.services.channel_outbox_service import (
+    ChannelOutboxService,
+    OutboxClaim,
+)
 from backend.services.errors import DomainError
 from backend.services.task_service import TaskService
 from backend.settings import Settings
@@ -1547,6 +1557,8 @@ def test_cancelled_claim_thread_is_not_auto_resent_after_lease_expiry(
         )
 
     asyncio.run(scenario())
+
+
     db.expire_all()
     outbox = db.get(ChannelOutboxMessage, ids["outbox_id"])
     assert outbox.status == "sending"
@@ -1851,3 +1863,95 @@ def test_observed_database_exception_clears_task_and_allows_later_operation(
         assert consumer._database_task is None
 
     asyncio.run(scenario())
+
+
+def _notification_task(*, project_id):
+    task_id = uuid4()
+    return SimpleNamespace(
+        id=task_id,
+        project_id=project_id,
+        session_id=uuid4(),
+        status="succeeded",
+        created_at=NOW,
+        updated_at=NOW,
+        queued_at=NOW,
+        started_at=NOW,
+        finished_at=NOW,
+        final_answer="answer",
+        final_answer_truncated=False,
+        result_summary=None,
+    )
+
+
+def _task_notification_claim(task_id):
+    return OutboxClaim(
+        outbox_id=uuid4(),
+        connector_id=uuid4(),
+        identity_id=uuid4(),
+        message_kind="task_succeeded",
+        message_type="markdown",
+        dedupe_key=f"task-event:{uuid4()}",
+        payload_summary=f"任务已成功完成。Task ID: {task_id}",
+        task_id=task_id,
+        claim_owner="notification-test",
+        claim_token=uuid4(),
+        attempt_count=1,
+        lease_expires_at=NOW + timedelta(seconds=30),
+    )
+
+
+def test_project_task_notifications_keep_project_id_format():
+    project_id = uuid4()
+    task = _notification_task(project_id=project_id)
+
+    status_text = _task_status_message(task)
+    created_text = _render_natural_language_task_created(task)
+    success_text = _render_task_success(task)
+
+    assert f"Project ID: {project_id}" in status_text
+    assert f"Project ID: {project_id}" in created_text
+    assert "对话：" not in status_text
+    assert "对话：" not in created_text
+    assert "对话：" not in success_text
+
+
+def test_projectless_task_notifications_use_conversation_title_not_none():
+    task = _notification_task(project_id=None)
+    title = "Architecture Review"
+
+    status_text = _task_status_message(
+        task,
+        conversation_title=title,
+    )
+    created_text = _render_natural_language_task_created(
+        task,
+        conversation_title=title,
+    )
+    success_text = _render_safe_message(
+        _task_notification_claim(task.id),
+        task=task,
+        conversation_title=title,
+    )
+
+    for text in (status_text, created_text, success_text):
+        assert "对话：Architecture Review" in text
+        assert "Project ID:" not in text
+        assert "None" not in text
+    assert "Task ID:" in status_text
+    assert "Task ID:" in created_text
+    assert "Task ID:" in success_text
+
+
+def test_projectless_notification_title_falls_back_and_is_single_line():
+    task = _notification_task(project_id=None)
+
+    unnamed = _task_status_message(task, conversation_title=None)
+    sanitized = _task_status_message(
+        task,
+        conversation_title="  Research\n**Review**\tGroup  ",
+    )
+
+    assert "对话：未命名对话" in unnamed
+    assert "Project ID:" not in unnamed
+    assert "对话：Research **Review** Group" in sanitized
+    assert "对话：Research\n" not in sanitized

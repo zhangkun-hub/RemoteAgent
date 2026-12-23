@@ -12,7 +12,7 @@ from backend.schemas.common import ORMModel
 class TaskCreate(ORMModel):
     model_config = ConfigDict(from_attributes=True, extra="forbid")
 
-    project_id: UUID
+    project_id: UUID | None = None
     session_id: UUID
     agent_type: str | None = None
     task_type: str = Field(min_length=1, max_length=40)
@@ -25,7 +25,7 @@ class TaskCreate(ORMModel):
 class TaskRead(ORMModel):
     id: UUID
     session_id: UUID
-    project_id: UUID
+    project_id: UUID | None
     user_id: UUID
     agent_type: str | None
     task_type: str

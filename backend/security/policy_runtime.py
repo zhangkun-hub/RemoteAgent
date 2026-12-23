@@ -15,6 +15,8 @@ from backend.security.policy_engine import (
     GENERIC_CODEX_READ_ONLY_PROFILE,
     GENERIC_CODEX_REQUIRED_CAPABILITIES,
     GENERIC_CODEX_RULE,
+    GENERIC_CODEX_SANDBOX_CAPABILITIES,
+    GENERIC_CODEX_WORKSPACE_REQUIRED_CAPABILITIES,
     GENERIC_CODEX_WORKSPACE_WRITE_PROFILE,
     MOCK_CAPABILITIES,
     MOCK_OPERATION,
@@ -55,10 +57,13 @@ def resolve_execution_profile(
     settings: Settings,
     *,
     adapter: object | None = None,
+    access_scope: str = "project",
 ) -> RuntimeExecutionProfile:
     """Resolve the actual configured or injected execution capability profile."""
     environment = (settings.app_env or "").strip().lower()
     configured_adapter = (settings.worker_adapter or "").strip().lower()
+    if access_scope not in {"project", "workspace"}:
+        raise ValueError("Unsupported execution access scope")
 
     if adapter is not None:
         adapter_type, sandbox = _actual_adapter_identity(adapter)
@@ -67,7 +72,12 @@ def resolve_execution_profile(
         sandbox = (settings.codex_sandbox or "").strip().lower()
 
     if adapter_type == "codex":
-        capabilities = set(GENERIC_CODEX_REQUIRED_CAPABILITIES)
+        required = (
+            GENERIC_CODEX_WORKSPACE_REQUIRED_CAPABILITIES
+            if access_scope == "workspace"
+            else GENERIC_CODEX_REQUIRED_CAPABILITIES
+        )
+        capabilities = set(required)
         if sandbox == "read-only":
             capabilities.add("sandbox.read_only")
             profile_id = GENERIC_CODEX_READ_ONLY_PROFILE
@@ -105,9 +115,14 @@ def build_policy_context(
     task_type: str,
     operation_type: str,
     adapter: object | None = None,
+    access_scope: str = "project",
 ) -> PolicyContext:
     """Build trusted internal context without reading client-controlled fields."""
-    profile = resolve_execution_profile(settings, adapter=adapter)
+    profile = resolve_execution_profile(
+        settings,
+        adapter=adapter,
+        access_scope=access_scope,
+    )
     return PolicyContext(
         task_type=task_type,
         operation_type=operation_type,
@@ -256,6 +271,7 @@ def validate_task_for_execution(
     _require_consistent_policy_marker(task)
     decision = parse_policy_decision(task.policy_decision_json)
     requirement = validate_registered_decision(decision)
+    runtime_profile = _runtime_profile_for_task(runtime_profile, task)
     _require_runtime_match(decision, runtime_profile)
 
     if requirement is PolicyRequirement.OWNER_APPROVAL:
@@ -307,8 +323,69 @@ def _generic_expected_capabilities(
         sandbox = "sandbox.workspace_write"
     else:
         raise PolicyExecutionError("policy_decision_contradiction")
+    capabilities = frozenset(decision.execution_capabilities)
+    project_access = "project.cwd_access" in capabilities
+    workspace_access = "workspace.cwd_access" in capabilities
+    if project_access == workspace_access:
+        raise PolicyExecutionError("policy_decision_contradiction")
+    required = (
+        GENERIC_CODEX_WORKSPACE_REQUIRED_CAPABILITIES
+        if workspace_access
+        else GENERIC_CODEX_REQUIRED_CAPABILITIES
+    )
     return tuple(
-        sorted(GENERIC_CODEX_REQUIRED_CAPABILITIES | {sandbox})
+        sorted(required | {sandbox})
+    )
+
+
+def _runtime_profile_for_task(
+    profile: RuntimeExecutionProfile,
+    task: Task,
+) -> RuntimeExecutionProfile:
+    """Select the task's cwd capability without trusting task claims.
+
+    Only a complete Codex runtime profile is adapted. Malformed custom profiles
+    pass through unchanged so the existing mismatch checks remain fail-closed.
+    """
+    if profile.adapter_type != "codex":
+        return profile
+    capabilities = frozenset(profile.execution_capabilities)
+    sandbox_capabilities = (
+        capabilities & GENERIC_CODEX_SANDBOX_CAPABILITIES
+    )
+    if len(sandbox_capabilities) != 1:
+        return profile
+    sandbox_capability = next(iter(sandbox_capabilities))
+    if (
+        profile.execution_profile_id == GENERIC_CODEX_READ_ONLY_PROFILE
+        and sandbox_capability != "sandbox.read_only"
+    ) or (
+        profile.execution_profile_id
+        == GENERIC_CODEX_WORKSPACE_WRITE_PROFILE
+        and sandbox_capability != "sandbox.workspace_write"
+    ):
+        return profile
+    valid_capability_sets = {
+        frozenset(GENERIC_CODEX_REQUIRED_CAPABILITIES | {sandbox_capability}),
+        frozenset(
+            GENERIC_CODEX_WORKSPACE_REQUIRED_CAPABILITIES
+            | {sandbox_capability}
+        ),
+    }
+    if capabilities not in valid_capability_sets:
+        return profile
+    required = (
+        GENERIC_CODEX_WORKSPACE_REQUIRED_CAPABILITIES
+        if task.project_id is None
+        else GENERIC_CODEX_REQUIRED_CAPABILITIES
+    )
+    return RuntimeExecutionProfile(
+        app_env=profile.app_env,
+        adapter_type=profile.adapter_type,
+        execution_profile_id=profile.execution_profile_id,
+        execution_capabilities=frozenset(
+            required | {sandbox_capability}
+        ),
     )
 
 
