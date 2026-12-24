@@ -1,9 +1,17 @@
 """Application settings loaded from environment variables."""
 
+from enum import StrEnum
 from functools import lru_cache
+import re
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class HpcRuntimeMode(StrEnum):
+    DISABLED = "disabled"
+    STAGING_ONLY = "staging_only"
+    SUBMIT = "submit"
 
 
 class Settings(BaseSettings):
@@ -43,6 +51,39 @@ class Settings(BaseSettings):
         gt=0,
         le=60,
     )
+    hpc_runtime_mode: HpcRuntimeMode = HpcRuntimeMode.DISABLED
+    hpc_remote_root: str | None = None
+    hpc_ssh_path: str = r"C:\Windows\System32\OpenSSH\ssh.exe"
+    hpc_scp_path: str = r"C:\Windows\System32\OpenSSH\scp.exe"
+    hpc_connect_timeout_seconds: int = Field(default=10, gt=0, le=60)
+    hpc_command_timeout_seconds: float = Field(
+        default=30.0,
+        gt=0,
+        le=600,
+    )
+    hpc_max_output_bytes: int = Field(
+        default=1024 * 1024,
+        ge=1024,
+        le=16 * 1024 * 1024,
+    )
+    hpc_poll_interval_seconds: float = Field(
+        default=30.0,
+        gt=0,
+        le=3600,
+    )
+    hpc_lease_seconds: float = Field(
+        default=120.0,
+        ge=5,
+        le=3600,
+    )
+    hpc_runtime_backoff_seconds: float = Field(
+        default=5.0,
+        gt=0,
+        le=300,
+    )
+    hpc_dmrg_binary_path: str | None = None
+    hpc_dmrg_binary_sha256: str | None = None
+    hpc_local_file_root: str = "D:/RemoteAgent/downloads/hpc"
     worker_id: str | None = None
     worker_poll_interval: float = Field(default=0.5, gt=0, le=60)
     worker_heartbeat_interval: float = Field(default=5.0, gt=0, le=300)
@@ -124,6 +165,29 @@ class Settings(BaseSettings):
                 "conversation history message budget cannot exceed "
                 "the total history budget"
             )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_hpc_dmrg_binary_config(self):
+        path = self.hpc_dmrg_binary_path
+        digest = self.hpc_dmrg_binary_sha256
+        if path is None and digest is None:
+            return self
+        if (
+            not isinstance(path, str)
+            or not re.fullmatch(
+                r"^/[A-Za-z0-9._/@+:=,-]+$",
+                path,
+            )
+            or "//" in path
+            or ".." in path.split("/")
+        ):
+            raise ValueError("hpc_dmrg_binary_path is invalid")
+        if (
+            not isinstance(digest, str)
+            or not re.fullmatch(r"^[0-9a-f]{64}$", digest)
+        ):
+            raise ValueError("hpc_dmrg_binary_sha256 is invalid")
         return self
 
     model_config = SettingsConfigDict(

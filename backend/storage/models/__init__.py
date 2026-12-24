@@ -17,6 +17,7 @@ from backend.storage.models.conversation_channel_binding import (
     ConversationChannelBinding,
 )
 from backend.storage.models.conversation_message import ConversationMessage
+from backend.storage.models.hpc_job import HPC_JOB_STATES, HpcJob, HpcJobSpec
 from backend.storage.models.project import Project
 from backend.storage.models.session import SessionRecord
 from backend.storage.models.task import Task
@@ -41,6 +42,9 @@ __all__ = [
     "Conversation",
     "ConversationChannelBinding",
     "ConversationMessage",
+    "HPC_JOB_STATES",
+    "HpcJob",
+    "HpcJobSpec",
     "Project",
     "SessionRecord",
     "Task",

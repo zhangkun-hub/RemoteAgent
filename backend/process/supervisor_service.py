@@ -214,7 +214,11 @@ class SupervisorService:
             ):
                 raise PermissionError("IPC client is not the registered Worker instance")
             task = db.get(Task, task_id)
-            if task is None or task.status != "running":
+            if (
+                task is None
+                or task.status != "running"
+                or task.execution_backend != "local"
+            ):
                 raise ExecutionLost("Task is no longer running")
             event = db.scalar(
                 select(TaskEvent)
@@ -530,6 +534,10 @@ class SupervisorService:
         with self.session_factory() as db:
             active = list(db.scalars(select(Worker).where(Worker.current_task_id.is_not(None))))
         for worker in active:
+            with self.session_factory() as db:
+                task = db.get(Task, worker.current_task_id)
+                if task is None or task.execution_backend != "local":
+                    continue
             if process_identity_matches(worker.process_id, worker.process_started_at) is not False:
                 continue
             task_id = worker.current_task_id
@@ -551,7 +559,14 @@ class SupervisorService:
         self._set_state(SupervisorState.RECOVERING)
         unknown = False
         with self.session_factory() as db:
-            running = list(db.scalars(select(Task).where(Task.status == "running")))
+            running = list(
+                db.scalars(
+                    select(Task).where(
+                        Task.status == "running",
+                        Task.execution_backend == "local",
+                    )
+                )
+            )
         for task in running:
             context = self._execution_context(task.id)
             if context is None:

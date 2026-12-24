@@ -19,10 +19,21 @@ POLICY_RULES_VERSION = "policy-rules-1"
 
 GENERIC_AGENT_OPERATION = "agent.generic_prompt"
 MOCK_OPERATION = "mock.execute"
+HPC_SLURM_OPERATION = "hpc.slurm.execute"
 
 GENERIC_CODEX_READ_ONLY_PROFILE = "codex.generic.read_only"
 GENERIC_CODEX_WORKSPACE_WRITE_PROFILE = "codex.generic.workspace_write"
 MOCK_PROFILE = "mock.deterministic"
+HPC_SLURM_PROFILE = "hpc.sustech.slurm"
+HPC_SLURM_ADAPTER = "hpc_slurm"
+HPC_SLURM_CAPABILITIES = frozenset(
+    {
+        "hpc.ssh_control",
+        "hpc.slurm_submit",
+        "hpc.slurm_query",
+        "hpc.remote_job",
+    }
+)
 
 GENERIC_CODEX_BASE_CAPABILITIES = frozenset(
     {
@@ -51,6 +62,7 @@ KNOWN_CAPABILITIES = (
     | GENERIC_CODEX_WORKSPACE_REQUIRED_CAPABILITIES
     | GENERIC_CODEX_SANDBOX_CAPABILITIES
     | MOCK_CAPABILITIES
+    | HPC_SLURM_CAPABILITIES
 )
 KNOWN_TASK_TYPES = frozenset(
     {
@@ -59,10 +71,12 @@ KNOWN_TASK_TYPES = frozenset(
         "read_probe",
         "mock",
         "codex",
+        "hpc_slurm",
+        "hpc_dmrg",
     }
 )
 ALLOWED_ENVIRONMENTS = frozenset({"development", "test", "production"})
-REGISTERED_ADAPTERS = frozenset({"codex", "mock"})
+REGISTERED_ADAPTERS = frozenset({"codex", "mock", HPC_SLURM_ADAPTER})
 
 _SAFE_IDENTIFIER = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,127}$")
 
@@ -252,7 +266,20 @@ MOCK_RULE = RegisteredRule(
     reason="Registered mock execution has deterministic behavior with no external I/O",
 )
 
-REGISTERED_RULES = (GENERIC_CODEX_RULE, MOCK_RULE)
+HPC_SLURM_RULE = RegisteredRule(
+    rule_id="hpc_slurm_execution",
+    operation_type=HPC_SLURM_OPERATION,
+    adapter_type=HPC_SLURM_ADAPTER,
+    environments=ALLOWED_ENVIRONMENTS,
+    required_capabilities=HPC_SLURM_CAPABILITIES,
+    optional_capabilities=frozenset(),
+    exact_capabilities=HPC_SLURM_CAPABILITIES,
+    risk=RiskLevel.HIGH,
+    approval_scope=ApprovalScope.OWNER,
+    reason="HPC Slurm execution can submit or cancel external cluster jobs",
+)
+
+REGISTERED_RULES = (GENERIC_CODEX_RULE, MOCK_RULE, HPC_SLURM_RULE)
 _RULES_BY_OPERATION = {rule.operation_type: rule for rule in REGISTERED_RULES}
 
 _FAIL_CLOSED_REASONS = {
@@ -343,6 +370,8 @@ class PolicyEngine:
 
         if rule is GENERIC_CODEX_RULE:
             return self._evaluate_generic_codex(context, rule)
+        if rule is HPC_SLURM_RULE:
+            return self._evaluate_hpc_slurm(context, rule)
         return self._evaluate_mock(context, rule)
 
     def _evaluate_generic_codex(
@@ -411,6 +440,21 @@ class PolicyEngine:
                 context, "mock_production_forbidden"
             )
         if context.execution_profile_id not in {None, MOCK_PROFILE}:
+            return self._fail_context(
+                context, "execution_profile_mismatch"
+            )
+        if context.execution_capabilities != rule.exact_capabilities:
+            return self._fail_context(
+                context, "capability_profile_mismatch"
+            )
+        return self._decision(context, rule)
+
+    def _evaluate_hpc_slurm(
+        self,
+        context: PolicyContext,
+        rule: RegisteredRule,
+    ) -> PolicyDecision:
+        if context.execution_profile_id != HPC_SLURM_PROFILE:
             return self._fail_context(
                 context, "execution_profile_mismatch"
             )

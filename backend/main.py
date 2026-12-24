@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 import logging
 from pathlib import Path
 from typing import Any
@@ -16,6 +16,7 @@ from backend.channels.parent_runtime import (
     ConnectorParentRuntime,
     ConnectorParentRuntimeState,
 )
+from backend.hpc.runtime import create_hpc_runtime_lifespan
 from backend.logging_config import configure_logging
 from backend.settings import Settings, get_settings, validate_auth_settings
 from backend.storage.database import SessionLocal
@@ -191,7 +192,36 @@ def create_connector_runtime_lifespan(
     return lifespan
 
 
-lifespan = create_connector_runtime_lifespan(settings)
+def create_application_lifespan(
+    application_settings: Settings,
+    *,
+    connector_runtime_factory: Callable[[Settings], Any] | None = None,
+    hpc_runtime_factory: Callable[[Settings], Any] | None = None,
+):
+    connector_lifespan = create_connector_runtime_lifespan(
+        application_settings,
+        runtime_factory=connector_runtime_factory,
+    )
+    hpc_lifespan = create_hpc_runtime_lifespan(
+        application_settings,
+        runtime_factory=hpc_runtime_factory,
+    )
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI) -> AsyncIterator[None]:
+        async with AsyncExitStack() as stack:
+            await stack.enter_async_context(
+                hpc_lifespan(application)
+            )
+            await stack.enter_async_context(
+                connector_lifespan(application)
+            )
+            yield
+
+    return lifespan
+
+
+lifespan = create_application_lifespan(settings)
 
 # Enabling Connector Runtime requires a single Uvicorn worker. The Windows
 # Parent Lease remains the authoritative conflict guard.

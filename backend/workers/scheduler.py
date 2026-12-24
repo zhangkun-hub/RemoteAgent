@@ -60,6 +60,7 @@ class Scheduler:
                 select(project_running_task.id).where(
                     Task.project_id.is_not(None),
                     project_running_task.status == "running",
+                    project_running_task.execution_backend == "local",
                     project_running_task.project_id == Task.project_id,
                 )
             )
@@ -67,6 +68,7 @@ class Scheduler:
                 select(session_running_task.id).where(
                     Task.project_id.is_(None),
                     session_running_task.status == "running",
+                    session_running_task.execution_backend == "local",
                     session_running_task.session_id == Task.session_id,
                 )
             )
@@ -81,6 +83,7 @@ class Scheduler:
                     select(Task)
                     .where(
                         Task.status == "queued",
+                        Task.execution_backend == "local",
                         ~project_slot_taken,
                         ~session_slot_taken,
                         ~blocked,

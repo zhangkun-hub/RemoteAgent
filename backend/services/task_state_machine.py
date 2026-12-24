@@ -80,7 +80,14 @@ class TaskStateMachine:
             task = self.db.scalar(select(Task).where(Task.id == task_id).execution_options(populate_existing=True))
             if task is None:  # Guard against concurrent physical removal.
                 raise DomainError(404, "Task not found")
-            if new_status not in ALLOWED_TRANSITIONS.get(task.status, set()):
+            allowed = ALLOWED_TRANSITIONS.get(task.status, set())
+            if (
+                task.status == "queued"
+                and new_status == "failed"
+                and task.execution_backend == "hpc"
+            ):
+                allowed = set(allowed) | {"failed"}
+            if new_status not in allowed:
                 raise DomainError(409, f"Task cannot transition from {task.status} to {new_status}")
             if task.status == "pending_approval" and new_status == "queued":
                 try:

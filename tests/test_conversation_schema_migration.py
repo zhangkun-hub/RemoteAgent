@@ -24,6 +24,7 @@ from backend.storage.models import (
     Task,
     User,
 )
+from backend.storage.models.base import utc_now
 
 
 PREVIOUS_REVISION = "2f6b9c4d8e1a"
@@ -277,25 +278,32 @@ def _seed_m4_basics(engine):
         )
         db.add(session)
         db.flush()
-        task = Task(
-            session_id=session.id,
-            project_id=None,
-            user_id=user.id,
-            agent_type="codex",
-            task_type="agent_task",
-            description="M4 message task",
-            status="queued",
-            priority=5,
+        task_id = uuid4()
+        db.execute(
+            text(
+                "INSERT INTO tasks "
+                "(id, session_id, project_id, user_id, agent_type, task_type, "
+                "description, status, priority, policy_decision_json, "
+                "policy_decision_required, final_answer_truncated, "
+                "created_at, updated_at) "
+                "VALUES (:id, :session_id, NULL, :user_id, 'codex', "
+                "'agent_task', 'M4 message task', 'queued', 5, NULL, 1, 0, "
+                ":now, :now)"
+            ),
+            {
+                "id": task_id.hex,
+                "session_id": session.id.hex,
+                "user_id": user.id.hex,
+                "now": utc_now().replace(tzinfo=None),
+            },
         )
-        db.add(task)
-        db.flush()
         user_message = ConversationMessage(
             conversation_id=conversation.id,
             sequence=1,
             role="user",
             content="hello",
             status="completed",
-            task_id=task.id,
+            task_id=task_id,
             client_message_id="client-1",
             source_inbound_message_id=inbound.id,
         )
@@ -305,7 +313,7 @@ def _seed_m4_basics(engine):
             role="assistant",
             content="",
             status="pending",
-            task_id=task.id,
+            task_id=task_id,
         )
         binding = ConversationChannelBinding(
             conversation_id=conversation.id,
@@ -329,7 +337,7 @@ def _seed_m4_basics(engine):
             "conversation_id": conversation.id,
             "conversation_two_id": conversation_two.id,
             "session_id": session.id,
-            "task_id": task.id,
+            "task_id": task_id,
             "binding_id": binding.id,
         }
 
@@ -354,6 +362,28 @@ def _index_sql(engine, index_name: str) -> str:
         ).scalar_one()
     assert isinstance(sql, str)
     return sql.lower()
+
+
+def _conversation_metadata_context(connection):
+    """Compare the historical M4 schema while ignoring the later HPC revision."""
+
+    def include_object(_object, name, _type, _reflected, _compare_to):
+        if _type == "table" and name == "hpc_jobs":
+            return False
+        if _type == "index" and name == "ix_tasks_execution_backend_status_created":
+            return False
+        if _type == "column" and name == "execution_backend":
+            table = getattr(_object, "table", None)
+            if getattr(table, "name", None) == "tasks":
+                return False
+        if _type in {"check_constraint", "constraint"} and name == "ck_tasks_execution_backend":
+            return False
+        return True
+
+    return MigrationContext.configure(
+        connection,
+        opts={"include_object": include_object},
+    )
 
 
 def test_m4_upgrade_preserves_legacy_data_and_matches_orm(tmp_path: Path):
@@ -435,7 +465,7 @@ def test_m4_upgrade_preserves_legacy_data_and_matches_orm(tmp_path: Path):
 
         with engine.connect() as connection:
             assert not compare_metadata(
-                MigrationContext.configure(connection),
+                _conversation_metadata_context(connection),
                 Base.metadata,
             )
             assert (
@@ -863,17 +893,23 @@ def test_m4_downgrade_refuses_existing_m4_data(tmp_path: Path, case: str):
                 )
                 db.add(session)
                 db.flush()
-                db.add(
-                    Task(
-                        session_id=session.id,
-                        project_id=None,
-                        user_id=user.id,
-                        agent_type="codex",
-                        task_type="agent_task",
-                        description="projectless task",
-                        status="queued",
-                        priority=5,
-                    )
+                db.execute(
+                    text(
+                        "INSERT INTO tasks "
+                        "(id, session_id, project_id, user_id, agent_type, "
+                        "task_type, description, status, priority, "
+                        "policy_decision_json, policy_decision_required, "
+                        "final_answer_truncated, created_at, updated_at) "
+                        "VALUES (:id, :session_id, NULL, :user_id, 'codex', "
+                        "'agent_task', 'projectless task', 'queued', 5, NULL, "
+                        "1, 0, :now, :now)"
+                    ),
+                    {
+                        "id": uuid4().hex,
+                        "session_id": session.id.hex,
+                        "user_id": user.id.hex,
+                        "now": utc_now().replace(tzinfo=None),
+                    },
                 )
             db.commit()
             user_id = user.id
@@ -929,12 +965,12 @@ def test_m4_downgrade_refuses_existing_m4_data(tmp_path: Path, case: str):
             elif case in {"conversation_session", "workspace_session"}:
                 assert db.query(SessionRecord).count() == 1
             elif case == "projectless_task":
-                assert (
-                    db.query(Task)
-                    .filter(Task.project_id.is_(None))
-                    .count()
-                    == 1
-                )
+                assert db.execute(
+                    text(
+                        "SELECT COUNT(*) FROM tasks "
+                        "WHERE project_id IS NULL"
+                    )
+                ).scalar_one() == 1
     finally:
         engine.dispose()
 
@@ -992,7 +1028,7 @@ def test_m4_downgrade_and_reupgrade_without_m4_data(tmp_path: Path):
         } <= set(inspector.get_table_names())
         with engine.connect() as connection:
             assert not compare_metadata(
-                MigrationContext.configure(connection),
+                _conversation_metadata_context(connection),
                 Base.metadata,
             )
             assert (

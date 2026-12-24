@@ -21,6 +21,7 @@ from backend.services.db import transaction
 from backend.services.errors import DomainError
 from backend.services.session_service import SessionService
 from backend.services.task_service import TaskService
+from backend.services.task_state_machine import append_event
 from backend.settings import Settings, get_settings
 from backend.storage.models import (
     Approval,
@@ -29,7 +30,10 @@ from backend.storage.models import (
     Project,
     SessionRecord,
     Task,
+    TaskEvent,
     User,
+    HpcJob,
+    HpcJobSpec,
 )
 from backend.storage.models.base import utc_now
 
@@ -39,6 +43,7 @@ NATURAL_LANGUAGE_TIMEOUT_SECONDS = 300
 _NATURAL_LANGUAGE_AGENT_TYPE = "codex"
 _NATURAL_LANGUAGE_TASK_TYPE = "agent_task"
 _NATURAL_LANGUAGE_PRIORITY = 5
+_HPC_TASK_TYPE = "hpc_slurm"
 _ACTIVE_TASK_STATUSES = ("pending_approval", "queued", "running")
 _TERMINAL_TASK_STATUSES = (
     "succeeded",
@@ -465,9 +470,64 @@ class ConversationMessageService:
         session_id: UUID | None = None,
         source_inbound_message_id: UUID | None = None,
         prepared_projectless: PreparedProjectlessUserMessage | None = None,
+        execution_backend: str = "local",
+        hpc_job_spec: HpcJobSpec | None = None,
+        hpc_task_type: str = _HPC_TASK_TYPE,
+        hpc_task_id: UUID | None = None,
+        hpc_approval_context: dict[str, object] | None = None,
+        hpc_artifact_event: dict[str, object] | None = None,
     ) -> ConversationTurnResult:
         normalized_content = self._normalize_content(content)
         normalized_client_id = self._normalize_client_id(client_message_id)
+        if execution_backend not in {"local", "hpc"}:
+            raise DomainError(422, "Unsupported execution backend")
+        if execution_backend == "hpc":
+            if project_id is not None or session_id is not None:
+                raise DomainError(
+                    422,
+                    "HPC tasks cannot target a Project Session",
+                )
+            if not isinstance(hpc_job_spec, HpcJobSpec):
+                raise DomainError(422, "HPC job specification is required")
+            if hpc_task_type not in {"hpc_slurm", "hpc_dmrg"}:
+                raise DomainError(422, "Unsupported HPC task type")
+            if hpc_task_type == "hpc_dmrg":
+                if (
+                    not isinstance(hpc_task_id, UUID)
+                    or hpc_approval_context is None
+                    or hpc_artifact_event is None
+                ):
+                    raise DomainError(
+                        422,
+                        "DMRG task artifacts are incomplete",
+                    )
+            elif any(
+                value is not None
+                for value in (
+                    hpc_task_id,
+                    hpc_approval_context,
+                    hpc_artifact_event,
+                )
+            ):
+                raise DomainError(
+                    422,
+                    "HPC artifact metadata requires hpc_dmrg",
+                )
+        elif hpc_job_spec is not None:
+            raise DomainError(
+                422,
+                "HPC job specification requires hpc execution backend",
+            )
+        elif (
+            hpc_task_type != _HPC_TASK_TYPE
+            or hpc_task_id is not None
+            or hpc_approval_context is not None
+            or hpc_artifact_event is not None
+        ):
+            raise DomainError(
+                422,
+                "HPC task metadata requires hpc execution backend",
+            )
         if (project_id is None) != (session_id is None):
             raise DomainError(
                 422,
@@ -529,6 +589,78 @@ class ConversationMessageService:
                         != source_inbound_message_id
                     ):
                         raise DomainError(409, "idempotency_conflict")
+                    existing_task = (
+                        self.db.get(Task, existing.task_id)
+                        if existing.task_id is not None
+                        else None
+                    )
+                    if (
+                        existing_task is None
+                        or existing_task.execution_backend
+                        != execution_backend
+                        or (
+                            execution_backend == "hpc"
+                            and existing_task.task_type
+                            != hpc_task_type
+                        )
+                    ):
+                        raise DomainError(409, "idempotency_conflict")
+                    if execution_backend == "hpc":
+                        assert hpc_job_spec is not None
+                        existing_job = self.db.scalar(
+                            select(HpcJob).where(
+                                HpcJob.task_id == existing_task.id
+                            )
+                        )
+                        if (
+                            existing_job is None
+                            or existing_job.remote_workdir
+                            != hpc_job_spec.remote_workdir
+                            or existing_job.script_path
+                            != hpc_job_spec.script_path
+                            or existing_job.stdout_path
+                            != hpc_job_spec.stdout_path
+                            or existing_job.stderr_path
+                            != hpc_job_spec.stderr_path
+                        ):
+                            raise DomainError(
+                                409,
+                                "idempotency_conflict",
+                            )
+                        if hpc_artifact_event is not None:
+                            frozen_events = list(
+                                self.db.scalars(
+                                    select(TaskEvent).where(
+                                        TaskEvent.task_id
+                                        == existing_task.id,
+                                        TaskEvent.event_type
+                                        == "hpc.dmrg_artifacts_frozen",
+                                    )
+                                )
+                            )
+                            if len(frozen_events) != 1:
+                                raise DomainError(
+                                    409,
+                                    "idempotency_conflict",
+                                )
+                            existing_metadata = frozen_events[
+                                0
+                            ].metadata_json
+                            if (
+                                not isinstance(existing_metadata, dict)
+                                or existing_metadata.get(
+                                    "artifact_sha256"
+                                )
+                                != hpc_artifact_event.get(
+                                    "artifact_sha256"
+                                )
+                                or existing_metadata.get("job_name")
+                                != hpc_artifact_event.get("job_name")
+                            ):
+                                raise DomainError(
+                                    409,
+                                    "idempotency_conflict",
+                                )
                     return self._load_turn(
                         conversation_id=conversation.id,
                         user_message=existing,
@@ -622,18 +754,56 @@ class ConversationMessageService:
                 self.db.add(user_message)
                 self.db.flush()
 
-                task = self.task_service.create(
-                    user,
-                    project_id=(
-                        project.id if project is not None else None
-                    ),
-                    session_id=remote_session.id,
-                    agent_type=_NATURAL_LANGUAGE_AGENT_TYPE,
-                    task_type=_NATURAL_LANGUAGE_TASK_TYPE,
-                    description=normalized_content,
-                    priority=_NATURAL_LANGUAGE_PRIORITY,
-                    timeout_seconds=NATURAL_LANGUAGE_TIMEOUT_SECONDS,
-                )
+                if execution_backend == "hpc":
+                    assert hpc_job_spec is not None
+                    expected_job_name = f"ra-{hpc_task_id.hex[:24]}" if isinstance(hpc_task_id, UUID) else None
+                    if (
+                        hpc_artifact_event is not None
+                        and hpc_artifact_event.get("job_name")
+                        != expected_job_name
+                    ):
+                        raise DomainError(
+                            422,
+                            "HPC artifact job name mismatch",
+                        )
+                    task = self.task_service.create_hpc_task(
+                        user,
+                        task_id=hpc_task_id,
+                        project_id=None,
+                        session_id=remote_session.id,
+                        task_type=hpc_task_type,
+                        description=normalized_content,
+                        priority=_NATURAL_LANGUAGE_PRIORITY,
+                        timeout_seconds=None,
+                    )
+                    self.db.add(
+                        HpcJob(
+                            task_id=task.id,
+                            job_name=(
+                                expected_job_name
+                                if expected_job_name is not None
+                                else f"ra-{task.id.hex[:24]}"
+                            ),
+                            remote_workdir=hpc_job_spec.remote_workdir,
+                            script_path=hpc_job_spec.script_path,
+                            stdout_path=hpc_job_spec.stdout_path,
+                            stderr_path=hpc_job_spec.stderr_path,
+                        )
+                    )
+                    self.db.flush()
+                else:
+                    task = self.task_service.create(
+                        user,
+                        project_id=(
+                            project.id if project is not None else None
+                        ),
+                        session_id=remote_session.id,
+                        agent_type=_NATURAL_LANGUAGE_AGENT_TYPE,
+                        task_type=_NATURAL_LANGUAGE_TASK_TYPE,
+                        description=normalized_content,
+                        priority=_NATURAL_LANGUAGE_PRIORITY,
+                        timeout_seconds=NATURAL_LANGUAGE_TIMEOUT_SECONDS,
+                    )
                 approvals = list(
                     self.db.scalars(
                         select(Approval).where(Approval.task_id == task.id)
@@ -642,6 +812,19 @@ class ConversationMessageService:
                 if len(approvals) != 1:
                     raise DomainError(409, "Task approval could not be created")
                 approval = approvals[0]
+                if hpc_approval_context is not None:
+                    request_details = dict(approval.request_details)
+                    request_details["hpc"] = hpc_approval_context
+                    approval.request_details = request_details
+                    self.db.flush()
+                if hpc_artifact_event is not None:
+                    append_event(
+                        self.db,
+                        task,
+                        "hpc.dmrg_artifacts_frozen",
+                        "DMRG submission artifacts frozen",
+                        hpc_artifact_event,
+                    )
 
                 user_message.task_id = task.id
                 assistant_message = ConversationMessage(

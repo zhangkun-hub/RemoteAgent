@@ -31,7 +31,7 @@ from backend.storage.models.base import utc_now
 PREVIOUS_REVISION = "a8f3c2d9e4b1"
 CHANNEL_REVISION = "c1a7e6d4b902"
 WECOM_APP_REVISION = "4b2f8c7d9e1a"
-HEAD_REVISION = "9c6a4e2b7d10"
+HEAD_REVISION = "c4f2b8d9a1e7"
 
 
 def _migrate(engine, revision: str, *, downgrade: bool = False) -> None:
@@ -157,6 +157,7 @@ def test_channel_schema_migration_and_constraints(tmp_path: Path):
             "conversations",
             "conversation_messages",
             "conversation_channel_bindings",
+            "hpc_jobs",
             "alembic_version",
         }
 

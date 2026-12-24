@@ -18,6 +18,11 @@ from backend.security.policy_engine import (
     GENERIC_CODEX_SANDBOX_CAPABILITIES,
     GENERIC_CODEX_WORKSPACE_REQUIRED_CAPABILITIES,
     GENERIC_CODEX_WORKSPACE_WRITE_PROFILE,
+    HPC_SLURM_ADAPTER,
+    HPC_SLURM_CAPABILITIES,
+    HPC_SLURM_OPERATION,
+    HPC_SLURM_PROFILE,
+    HPC_SLURM_RULE,
     MOCK_CAPABILITIES,
     MOCK_OPERATION,
     MOCK_PROFILE,
@@ -99,6 +104,14 @@ def resolve_execution_profile(
             adapter_type="mock",
             execution_profile_id=MOCK_PROFILE,
             execution_capabilities=MOCK_CAPABILITIES,
+        )
+
+    if adapter_type == HPC_SLURM_ADAPTER:
+        return RuntimeExecutionProfile(
+            app_env=environment,
+            adapter_type=HPC_SLURM_ADAPTER,
+            execution_profile_id=HPC_SLURM_PROFILE,
+            execution_capabilities=HPC_SLURM_CAPABILITIES,
         )
 
     return RuntimeExecutionProfile(
@@ -225,6 +238,20 @@ def validate_registered_decision(
         ):
             raise PolicyExecutionError("policy_decision_contradiction")
         return PolicyRequirement.NO_APPROVAL
+
+    if decision.rule_id == HPC_SLURM_RULE.rule_id:
+        if (
+            decision.operation_type != HPC_SLURM_OPERATION
+            or decision.adapter_type != HPC_SLURM_ADAPTER
+            or decision.risk is not RiskLevel.HIGH
+            or decision.approval_required is not True
+            or decision.approval_scope is not ApprovalScope.OWNER
+            or decision.execution_profile_id != HPC_SLURM_PROFILE
+            or frozenset(decision.execution_capabilities)
+            != HPC_SLURM_CAPABILITIES
+        ):
+            raise PolicyExecutionError("policy_decision_contradiction")
+        return PolicyRequirement.OWNER_APPROVAL
 
     raise PolicyExecutionError("unsupported_policy_rule")
 

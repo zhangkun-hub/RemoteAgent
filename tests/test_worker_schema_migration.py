@@ -22,6 +22,7 @@ CONVERSATION_TABLES = {
     "conversations",
     "conversation_messages",
     "conversation_channel_bindings",
+    "hpc_jobs",
 }
 CONVERSATION_INDEXES = {
     "ix_conversations_user_status_updated",
@@ -71,7 +72,17 @@ def _worker_metadata_context(connection):
                 return False
             if _type == "column" and name in (
                 HISTORICAL_TASK_COLUMNS
-                | {"conversation_id", "workspace_root"}
+                | {"conversation_id", "workspace_root", "execution_backend"}
+            ):
+                return False
+            if (
+                _type == "index"
+                and name == "ix_tasks_execution_backend_status_created"
+            ):
+                return False
+            if (
+                _type in {"check_constraint", "constraint"}
+                and name == "ck_tasks_execution_backend"
             ):
                 return False
             if _type == "column" and name == "project_id":

@@ -15,6 +15,11 @@ from backend.security.policy_engine import (
     GENERIC_CODEX_REQUIRED_CAPABILITIES,
     GENERIC_CODEX_RULE,
     GENERIC_CODEX_WORKSPACE_WRITE_PROFILE,
+    HPC_SLURM_ADAPTER,
+    HPC_SLURM_CAPABILITIES,
+    HPC_SLURM_OPERATION,
+    HPC_SLURM_PROFILE,
+    HPC_SLURM_RULE,
     KNOWN_TASK_TYPES,
     MOCK_CAPABILITIES,
     MOCK_OPERATION,
@@ -80,10 +85,64 @@ def test_risk_levels_approval_scopes_and_registered_rule_inventory():
     assert ALLOWED_ENVIRONMENTS == {"development", "test", "production"}
     assert {rule.operation_type for rule in REGISTERED_RULES} == {
         GENERIC_AGENT_OPERATION,
+        HPC_SLURM_OPERATION,
         MOCK_OPERATION,
     }
     assert all(rule.risk is not RiskLevel.CRITICAL for rule in REGISTERED_RULES)
     assert POLICY_RULES_VERSION == "policy-rules-1"
+
+
+def test_hpc_policy_is_registered_high_risk_owner_approval():
+    assert HPC_SLURM_RULE.operation_type == HPC_SLURM_OPERATION
+    assert HPC_SLURM_RULE.adapter_type == HPC_SLURM_ADAPTER
+    assert HPC_SLURM_RULE.risk is RiskLevel.HIGH
+    assert HPC_SLURM_RULE.approval_scope is ApprovalScope.OWNER
+
+    decision = run_policy(
+        PolicyContext(
+            task_type="hpc_slurm",
+            operation_type=HPC_SLURM_OPERATION,
+            adapter_type=HPC_SLURM_ADAPTER,
+            execution_profile_id=HPC_SLURM_PROFILE,
+            execution_capabilities=HPC_SLURM_CAPABILITIES,
+            app_env="production",
+        )
+    )
+    assert decision.rule_id == HPC_SLURM_RULE.rule_id
+    assert decision.risk is RiskLevel.HIGH
+    assert decision.approval_required is True
+    assert decision.approval_scope is ApprovalScope.OWNER
+    assert decision.execution_profile_id == HPC_SLURM_PROFILE
+    assert frozenset(decision.execution_capabilities) == HPC_SLURM_CAPABILITIES
+
+
+def test_hpc_policy_fails_closed_when_profile_or_capabilities_mismatch():
+    wrong_profile = run_policy(
+        PolicyContext(
+            task_type="hpc_slurm",
+            operation_type=HPC_SLURM_OPERATION,
+            adapter_type=HPC_SLURM_ADAPTER,
+            execution_profile_id="hpc.other",
+            execution_capabilities=HPC_SLURM_CAPABILITIES,
+            app_env="test",
+        )
+    )
+    assert wrong_profile.rule_id == "execution_profile_mismatch"
+    assert wrong_profile.approval_required is True
+    assert wrong_profile.approval_scope is ApprovalScope.OWNER
+
+    incomplete = run_policy(
+        PolicyContext(
+            task_type="hpc_slurm",
+            operation_type=HPC_SLURM_OPERATION,
+            adapter_type=HPC_SLURM_ADAPTER,
+            execution_profile_id=HPC_SLURM_PROFILE,
+            execution_capabilities=("hpc.slurm_submit",),
+            app_env="test",
+        )
+    )
+    assert incomplete.rule_id == "capability_profile_mismatch"
+    assert incomplete.approval_required is True
 
 
 def test_policy_decision_is_validated_immutable_utc_and_json_stable():

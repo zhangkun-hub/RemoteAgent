@@ -10,9 +10,14 @@ from sqlalchemy.orm import Session
 
 from backend.security.policy_engine import (
     GENERIC_AGENT_OPERATION,
+    HPC_SLURM_ADAPTER,
+    HPC_SLURM_CAPABILITIES,
+    HPC_SLURM_OPERATION,
+    HPC_SLURM_PROFILE,
     MOCK_OPERATION,
     ApprovalScope,
     PolicyEngine,
+    PolicyContext,
     PolicyEvaluationError,
     RiskLevel,
 )
@@ -29,6 +34,7 @@ from backend.settings import Settings, get_settings
 from backend.storage.models import (
     Approval,
     Conversation,
+    HpcJob,
     Project,
     SessionRecord,
     Task,
@@ -103,6 +109,36 @@ class TaskService:
             operation_type=MOCK_OPERATION,
         )
 
+    def create_hpc_task(
+        self,
+        user: User,
+        *,
+        task_id: UUID | None = None,
+        project_id: UUID | None = None,
+        session_id: UUID,
+        task_type: str = "hpc_slurm",
+        description: str,
+        priority: int,
+        timeout_seconds: int | None,
+    ) -> Task:
+        """Trusted internal entry for the registered HPC Slurm operation."""
+        if task_type not in {"hpc_slurm", "hpc_dmrg"}:
+            raise DomainError(422, "Unsupported HPC task type")
+        return self._create(
+            user,
+            task_id=task_id,
+            project_id=project_id,
+            session_id=session_id,
+            agent_type=None,
+            task_type=task_type,
+            description=description,
+            priority=priority,
+            timeout_seconds=timeout_seconds,
+            validation=None,
+            operation_type=HPC_SLURM_OPERATION,
+            execution_backend="hpc",
+        )
+
     def _create(
         self,
         user: User,
@@ -116,9 +152,19 @@ class TaskService:
         timeout_seconds: int | None,
         validation: dict[str, Any] | None,
         operation_type: str,
+        execution_backend: str = "local",
+        task_id: UUID | None = None,
     ) -> Task:
         if user.status != "active":
             raise DomainError(403, "User is inactive")
+        if execution_backend not in {"local", "hpc"}:
+            raise DomainError(422, "Unsupported execution_backend")
+        if execution_backend == "hpc" and operation_type != HPC_SLURM_OPERATION:
+            raise DomainError(409, "HPC task operation is invalid")
+        if execution_backend == "local" and operation_type == HPC_SLURM_OPERATION:
+            raise DomainError(409, "HPC task must use hpc execution_backend")
+        if task_id is not None and not isinstance(task_id, UUID):
+            raise DomainError(422, "Task ID must be a UUID")
         description = description.strip()
         if not description:
             raise DomainError(422, "Task description cannot be empty")
@@ -137,14 +183,24 @@ class TaskService:
                 )
 
         try:
-            policy_context = build_policy_context(
-                self.settings,
-                task_type=task_type,
-                operation_type=operation_type,
-                access_scope=(
-                    "workspace" if project_id is None else "project"
-                ),
-            )
+            if operation_type == HPC_SLURM_OPERATION:
+                policy_context = PolicyContext(
+                    task_type=task_type,
+                    operation_type=HPC_SLURM_OPERATION,
+                    adapter_type=HPC_SLURM_ADAPTER,
+                    execution_profile_id=HPC_SLURM_PROFILE,
+                    execution_capabilities=HPC_SLURM_CAPABILITIES,
+                    app_env=self.settings.app_env,
+                )
+            else:
+                policy_context = build_policy_context(
+                    self.settings,
+                    task_type=task_type,
+                    operation_type=operation_type,
+                    access_scope=(
+                        "workspace" if project_id is None else "project"
+                    ),
+                )
             decision = self.policy_engine.evaluate(policy_context)
         except PolicyEvaluationError:
             decision = self.policy_engine.fail_closed_decision(None)
@@ -301,10 +357,12 @@ class TaskService:
                         "Conversation or session became inactive; retry",
                     )
             task = Task(
+                **({"id": task_id} if task_id is not None else {}),
                 session_id=session.id,
                 project_id=project.id if project is not None else None,
                 user_id=user.id,
                 agent_type=agent_type,
+                execution_backend=execution_backend,
                 task_type=task_type,
                 description=description,
                 status="pending_approval" if approval_required else "queued",
@@ -390,6 +448,17 @@ class TaskService:
             )
             task = self.get(user, task_id)
             if task.status == "running":
+                if task.execution_backend == "hpc":
+                    hpc_job = self.db.scalar(
+                        select(HpcJob).where(
+                            HpcJob.task_id == task.id
+                        )
+                    )
+                    if hpc_job is None:
+                        raise DomainError(
+                            409,
+                            "HPC job record is missing",
+                        )
                 still_running = self.db.execute(
                     update(Task)
                     .where(Task.id == task_id, Task.status == "running")
@@ -409,12 +478,76 @@ class TaskService:
                         self.db,
                         task,
                         "task.cancel_requested",
-                        "Cancellation requested; waiting for the Worker to confirm execution has stopped",
-                        {"requested_by": str(user.id)},
+                        (
+                            "Cancellation requested; waiting for HPC "
+                            "reconciliation"
+                            if task.execution_backend == "hpc"
+                            else "Cancellation requested; waiting for the "
+                            "Worker to confirm execution has stopped"
+                        ),
+                        {
+                            "requested_by": str(user.id),
+                            "execution_backend": task.execution_backend,
+                        },
                     )
                 return task
             if task.status not in {"pending_approval", "queued"}:
                 raise DomainError(409, "Task is already in a terminal state")
+            if task.execution_backend == "hpc":
+                hpc_job = self.db.scalar(
+                    select(HpcJob).where(HpcJob.task_id == task.id)
+                )
+                if hpc_job is None:
+                    raise DomainError(409, "HPC job record is missing")
+                if task.status == "pending_approval" or (
+                    task.status == "queued"
+                    and hpc_job.state == "pending_submit"
+                ):
+                    now = utc_now()
+                    hpc_job.state = "cancelled"
+                    hpc_job.finished_at = now
+                    hpc_job.updated_at = now
+                    hpc_job.last_error = None
+                    hpc_job.claim_owner = None
+                    hpc_job.claim_token = None
+                    hpc_job.lease_expires_at = None
+                    if task.status == "pending_approval":
+                        approvals = self.db.scalars(
+                            select(Approval).where(
+                                Approval.task_id == task_id,
+                                Approval.status == "pending",
+                            )
+                        )
+                        for approval in approvals:
+                            approval.status = "expired"
+                            approval.decision_details = {
+                                "reason": "requester_cancelled"
+                            }
+                            approval.reviewed_at = now
+                    return self.state_machine.transition(
+                        task_id,
+                        "cancelled",
+                        "task.cancelled",
+                        content="Task cancelled before remote submission",
+                    )
+                if task.status == "queued":
+                    requested = self.db.scalar(
+                        select(TaskEvent.id)
+                        .where(
+                            TaskEvent.task_id == task_id,
+                            TaskEvent.event_type == "task.cancel_requested",
+                        )
+                        .limit(1)
+                    )
+                    if requested is None:
+                        append_event(
+                            self.db,
+                            task,
+                            "task.cancel_requested",
+                            "Cancellation requested; waiting for HPC reconciliation",
+                            {"requested_by": str(user.id)},
+                        )
+                    return task
             if task.status == "pending_approval":
                 approvals = self.db.scalars(select(Approval).where(Approval.task_id == task_id, Approval.status == "pending"))
                 for approval in approvals:

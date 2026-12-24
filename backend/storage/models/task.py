@@ -22,9 +22,19 @@ class Task(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __tablename__ = "tasks"
     __table_args__ = (
         CheckConstraint("priority BETWEEN 0 AND 9", name="ck_tasks_priority_range"),
+        CheckConstraint(
+            "execution_backend IN ('local', 'hpc')",
+            name="ck_tasks_execution_backend",
+        ),
         Index("ix_tasks_status_created_at", "status", "created_at"),
         Index("ix_tasks_project_id_created_at", "project_id", "created_at"),
         Index("ix_tasks_session_id_created_at", "session_id", "created_at"),
+        Index(
+            "ix_tasks_execution_backend_status_created",
+            "execution_backend",
+            "status",
+            "created_at",
+        ),
         Index("ix_tasks_user_id", "user_id"),
     )
 
@@ -32,6 +42,12 @@ class Task(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     project_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True, native_uuid=False), ForeignKey("projects.id", ondelete="RESTRICT"), nullable=True)
     user_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True, native_uuid=False), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
     agent_type: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    execution_backend: Mapped[str] = mapped_column(
+        String(20),
+        default="local",
+        server_default=text("'local'"),
+        nullable=False,
+    )
     task_type: Mapped[str] = mapped_column(String(40), nullable=False)
     description: Mapped[str] = mapped_column(Text, nullable=False)
     status: Mapped[str] = mapped_column(String(30), default="queued", nullable=False)
