@@ -45,6 +45,8 @@ data/spool/
 
 # Test run artifacts
 pytest-*/
+/pytest-*.db
+/pytest-*.db-*
 test-tmp-*/
 audit-pytest-*/
 
