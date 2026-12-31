@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 import json
 import logging
 import threading
+import time
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -15,6 +16,7 @@ from sqlalchemy.orm import sessionmaker
 from backend.channels.connector import ConnectorState
 from backend.channels.connector_control import (
     ConnectorControlClient,
+    ConnectorControlRejected,
     ConnectorControlState,
     ConnectorControlUnavailable,
     ConnectorExpectedIdentity,
@@ -22,6 +24,8 @@ from backend.channels.connector_control import (
     ConnectorMessageType,
 )
 from backend.channels.connector_worker import (
+    ConnectorControlFailure,
+    ConnectorControlFailureKind,
     ConnectorWorker,
     ConnectorWorkerConfig,
     ConnectorWorkerExitCode,
@@ -92,6 +96,26 @@ class DisconnectingTransport(RecordingTransport):
         if message.get("message_type") == ConnectorMessageType.WAIT_FOR_STOP.value:
             self.disconnected.set()
             raise ConnectorControlUnavailable("pipe closed")
+        return super().request(message)
+
+
+class FailureInjectingTransport(RecordingTransport):
+    def __init__(self, state, *, client_pid, failures=None, gates=None):
+        super().__init__(state, client_pid=client_pid)
+        self.failures = dict(failures or {})
+        self.gates = dict(gates or {})
+
+    def request(self, message):
+        message_type = message.get("message_type", "")
+        key = message_type
+        if message_type == ConnectorMessageType.REPORT_STATE.value:
+            key = f"{message_type}:{message.get('payload', {}).get('state')}"
+        gate = self.gates.get(key)
+        if gate is not None:
+            assert gate.wait(timeout=5.0)
+        error = self.failures.get(key)
+        if error is not None:
+            raise error
         return super().request(message)
 
 
@@ -180,8 +204,10 @@ def _worker_harness(
     runtime,
     *,
     transport_type=RecordingTransport,
+    transport_kwargs=None,
     worker_lease_factory=None,
     runtime_factory=None,
+    worker_kwargs=None,
 ):
     connector_id = uuid4()
     generation = uuid4()
@@ -202,6 +228,7 @@ def _worker_harness(
     transport = transport_type(
         control_state,
         client_pid=process_id,
+        **(transport_kwargs or {}),
     )
     control = ConnectorControlClient(
         "ignored-by-fake-transport",
@@ -228,9 +255,66 @@ def _worker_harness(
         process_started_at=started_at,
         status_interval=0.005,
         control_wait_timeout=0.02,
+        **(worker_kwargs or {}),
     )
     worker.test_lease = lease
     return worker, control_state, transport, runtime
+
+
+def _delay_captured_control_return(
+    worker,
+    *,
+    operation,
+    captured,
+    release,
+    connector_state=None,
+    captured_results=None,
+    returned=None,
+):
+    capture = worker._capture_control_call
+
+    def delayed(registration, action):
+        result = capture(registration, action)
+        operation_name = registration.operation
+        state = registration.connector_state
+        if (
+            operation_name == operation
+            and (
+                connector_state is None
+                or state == connector_state
+            )
+        ):
+            if captured_results is not None:
+                captured_results.append(result)
+            captured.set()
+            if not release.wait(timeout=5.0):
+                raise RuntimeError("test delayed control return timed out")
+        if returned is not None and operation_name == operation:
+            returned.set()
+        return result
+
+    worker._capture_control_call = delayed
+
+
+def _observe_control_failure_commits(worker, events):
+    consider = worker._consider_control_failure
+
+    def observed(failure):
+        consider(failure)
+        event = events.get(failure.operation)
+        if event is not None:
+            event.set()
+
+    worker._consider_control_failure = observed
+
+
+async def _wait_thread_event(event):
+    assert await asyncio.to_thread(event.wait, 5.0)
+
+
+def _wait_for_next_monotonic_tick(previous_ns):
+    while time.monotonic_ns() <= previous_ns:
+        pass
 
 
 @pytest.mark.asyncio
@@ -307,7 +391,13 @@ async def test_worker_reports_running_only_after_runtime_and_drains_stop(
 
 
 @pytest.mark.asyncio
-async def test_worker_exits_before_runtime_when_registration_is_rejected():
+async def test_worker_exits_before_runtime_when_registration_is_rejected(
+    caplog,
+):
+    caplog.set_level(
+        logging.INFO,
+        logger="backend.channels.connector_worker",
+    )
     connector_id = uuid4()
     expected_generation = uuid4()
     worker_generation = uuid4()
@@ -358,6 +448,54 @@ async def test_worker_exits_before_runtime_when_registration_is_rejected():
     assert control_state.registered is False
     assert runtime_built == []
     assert lease_acquired == []
+    assert worker.first_control_failure is not None
+    assert worker.first_control_failure.operation == "register"
+    assert worker.first_control_failure.kind.value == "rejected"
+    assert worker.first_control_failure.protocol_code == "stale_generation"
+    assert worker.first_control_failure.phase == "registering"
+    assert (
+        "operation=register error_kind=rejected "
+        "protocol_code=stale_generation phase=registering "
+        "connector_state=none"
+    ) in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_registration_unavailable_is_classified_without_raw_text(
+    caplog,
+):
+    caplog.set_level(
+        logging.WARNING,
+        logger="backend.channels.connector_worker",
+    )
+    runtime_built = []
+    worker, _control_state, _transport, _runtime = _worker_harness(
+        FakeRuntime(),
+        transport_type=FailureInjectingTransport,
+        transport_kwargs={
+            "failures": {
+                "register": ConnectorControlUnavailable(
+                    "SENSITIVE_REGISTER_SECRET"
+                ),
+            },
+        },
+        runtime_factory=lambda: runtime_built.append(True),
+    )
+
+    code = await asyncio.wait_for(worker.run(), timeout=1.0)
+
+    assert code is ConnectorWorkerExitCode.IPC_UNAVAILABLE
+    assert runtime_built == []
+    assert worker.first_control_failure is not None
+    assert worker.first_control_failure.operation == "register"
+    assert worker.first_control_failure.kind.value == "unavailable"
+    assert worker.first_control_failure.phase == "registering"
+    assert (
+        "operation=register error_kind=unavailable protocol_code=none "
+        "phase=registering connector_state=none"
+    ) in caplog.text
+    assert "exit_code=22" in caplog.text
+    assert "SENSITIVE_REGISTER_SECRET" not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -384,7 +522,7 @@ async def test_runtime_failures_report_fixed_codes_and_nonzero_exit(
     caplog,
 ):
     caplog.set_level(
-        logging.WARNING,
+        logging.INFO,
         logger="backend.channels.connector_worker",
     )
     runtime = FakeRuntime(immediate_failure=failure_code)
@@ -398,11 +536,20 @@ async def test_runtime_failures_report_fixed_codes_and_nonzero_exit(
     assert control_state.reported_state == "FAILED"
     assert "connector_worker_runtime_failed" in caplog.text
     assert f"code={failure_code.value}" in caplog.text
+    assert "connector_worker_failure_report_completed" in caplog.text
+    assert "failure_report_succeeded=true" in caplog.text
+    assert f"exit_code={int(exit_code)}" in caplog.text
     assert "pid=4242" in caplog.text
 
 
 @pytest.mark.asyncio
-async def test_ipc_disconnect_stops_runtime_and_returns_controlled_failure():
+async def test_ipc_disconnect_stops_runtime_and_returns_controlled_failure(
+    caplog,
+):
+    caplog.set_level(
+        logging.WARNING,
+        logger="backend.channels.connector_worker",
+    )
     allow_running = asyncio.Event()
     allow_running.set()
     runtime = FakeRuntime(allow_running=allow_running)
@@ -418,6 +565,844 @@ async def test_ipc_disconnect_stops_runtime_and_returns_controlled_failure():
     assert code is ConnectorWorkerExitCode.IPC_UNAVAILABLE
     assert worker.test_lease.close_calls == 1
     assert control_state.failure_code == "ipc_unavailable"
+    assert worker.first_control_failure is not None
+    assert worker.first_control_failure.operation == "wait_for_stop"
+    assert worker.first_control_failure.kind.value == "unavailable"
+    assert "operation=wait_for_stop error_kind=unavailable" in caplog.text
+    assert "failure_report_succeeded=true" in caplog.text
+    assert "exit_code=22" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "expected_kind", "expected_code"),
+    [
+        (
+            ConnectorControlUnavailable(
+                "SENSITIVE_CONTROL_SECRET unavailable detail"
+            ),
+            "unavailable",
+            "none",
+        ),
+        (
+            ConnectorControlRejected("stale_generation"),
+            "rejected",
+            "stale_generation",
+        ),
+        (
+            RuntimeError("SENSITIVE_CONTROL_SECRET unexpected detail"),
+            "unexpected",
+            "none",
+        ),
+    ],
+)
+async def test_report_state_ipc_failures_are_classified_without_raw_text(
+    error,
+    expected_kind,
+    expected_code,
+    caplog,
+):
+    caplog.set_level(
+        logging.WARNING,
+        logger="backend.channels.connector_worker",
+    )
+    allow_running = asyncio.Event()
+    allow_running.set()
+    runtime = FakeRuntime(allow_running=allow_running)
+    worker, control_state, transport, _runtime = _worker_harness(
+        runtime,
+        transport_type=FailureInjectingTransport,
+        transport_kwargs={
+            "failures": {"report_state:RUNNING": error},
+        },
+    )
+
+    code = await asyncio.wait_for(worker.run(), timeout=1.0)
+
+    assert code is ConnectorWorkerExitCode.IPC_UNAVAILABLE
+    assert worker.first_control_failure is not None
+    assert worker.first_control_failure.operation == "report_state"
+    assert worker.first_control_failure.kind.value == expected_kind
+    assert worker.first_control_failure.protocol_code == (
+        None if expected_code == "none" else expected_code
+    )
+    assert worker.first_control_failure.phase == "runtime"
+    assert worker.first_control_failure.connector_state == "RUNNING"
+    assert control_state.failure_code == "ipc_unavailable"
+    assert (
+        "operation=report_state "
+        f"error_kind={expected_kind} protocol_code={expected_code} "
+        "phase=runtime connector_state=RUNNING"
+    ) in caplog.text
+    assert (
+        f"ipc_error_kind={expected_kind} "
+        f"ipc_protocol_code={expected_code} ipc_operation=report_state"
+    ) in caplog.text
+    assert "ipc_occurred_at_ns=" in caplog.text
+    assert "failure_report_succeeded=true" in caplog.text
+    assert "exit_code=22" in caplog.text
+    assert "SENSITIVE_CONTROL_SECRET" not in caplog.text
+    assert "SENSITIVE_CONTROL_SECRET" not in json.dumps(
+        transport.messages
+    )
+
+
+@pytest.mark.asyncio
+async def test_report_state_unavailable_logs_safe_transport_classification(
+    caplog,
+):
+    caplog.set_level(
+        logging.WARNING,
+        logger="backend.channels.connector_worker",
+    )
+    allow_running = asyncio.Event()
+    allow_running.set()
+    runtime = FakeRuntime(allow_running=allow_running)
+    worker, _control_state, transport, _runtime = _worker_harness(
+        runtime,
+        transport_type=FailureInjectingTransport,
+        transport_kwargs={
+            "failures": {
+                "report_state:RUNNING": ConnectorControlUnavailable(
+                    "SENSITIVE_TRANSPORT_DETAIL",
+                    transport_code="connect_unavailable",
+                    winerror=231,
+                ),
+            },
+        },
+    )
+
+    code = await asyncio.wait_for(worker.run(), timeout=1.0)
+
+    assert code is ConnectorWorkerExitCode.IPC_UNAVAILABLE
+    assert worker.first_control_failure is not None
+    assert worker.first_control_failure.transport_code == (
+        "connect_unavailable"
+    )
+    assert worker.first_control_failure.winerror == 231
+    assert (
+        "ipc_transport_code=connect_unavailable ipc_winerror=231"
+        in caplog.text
+    )
+    assert "SENSITIVE_TRANSPORT_DETAIL" not in caplog.text
+    assert "SENSITIVE_TRANSPORT_DETAIL" not in json.dumps(
+        transport.messages
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "expected_kind", "expected_code"),
+    [
+        (
+            ConnectorControlUnavailable(
+                "SENSITIVE_CONTROL_SECRET unavailable detail"
+            ),
+            "unavailable",
+            "none",
+        ),
+        (
+            ConnectorControlRejected("invalid_identity"),
+            "rejected",
+            "invalid_identity",
+        ),
+        (
+            RuntimeError("SENSITIVE_CONTROL_SECRET unexpected detail"),
+            "unexpected",
+            "none",
+        ),
+    ],
+)
+async def test_wait_for_stop_ipc_failures_are_classified_without_raw_text(
+    error,
+    expected_kind,
+    expected_code,
+    caplog,
+):
+    caplog.set_level(
+        logging.WARNING,
+        logger="backend.channels.connector_worker",
+    )
+    allow_running = asyncio.Event()
+    allow_running.set()
+    runtime = FakeRuntime(allow_running=allow_running)
+    worker, control_state, _transport, _runtime = _worker_harness(
+        runtime,
+        transport_type=FailureInjectingTransport,
+        transport_kwargs={
+            "failures": {"wait_for_stop": error},
+        },
+    )
+
+    code = await asyncio.wait_for(worker.run(), timeout=1.0)
+
+    assert code is ConnectorWorkerExitCode.IPC_UNAVAILABLE
+    assert worker.first_control_failure is not None
+    assert worker.first_control_failure.operation == "wait_for_stop"
+    assert worker.first_control_failure.kind.value == expected_kind
+    assert worker.first_control_failure.protocol_code == (
+        None if expected_code == "none" else expected_code
+    )
+    assert worker.first_control_failure.phase == "runtime"
+    assert control_state.failure_code == "ipc_unavailable"
+    assert (
+        "operation=wait_for_stop "
+        f"error_kind={expected_kind} protocol_code={expected_code}"
+    ) in caplog.text
+    assert (
+        f"ipc_error_kind={expected_kind} "
+        f"ipc_protocol_code={expected_code} ipc_operation=wait_for_stop"
+    ) in caplog.text
+    assert "ipc_occurred_at_ns=" in caplog.text
+    assert "failure_report_succeeded=true" in caplog.text
+    assert "exit_code=22" in caplog.text
+    assert "SENSITIVE_CONTROL_SECRET" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("report_error", "expected_kind", "expected_code"),
+    [
+        (
+            ConnectorControlUnavailable(
+                "SENSITIVE_REPORT_SECRET unavailable detail"
+            ),
+            "unavailable",
+            "none",
+        ),
+        (
+            ConnectorControlRejected("internal_error"),
+            "rejected",
+            "internal_error",
+        ),
+        (
+            RuntimeError("SENSITIVE_REPORT_SECRET unexpected detail"),
+            "unexpected",
+            "none",
+        ),
+    ],
+)
+async def test_report_failure_failure_is_logged_without_replacing_first_cause(
+    report_error,
+    expected_kind,
+    expected_code,
+    caplog,
+):
+    caplog.set_level(
+        logging.WARNING,
+        logger="backend.channels.connector_worker",
+    )
+    allow_running = asyncio.Event()
+    allow_running.set()
+    runtime = FakeRuntime(allow_running=allow_running)
+    worker, control_state, _transport, _runtime = _worker_harness(
+        runtime,
+        transport_type=FailureInjectingTransport,
+        transport_kwargs={
+            "failures": {
+                "report_state:RUNNING": ConnectorControlUnavailable(
+                    "initial control failure"
+                ),
+                "report_failure": report_error,
+            },
+        },
+    )
+
+    code = await asyncio.wait_for(worker.run(), timeout=1.0)
+
+    assert code is ConnectorWorkerExitCode.IPC_UNAVAILABLE
+    assert worker.first_control_failure is not None
+    assert worker.first_control_failure.operation == "report_state"
+    assert worker.first_control_failure.kind.value == "unavailable"
+    assert control_state.failure_code is None
+    assert (
+        "operation=report_failure "
+        f"error_kind={expected_kind} protocol_code={expected_code}"
+    ) in caplog.text
+    assert (
+        "ipc_error_kind=unavailable ipc_protocol_code=none "
+        "ipc_operation=report_state"
+    ) in caplog.text
+    assert "ipc_occurred_at_ns=" in caplog.text
+    assert "failure_report_succeeded=false" in caplog.text
+    assert "exit_code=22" in caplog.text
+    assert "SENSITIVE_REPORT_SECRET" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_normal_stop_is_not_classified_as_ipc_failure(caplog):
+    caplog.set_level(
+        logging.INFO,
+        logger="backend.channels.connector_worker",
+    )
+    allow_running = asyncio.Event()
+    allow_running.set()
+    runtime = FakeRuntime(allow_running=allow_running)
+    worker, control_state, _transport, _runtime = _worker_harness(runtime)
+
+    run_task = asyncio.create_task(worker.run())
+    await asyncio.wait_for(runtime.running.wait(), timeout=1.0)
+    worker.request_stop()
+    code = await asyncio.wait_for(run_task, timeout=1.0)
+
+    assert code is ConnectorWorkerExitCode.STOPPED
+    assert worker.first_control_failure is None
+    assert control_state.failure_code is None
+    assert "connector_worker_control_ipc_failed" not in caplog.text
+    assert "connector_worker_runtime_failed" not in caplog.text
+    assert "connector_worker_stopped" in caplog.text
+    assert "exit_code=0" in caplog.text
+    assert "control_threads_pending=0" in caplog.text
+    assert "control_thread_drain=complete" in caplog.text
+    assert worker._inflight_control_calls == {}
+    assert worker._pending_control_failures == {}
+
+
+@pytest.mark.asyncio
+async def test_report_state_fault_precedes_later_wait_fault_despite_delayed_return(
+    caplog,
+):
+    caplog.set_level(
+        logging.WARNING,
+        logger="backend.channels.connector_worker",
+    )
+    for _ in range(10):
+        caplog.clear()
+        allow_running = asyncio.Event()
+        allow_running.set()
+        cleanup_release = asyncio.Event()
+        runtime = FakeRuntime(
+            allow_running=allow_running,
+            cleanup_release=cleanup_release,
+        )
+        report_captured = threading.Event()
+        release_report_return = threading.Event()
+        captured_reports = []
+        allow_wait_failure = threading.Event()
+        report_committed = threading.Event()
+        wait_committed = threading.Event()
+        worker, control_state, _transport, _runtime = _worker_harness(
+            runtime,
+            transport_type=FailureInjectingTransport,
+            transport_kwargs={
+                "failures": {
+                    "report_state:RUNNING": ConnectorControlUnavailable(
+                        "SENSITIVE_RACE_SECRET state failure"
+                    ),
+                    "wait_for_stop": ConnectorControlRejected(
+                        "invalid_identity"
+                    ),
+                },
+                "gates": {
+                    "wait_for_stop": allow_wait_failure,
+                },
+            },
+        )
+        _delay_captured_control_return(
+            worker,
+            operation="report_state",
+            connector_state="RUNNING",
+            captured=report_captured,
+            release=release_report_return,
+            captured_results=captured_reports,
+        )
+        _observe_control_failure_commits(
+            worker,
+            {
+                "report_state": report_committed,
+                "wait_for_stop": wait_committed,
+            },
+        )
+
+        run_task = asyncio.create_task(worker.run())
+        await _wait_thread_event(report_captured)
+        report_timestamp = captured_reports[0].failure.occurred_at_ns
+        _wait_for_next_monotonic_tick(report_timestamp)
+        allow_wait_failure.set()
+        await _wait_thread_event(wait_committed)
+
+        assert worker.first_control_failure is not None
+        assert worker.first_control_failure.operation == "wait_for_stop"
+        wait_timestamp = worker.first_control_failure.occurred_at_ns
+        assert report_timestamp < wait_timestamp
+
+        release_report_return.set()
+        await _wait_thread_event(report_committed)
+
+        first = worker.first_control_failure
+        assert first is not None
+        assert first.operation == "report_state"
+        assert first.occurred_at_ns == report_timestamp
+
+        cleanup_release.set()
+        code = await asyncio.wait_for(run_task, timeout=2.0)
+
+        assert code is ConnectorWorkerExitCode.IPC_UNAVAILABLE
+        assert worker.test_lease.close_calls == 1
+        assert control_state.failure_code == "ipc_unavailable"
+        assert f"ipc_operation=report_state" in caplog.text
+        assert f"ipc_occurred_at_ns={first.occurred_at_ns}" in caplog.text
+        assert "failure_report_succeeded=true" in caplog.text
+        assert "exit_code=22" in caplog.text
+        assert "control_threads_pending=0" in caplog.text
+        assert "control_thread_drain=complete" in caplog.text
+        assert "SENSITIVE_RACE_SECRET" not in caplog.text
+        assert worker._inflight_control_calls == {}
+        assert worker._pending_control_failures == {}
+        assert not [
+            task
+            for task in asyncio.all_tasks()
+            if task is not asyncio.current_task()
+            and not task.done()
+            and "_control_loop" in task.get_coro().__qualname__
+        ]
+
+
+@pytest.mark.asyncio
+async def test_wait_for_stop_fault_precedes_later_report_fault_despite_delayed_return(
+    caplog,
+):
+    caplog.set_level(
+        logging.WARNING,
+        logger="backend.channels.connector_worker",
+    )
+    for _ in range(10):
+        caplog.clear()
+        allow_running = asyncio.Event()
+        allow_running.set()
+        cleanup_release = asyncio.Event()
+        runtime = FakeRuntime(
+            allow_running=allow_running,
+            cleanup_release=cleanup_release,
+        )
+        wait_captured = threading.Event()
+        release_wait_return = threading.Event()
+        captured_waits = []
+        allow_report_failure = threading.Event()
+        wait_committed = threading.Event()
+        report_committed = threading.Event()
+        worker, control_state, _transport, _runtime = _worker_harness(
+            runtime,
+            transport_type=FailureInjectingTransport,
+            transport_kwargs={
+                "failures": {
+                    "wait_for_stop": ConnectorControlUnavailable(
+                        "SENSITIVE_RACE_SECRET wait failure"
+                    ),
+                    "report_state:RUNNING": ConnectorControlRejected(
+                        "stale_generation"
+                    ),
+                },
+                "gates": {
+                    "report_state:RUNNING": allow_report_failure,
+                },
+            },
+        )
+        _delay_captured_control_return(
+            worker,
+            operation="wait_for_stop",
+            captured=wait_captured,
+            release=release_wait_return,
+            captured_results=captured_waits,
+        )
+        _observe_control_failure_commits(
+            worker,
+            {
+                "wait_for_stop": wait_committed,
+                "report_state": report_committed,
+            },
+        )
+
+        run_task = asyncio.create_task(worker.run())
+        await _wait_thread_event(wait_captured)
+        wait_timestamp = captured_waits[0].failure.occurred_at_ns
+        _wait_for_next_monotonic_tick(wait_timestamp)
+        allow_report_failure.set()
+        await _wait_thread_event(report_committed)
+
+        assert worker.first_control_failure is not None
+        assert worker.first_control_failure.operation == "report_state"
+        later_timestamp = worker.first_control_failure.occurred_at_ns
+        assert wait_timestamp < later_timestamp
+
+        release_wait_return.set()
+        await _wait_thread_event(wait_committed)
+
+        first = worker.first_control_failure
+        assert first is not None
+        assert first.operation == "wait_for_stop"
+        assert first.occurred_at_ns == wait_timestamp
+
+        cleanup_release.set()
+        code = await asyncio.wait_for(run_task, timeout=2.0)
+
+        assert code is ConnectorWorkerExitCode.IPC_UNAVAILABLE
+        assert worker.test_lease.close_calls == 1
+        assert control_state.failure_code == "ipc_unavailable"
+        assert "ipc_operation=wait_for_stop" in caplog.text
+        assert f"ipc_occurred_at_ns={first.occurred_at_ns}" in caplog.text
+        assert "failure_report_succeeded=true" in caplog.text
+        assert "exit_code=22" in caplog.text
+        assert "control_threads_pending=0" in caplog.text
+        assert "control_thread_drain=complete" in caplog.text
+        assert "SENSITIVE_RACE_SECRET" not in caplog.text
+        assert worker._inflight_control_calls == {}
+        assert worker._pending_control_failures == {}
+        assert not [
+            task
+            for task in asyncio.all_tasks()
+            if task is not asyncio.current_task()
+            and not task.done()
+            and "_control_loop" in task.get_coro().__qualname__
+        ]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_wait_fault_is_included_in_final_failure_log(caplog):
+    caplog.set_level(
+        logging.WARNING,
+        logger="backend.channels.connector_worker",
+    )
+    allow_running = asyncio.Event()
+    allow_running.set()
+    runtime = FakeRuntime(allow_running=allow_running)
+    wait_captured = threading.Event()
+    release_wait_return = threading.Event()
+    captured_waits = []
+    wait_returned = threading.Event()
+    allow_report_failure = threading.Event()
+    wait_committed = threading.Event()
+    report_committed = threading.Event()
+    worker, control_state, _transport, _runtime = _worker_harness(
+        runtime,
+        transport_type=FailureInjectingTransport,
+        transport_kwargs={
+            "failures": {
+                "wait_for_stop": ConnectorControlUnavailable(
+                    "SENSITIVE_CANCELLED_WAIT"
+                ),
+                "report_state:RUNNING": ConnectorControlRejected(
+                    "stale_generation"
+                ),
+            },
+            "gates": {
+                "report_state:RUNNING": allow_report_failure,
+            },
+        },
+    )
+    _delay_captured_control_return(
+        worker,
+        operation="wait_for_stop",
+        captured=wait_captured,
+        release=release_wait_return,
+        captured_results=captured_waits,
+        returned=wait_returned,
+    )
+    _observe_control_failure_commits(
+        worker,
+        {
+            "wait_for_stop": wait_committed,
+            "report_state": report_committed,
+        },
+    )
+
+    run_task = asyncio.create_task(worker.run())
+    await _wait_thread_event(wait_captured)
+    _wait_for_next_monotonic_tick(
+        captured_waits[0].failure.occurred_at_ns
+    )
+    allow_report_failure.set()
+    await _wait_thread_event(report_committed)
+
+    code = await asyncio.wait_for(run_task, timeout=2.0)
+
+    assert code is ConnectorWorkerExitCode.IPC_UNAVAILABLE
+    assert worker.first_control_failure is not None
+    assert worker.first_control_failure.operation == "wait_for_stop"
+    assert worker.test_lease.close_calls == 1
+    assert control_state.failure_code == "ipc_unavailable"
+    assert "ipc_operation=wait_for_stop" in caplog.text
+    assert "failure_report_succeeded=true" in caplog.text
+    assert "exit_code=22" in caplog.text
+    assert "SENSITIVE_CANCELLED_WAIT" not in caplog.text
+    assert "control_threads_pending=0" in caplog.text
+    assert "control_thread_drain=complete" in caplog.text
+    assert worker._inflight_control_calls == {}
+    assert worker._pending_control_failures == {}
+
+    release_wait_return.set()
+    await _wait_thread_event(wait_returned)
+    assert not [
+        task
+        for task in asyncio.all_tasks()
+        if task is not asyncio.current_task()
+        and not task.done()
+        and "_control_loop" in task.get_coro().__qualname__
+    ]
+
+
+@pytest.mark.asyncio
+async def test_control_thread_publishing_after_cancel_is_waited_before_final_log(
+    caplog,
+):
+    caplog.set_level(
+        logging.WARNING,
+        logger="backend.channels.connector_worker",
+    )
+    allow_running = asyncio.Event()
+    allow_running.set()
+    runtime = FakeRuntime(allow_running=allow_running)
+    allow_wait_failure = threading.Event()
+    cleanup_waiting = threading.Event()
+    report_committed = threading.Event()
+    worker, control_state, _transport, _runtime = _worker_harness(
+        runtime,
+        transport_type=FailureInjectingTransport,
+        transport_kwargs={
+            "failures": {
+                "wait_for_stop": ConnectorControlUnavailable(
+                    "SENSITIVE_POST_CANCEL_WAIT"
+                ),
+                "report_state:RUNNING": ConnectorControlRejected(
+                    "stale_generation"
+                ),
+            },
+            "gates": {
+                "wait_for_stop": allow_wait_failure,
+            },
+        },
+        worker_kwargs={
+            "control_thread_shutdown_timeout": 1.0,
+        },
+    )
+    _observe_control_failure_commits(
+        worker,
+        {"report_state": report_committed},
+    )
+    wait_for_threads = worker._wait_for_inflight_control_calls
+
+    async def observe_cleanup_wait():
+        cleanup_waiting.set()
+        return await wait_for_threads()
+
+    worker._wait_for_inflight_control_calls = observe_cleanup_wait
+
+    run_task = asyncio.create_task(worker.run())
+    await _wait_thread_event(report_committed)
+    await _wait_thread_event(cleanup_waiting)
+
+    assert worker.first_control_failure is not None
+    assert worker.first_control_failure.operation == "report_state"
+    assert worker._pending_control_failures == {}
+
+    allow_wait_failure.set()
+    code = await asyncio.wait_for(run_task, timeout=2.0)
+
+    assert code is ConnectorWorkerExitCode.IPC_UNAVAILABLE
+    assert worker.first_control_failure.operation == "report_state"
+    assert control_state.failure_code == "ipc_unavailable"
+    assert "operation=wait_for_stop error_kind=unavailable" in caplog.text
+    assert "control_threads_pending=0" in caplog.text
+    assert "control_thread_drain=complete" in caplog.text
+    assert "SENSITIVE_POST_CANCEL_WAIT" not in caplog.text
+    assert worker._inflight_control_calls == {}
+    assert worker._pending_control_failures == {}
+
+
+@pytest.mark.asyncio
+async def test_timed_out_control_thread_logs_late_failure_and_cleans_token(
+    caplog,
+):
+    caplog.set_level(
+        logging.WARNING,
+        logger="backend.channels.connector_worker",
+    )
+    allow_running = asyncio.Event()
+    allow_running.set()
+    runtime = FakeRuntime(allow_running=allow_running)
+    allow_wait_failure = threading.Event()
+    report_committed = threading.Event()
+    late_failure_logged = threading.Event()
+    worker, control_state, _transport, _runtime = _worker_harness(
+        runtime,
+        transport_type=FailureInjectingTransport,
+        transport_kwargs={
+            "failures": {
+                "wait_for_stop": ConnectorControlUnavailable(
+                    "SENSITIVE_LATE_WAIT"
+                ),
+                "report_state:RUNNING": ConnectorControlRejected(
+                    "stale_generation"
+                ),
+            },
+            "gates": {
+                "wait_for_stop": allow_wait_failure,
+            },
+        },
+        worker_kwargs={
+            "control_thread_shutdown_timeout": 0.05,
+        },
+    )
+    _observe_control_failure_commits(
+        worker,
+        {"report_state": report_committed},
+    )
+
+    class LateFailureHandler(logging.Handler):
+        def emit(self, record):
+            if "connector_worker_late_control_ipc_failed" in record.getMessage():
+                late_failure_logged.set()
+
+    handler = LateFailureHandler()
+    logger = logging.getLogger("backend.channels.connector_worker")
+    logger.addHandler(handler)
+    try:
+        run_task = asyncio.create_task(worker.run())
+        await _wait_thread_event(report_committed)
+        code = await asyncio.wait_for(run_task, timeout=2.0)
+
+        assert code is ConnectorWorkerExitCode.IPC_UNAVAILABLE
+        assert "control_threads_pending=1" in caplog.text
+        assert "control_thread_drain=timeout_unconfirmed" in caplog.text
+        assert worker._pending_control_failures == {}
+        assert len(worker._inflight_control_calls) == 1
+        pending = next(iter(worker._inflight_control_calls.values()))
+        assert pending.timeout_unconfirmed is True
+
+        allow_wait_failure.set()
+        await _wait_thread_event(late_failure_logged)
+
+        assert "connector_worker_late_control_ipc_failed" in caplog.text
+        assert "operation=wait_for_stop error_kind=unavailable" in caplog.text
+        assert "SENSITIVE_LATE_WAIT" not in caplog.text
+        assert worker._inflight_control_calls == {}
+        assert worker._pending_control_failures == {}
+        assert worker.first_control_failure is not None
+        assert worker.first_control_failure.operation == "report_state"
+        assert control_state.failure_code == "ipc_unavailable"
+    finally:
+        allow_wait_failure.set()
+        logger.removeHandler(handler)
+
+
+@pytest.mark.asyncio
+async def test_control_thread_submit_failure_is_unexpected_and_cleans_registration(
+    caplog,
+):
+    caplog.set_level(
+        logging.WARNING,
+        logger="backend.channels.connector_worker",
+    )
+    allow_running = asyncio.Event()
+    allow_running.set()
+    runtime = FakeRuntime(allow_running=allow_running)
+    worker, control_state, _transport, _runtime = _worker_harness(runtime)
+    submit = worker._submit_control_call
+
+    def failing_submit(loop, registration, action):
+        if (
+            registration.operation == "report_state"
+            and registration.connector_state == "RUNNING"
+        ):
+            raise RuntimeError("SENSITIVE_SUBMIT_FAILURE")
+        return submit(loop, registration, action)
+
+    worker._submit_control_call = failing_submit
+
+    code = await asyncio.wait_for(worker.run(), timeout=1.0)
+
+    assert code is ConnectorWorkerExitCode.IPC_UNAVAILABLE
+    assert worker.first_control_failure is not None
+    assert worker.first_control_failure.operation == "report_state"
+    assert worker.first_control_failure.kind.value == "unexpected"
+    assert worker._inflight_control_calls == {}
+    assert worker._pending_control_failures == {}
+    assert "control_thread_drain=complete" in caplog.text
+    assert "SENSITIVE_SUBMIT_FAILURE" not in caplog.text
+    assert control_state.failure_code == "ipc_unavailable"
+
+
+def test_control_failure_timestamp_tie_uses_fixed_operation_order():
+    def failure(operation, timestamp):
+        return ConnectorControlFailure(
+            operation=operation,
+            kind=ConnectorControlFailureKind.UNAVAILABLE,
+            protocol_code=None,
+            phase="runtime",
+            connector_state="RUNNING",
+            occurred_at_ns=timestamp,
+        )
+
+    report_failure = failure("report_state", 100)
+    wait_failure = failure("wait_for_stop", 100)
+    worker, _control_state, _transport, _runtime = _worker_harness(
+        FakeRuntime()
+    )
+    worker._consider_control_failure(wait_failure)
+    worker._consider_control_failure(report_failure)
+    assert worker.first_control_failure == report_failure
+
+    reverse_worker, _control_state, _transport, _runtime = _worker_harness(
+        FakeRuntime()
+    )
+    reverse_worker._consider_control_failure(report_failure)
+    reverse_worker._consider_control_failure(wait_failure)
+    assert reverse_worker.first_control_failure == report_failure
+
+
+def test_later_control_failure_cannot_replace_earlier_timestamp():
+    def failure(operation, timestamp):
+        return ConnectorControlFailure(
+            operation=operation,
+            kind=ConnectorControlFailureKind.UNAVAILABLE,
+            protocol_code=None,
+            phase="runtime",
+            connector_state="RUNNING",
+            occurred_at_ns=timestamp,
+        )
+
+    worker, _control_state, _transport, _runtime = _worker_harness(
+        FakeRuntime()
+    )
+    first = failure("wait_for_stop", 200)
+    later = failure("report_state", 300)
+    earlier_late_return = failure("report_state", 100)
+
+    worker._consider_control_failure(first)
+    worker._consider_control_failure(later)
+    assert worker.first_control_failure == first
+
+    worker._consider_control_failure(earlier_late_return)
+    assert worker.first_control_failure == earlier_late_return
+
+
+@pytest.mark.asyncio
+async def test_unknown_rejected_protocol_code_is_sanitized(caplog):
+    caplog.set_level(
+        logging.WARNING,
+        logger="backend.channels.connector_worker",
+    )
+    error = ConnectorControlRejected("internal_error")
+    error.code = "SENSITIVE_UNKNOWN_PROTOCOL_CODE"
+    allow_running = asyncio.Event()
+    allow_running.set()
+    runtime = FakeRuntime(allow_running=allow_running)
+    worker, _control_state, _transport, _runtime = _worker_harness(
+        runtime,
+        transport_type=FailureInjectingTransport,
+        transport_kwargs={
+            "failures": {"report_state:RUNNING": error},
+        },
+    )
+
+    code = await asyncio.wait_for(worker.run(), timeout=1.0)
+
+    assert code is ConnectorWorkerExitCode.IPC_UNAVAILABLE
+    assert worker.first_control_failure is not None
+    assert worker.first_control_failure.kind.value == "rejected"
+    assert worker.first_control_failure.protocol_code == "internal_error"
+    assert "protocol_code=internal_error" in caplog.text
+    assert "SENSITIVE_UNKNOWN_PROTOCOL_CODE" not in caplog.text
 
 
 @pytest.mark.asyncio

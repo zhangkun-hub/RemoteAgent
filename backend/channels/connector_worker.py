@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
-from enum import IntEnum
+from enum import IntEnum, StrEnum
 import logging
 import math
 import os
 import re
 import threading
+import time
 from typing import Any, Protocol
 from uuid import UUID
 
@@ -22,8 +23,10 @@ from backend.channels.connector_control import (
     ConnectorControlUnavailable,
     ConnectorExpectedIdentity,
     ConnectorFailureCode,
+    ConnectorProtocolCode,
     ConnectorReportedState,
     FAILURE_CODES,
+    PROTOCOL_CODES,
     REPORTED_STATES,
 )
 from backend.channels.deepseek_task_intent import DeepSeekTaskIntentInterpreter
@@ -114,6 +117,90 @@ class ConnectorWorkerFailure(Exception):
         super().__init__(code)
 
 
+class ConnectorControlFailureKind(StrEnum):
+    UNAVAILABLE = "unavailable"
+    REJECTED = "rejected"
+    UNEXPECTED = "unexpected"
+
+
+@dataclass(frozen=True, slots=True)
+class ConnectorControlFailure:
+    operation: str
+    kind: ConnectorControlFailureKind
+    protocol_code: str | None
+    phase: str
+    connector_state: str | None
+    occurred_at_ns: int
+    transport_code: str | None = None
+    winerror: int | None = None
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _ControlCallResult:
+    value: Any | None = None
+    failure: ConnectorControlFailure | None = None
+    # Retained only to re-raise an unexpected registration failure.
+    propagate_error: Exception | None = None
+
+
+@dataclass(slots=True)
+class _InFlightControlCall:
+    token: int
+    operation: str
+    phase: str
+    connector_state: str | None
+    done: threading.Event = field(default_factory=threading.Event)
+    completed: bool = False
+    timeout_unconfirmed: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _ControlThreadDrainStatus:
+    expected: int = 0
+    completed: int = 0
+    pending: int = 0
+    state: str = "complete"
+
+
+_DEFAULT_CONTROL_THREAD_SHUTDOWN_TIMEOUT_SECONDS = 3.0
+
+
+_CONTROL_OPERATION_PRIORITY = {
+    "register": 0,
+    "report_state": 1,
+    "wait_for_stop": 2,
+    "report_failure": 3,
+    "unknown": 99,
+}
+_CONTROL_KIND_PRIORITY = {
+    ConnectorControlFailureKind.UNAVAILABLE: 0,
+    ConnectorControlFailureKind.REJECTED: 1,
+    ConnectorControlFailureKind.UNEXPECTED: 2,
+}
+_CONTROL_PHASES = frozenset(
+    {
+        "starting",
+        "registering",
+        "acquiring_lease",
+        "runtime",
+        "finalizing",
+    }
+)
+
+
+def _control_failure_order_key(
+    failure: ConnectorControlFailure,
+) -> tuple[int, int, int, str, str, str]:
+    return (
+        failure.occurred_at_ns,
+        _CONTROL_OPERATION_PRIORITY.get(failure.operation, 99),
+        _CONTROL_KIND_PRIORITY.get(failure.kind, 99),
+        failure.protocol_code or "",
+        failure.phase,
+        failure.connector_state or "",
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class ConnectorWorkerConfig:
     connector_id: UUID
@@ -170,6 +257,7 @@ class _WorkerRuntimeOutcome:
     exit_code: ConnectorWorkerExitCode
     failure_code: ConnectorFailureCode | None = None
     report_stopped: bool = False
+    connector_state: str | None = None
 
 
 async def _wait_task_uninterruptibly(
@@ -211,6 +299,23 @@ async def _wait_task_uninterruptibly(
     except BaseException as error:
         return deferred_error or error
     return deferred_error
+
+
+async def _wait_thread_event_uninterruptibly(
+    event: threading.Event,
+    timeout: float,
+) -> bool:
+    waiter = asyncio.create_task(asyncio.to_thread(event.wait, timeout))
+    _ = await _wait_task_uninterruptibly(
+        waiter,
+        on_cancel=lambda: None,
+    )
+    if waiter.cancelled():
+        return False
+    try:
+        return bool(waiter.result())
+    except BaseException:
+        return False
 
 
 def _request_runtime_stop_safely(runtime: ConnectorRuntimeLike) -> None:
@@ -324,6 +429,9 @@ class ConnectorWorker:
         process_started_at: datetime | None = None,
         status_interval: float = 0.05,
         control_wait_timeout: float = 0.25,
+        control_thread_shutdown_timeout: float = (
+            _DEFAULT_CONTROL_THREAD_SHUTDOWN_TIMEOUT_SECONDS
+        ),
     ) -> None:
         if not isinstance(config, ConnectorWorkerConfig):
             raise TypeError("config must be ConnectorWorkerConfig")
@@ -334,6 +442,10 @@ class ConnectorWorker:
         for name, value in (
             ("status_interval", status_interval),
             ("control_wait_timeout", control_wait_timeout),
+            (
+                "control_thread_shutdown_timeout",
+                control_thread_shutdown_timeout,
+            ),
         ):
             if (
                 isinstance(value, bool)
@@ -356,12 +468,32 @@ class ConnectorWorker:
         self.process_started_at = process_started_at
         self._status_interval = float(status_interval)
         self._control_wait_timeout = float(control_wait_timeout)
+        self._control_thread_shutdown_timeout = float(
+            control_thread_shutdown_timeout
+        )
         self._runtime_lock = threading.Lock()
         self._runtime: ConnectorRuntimeLike | None = None
         self._stop_requested = threading.Event()
         self._started = False
         self._ipc_failure = False
+        self._phase = "starting"
+        self._control_call_sequence = 0
+        self._control_failure_lock = threading.Lock()
+        self._pending_control_failures: dict[
+            int,
+            ConnectorControlFailure,
+        ] = {}
+        self._inflight_control_calls: dict[
+            int,
+            _InFlightControlCall,
+        ] = {}
+        self._last_control_thread_drain = _ControlThreadDrainStatus()
+        self._first_control_failure: ConnectorControlFailure | None = None
         self._uncertain_worker_lease: Any | None = None
+
+    @property
+    def first_control_failure(self) -> ConnectorControlFailure | None:
+        return self._first_control_failure
 
     def request_stop(self) -> None:
         self._stop_requested.set()
@@ -382,31 +514,357 @@ class ConnectorWorker:
             process_started_at=self.process_started_at,
         )
 
+    @staticmethod
+    def _build_control_failure(
+        operation: str,
+        error: Exception,
+        occurred_at_ns: int,
+        phase: str,
+        connector_state: str | None,
+    ) -> ConnectorControlFailure:
+        if operation not in _CONTROL_OPERATION_PRIORITY:
+            operation = "unknown"
+        if phase not in _CONTROL_PHASES:
+            phase = "unknown"
+        if connector_state not in REPORTED_STATES:
+            connector_state = None
+        protocol_code: str | None = None
+        transport_code: str | None = None
+        winerror: int | None = None
+        if isinstance(error, ConnectorControlUnavailable):
+            kind = ConnectorControlFailureKind.UNAVAILABLE
+            transport_code = getattr(error, "transport_code", None)
+            winerror = getattr(error, "winerror", None)
+        elif isinstance(error, ConnectorControlRejected):
+            kind = ConnectorControlFailureKind.REJECTED
+            protocol_code = error.code
+            if protocol_code not in PROTOCOL_CODES:
+                protocol_code = ConnectorProtocolCode.INTERNAL_ERROR.value
+        else:
+            kind = ConnectorControlFailureKind.UNEXPECTED
+        return ConnectorControlFailure(
+            operation=operation,
+            kind=kind,
+            protocol_code=protocol_code,
+            phase=phase,
+            connector_state=connector_state,
+            occurred_at_ns=occurred_at_ns,
+            transport_code=transport_code,
+            winerror=winerror,
+        )
+
+    def _capture_control_call(
+        self,
+        registration: _InFlightControlCall,
+        action: Callable[[], Any],
+    ) -> _ControlCallResult:
+        token = registration.token
+        result: _ControlCallResult | None = None
+        try:
+            try:
+                result = _ControlCallResult(value=action())
+            except ConnectorControlUnavailable as error:
+                occurred_at_ns = time.monotonic_ns()
+                result = self._publish_control_failure(
+                    token,
+                    self._build_control_failure(
+                        registration.operation,
+                        error,
+                        occurred_at_ns,
+                        registration.phase,
+                        registration.connector_state,
+                    ),
+                )
+            except ConnectorControlRejected as error:
+                occurred_at_ns = time.monotonic_ns()
+                result = self._publish_control_failure(
+                    token,
+                    self._build_control_failure(
+                        registration.operation,
+                        error,
+                        occurred_at_ns,
+                        registration.phase,
+                        registration.connector_state,
+                    ),
+                )
+            except Exception as error:
+                occurred_at_ns = time.monotonic_ns()
+                result = self._publish_control_failure(
+                    token,
+                    self._build_control_failure(
+                        registration.operation,
+                        error,
+                        occurred_at_ns,
+                        registration.phase,
+                        registration.connector_state,
+                    ),
+                    propagate_error=error,
+                )
+            return result
+        finally:
+            late_completion = False
+            late_failure: ConnectorControlFailure | None = None
+            with self._control_failure_lock:
+                registration.completed = True
+                if registration.timeout_unconfirmed:
+                    late_completion = True
+                    self._inflight_control_calls.pop(token, None)
+                    late_failure = self._pending_control_failures.pop(
+                        token,
+                        None,
+                    )
+            registration.done.set()
+            if late_completion:
+                if late_failure is not None:
+                    logger.warning(
+                        "connector_worker_late_control_ipc_failed "
+                        "connector_id=%s worker_generation=%s pid=%s "
+                        "operation=%s error_kind=%s protocol_code=%s "
+                        "phase=%s connector_state=%s occurred_at_ns=%s "
+                        "ipc_transport_code=%s ipc_winerror=%s",
+                        self.config.connector_id,
+                        self.config.worker_generation,
+                        self.process_id,
+                        late_failure.operation,
+                        late_failure.kind.value,
+                        late_failure.protocol_code or "none",
+                        late_failure.phase,
+                        late_failure.connector_state or "none",
+                        late_failure.occurred_at_ns,
+                        late_failure.transport_code or "none",
+                        (
+                            late_failure.winerror
+                            if late_failure.winerror is not None
+                            else "none"
+                        ),
+                    )
+                logger.info(
+                    "connector_worker_late_control_call_completed "
+                    "connector_id=%s worker_generation=%s pid=%s token=%s "
+                    "operation=%s had_failure=%s",
+                    self.config.connector_id,
+                    self.config.worker_generation,
+                    self.process_id,
+                    token,
+                    registration.operation,
+                    str(result is not None and result.failure is not None).lower(),
+                )
+
+    def _publish_control_failure(
+        self,
+        token: int,
+        failure: ConnectorControlFailure,
+        *,
+        propagate_error: Exception | None = None,
+    ) -> _ControlCallResult:
+        with self._control_failure_lock:
+            self._pending_control_failures[token] = failure
+        return _ControlCallResult(
+            failure=failure,
+            propagate_error=propagate_error,
+        )
+
+    def _take_control_failure(
+        self,
+        token: int,
+    ) -> ConnectorControlFailure | None:
+        with self._control_failure_lock:
+            return self._pending_control_failures.pop(token, None)
+
+    def _drain_pending_control_failures(self) -> None:
+        with self._control_failure_lock:
+            pending = tuple(self._pending_control_failures.values())
+            self._pending_control_failures.clear()
+        for failure in pending:
+            self._consider_control_failure(failure)
+
+    async def _run_control_call(
+        self,
+        operation: str,
+        action: Callable[[], Any],
+        *,
+        connector_state: str | None = None,
+    ) -> _ControlCallResult:
+        self._control_call_sequence += 1
+        token = self._control_call_sequence
+        phase = self._phase
+        registration = _InFlightControlCall(
+            token=token,
+            operation=operation,
+            phase=phase,
+            connector_state=connector_state,
+        )
+        with self._control_failure_lock:
+            self._inflight_control_calls[token] = registration
+        loop = asyncio.get_running_loop()
+        try:
+            future = self._submit_control_call(loop, registration, action)
+        except Exception as error:
+            registration.completed = True
+            registration.done.set()
+            with self._control_failure_lock:
+                self._inflight_control_calls.pop(token, None)
+            failure = self._build_control_failure(
+                operation,
+                error,
+                time.monotonic_ns(),
+                phase,
+                connector_state,
+            )
+            self._consider_control_failure(failure)
+            return _ControlCallResult(
+                failure=failure,
+                propagate_error=error,
+            )
+        future.add_done_callback(self._consume_control_future_exception)
+        try:
+            result = await asyncio.shield(future)
+        except asyncio.CancelledError:
+            raise
+        except BaseException:
+            with self._control_failure_lock:
+                self._inflight_control_calls.pop(token, None)
+            raise
+        with self._control_failure_lock:
+            self._inflight_control_calls.pop(token, None)
+        failure = self._take_control_failure(token)
+        if failure is not None:
+            self._consider_control_failure(failure)
+        return result
+
+    def _submit_control_call(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        registration: _InFlightControlCall,
+        action: Callable[[], Any],
+    ) -> asyncio.Future[_ControlCallResult]:
+        return loop.run_in_executor(
+            None,
+            self._capture_control_call,
+            registration,
+            action,
+        )
+
+    @staticmethod
+    def _consume_control_future_exception(
+        future: asyncio.Future[_ControlCallResult],
+    ) -> None:
+        if future.cancelled():
+            return
+        try:
+            future.exception()
+        except BaseException:
+            pass
+
+    async def _wait_for_inflight_control_calls(
+        self,
+    ) -> _ControlThreadDrainStatus:
+        with self._control_failure_lock:
+            registrations = tuple(self._inflight_control_calls.values())
+        expected = len(registrations)
+        deadline = time.monotonic() + self._control_thread_shutdown_timeout
+        for registration in registrations:
+            if registration.done.is_set():
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            await _wait_thread_event_uninterruptibly(
+                registration.done,
+                remaining,
+            )
+        pending: list[_InFlightControlCall] = []
+        with self._control_failure_lock:
+            for registration in registrations:
+                if registration.completed:
+                    self._inflight_control_calls.pop(
+                        registration.token,
+                        None,
+                    )
+                else:
+                    registration.timeout_unconfirmed = True
+                    pending.append(registration)
+        status = _ControlThreadDrainStatus(
+            expected=expected,
+            completed=expected - len(pending),
+            pending=len(pending),
+            state=(
+                "complete"
+                if not pending
+                else "timeout_unconfirmed"
+            ),
+        )
+        self._last_control_thread_drain = status
+        self._drain_pending_control_failures()
+        return status
+
+    def _consider_control_failure(
+        self,
+        failure: ConnectorControlFailure,
+    ) -> None:
+        current = self._first_control_failure
+        if (
+            current is None
+            or _control_failure_order_key(failure)
+            < _control_failure_order_key(current)
+        ):
+            self._first_control_failure = failure
+        logger.warning(
+            "connector_worker_control_ipc_failed connector_id=%s "
+            "worker_generation=%s pid=%s operation=%s error_kind=%s "
+            "protocol_code=%s phase=%s connector_state=%s "
+            "occurred_at_ns=%s ipc_transport_code=%s ipc_winerror=%s",
+            self.config.connector_id,
+            self.config.worker_generation,
+            self.process_id,
+            failure.operation,
+            failure.kind.value,
+            failure.protocol_code or "none",
+            failure.phase,
+            failure.connector_state or "none",
+            failure.occurred_at_ns,
+            failure.transport_code or "none",
+            failure.winerror if failure.winerror is not None else "none",
+        )
+
     async def _report_state_safely(
         self,
         control: ConnectorControlPort,
         state: str,
     ) -> bool:
-        try:
-            await asyncio.to_thread(control.report_state, state)
-            return True
-        except (ConnectorControlUnavailable, ConnectorControlRejected):
-            return False
-        except Exception:
-            return False
+        result = await self._run_control_call(
+            "report_state",
+            lambda: control.report_state(state),
+            connector_state=state,
+        )
+        return result.failure is None
 
     async def _report_failure_safely(
         self,
         control: ConnectorControlPort,
         error_code: ConnectorFailureCode,
-    ) -> None:
-        try:
-            await asyncio.to_thread(
-                control.report_failure,
-                error_code.value,
-            )
-        except Exception:
-            pass
+        *,
+        connector_state: str | None = None,
+    ) -> bool:
+        result = await self._run_control_call(
+            "report_failure",
+            lambda: control.report_failure(error_code.value),
+            connector_state=connector_state,
+        )
+        if result.failure is not None:
+            return False
+        logger.info(
+            "connector_worker_failure_report_completed connector_id=%s "
+            "worker_generation=%s pid=%s failure_code=%s reported=true "
+            "phase=%s connector_state=%s",
+            self.config.connector_id,
+            self.config.worker_generation,
+            self.process_id,
+            error_code.value,
+            self._phase,
+            connector_state or "none",
+        )
+        return True
 
     async def _control_loop(
         self,
@@ -415,23 +873,20 @@ class ConnectorWorker:
     ) -> None:
         while not self._stop_requested.is_set():
             try:
-                command = await asyncio.to_thread(
-                    control.wait_for_stop,
-                    timeout=self._control_wait_timeout,
+                result = await self._run_control_call(
+                    "wait_for_stop",
+                    lambda: control.wait_for_stop(
+                        timeout=self._control_wait_timeout,
+                    ),
+                    connector_state=_runtime_state(runtime),
                 )
             except asyncio.CancelledError:
                 raise
-            except (
-                ConnectorControlUnavailable,
-                ConnectorControlRejected,
-            ):
+            if result.failure is not None:
                 self._ipc_failure = True
                 runtime.request_stop()
                 return
-            except Exception:
-                self._ipc_failure = True
-                runtime.request_stop()
-                return
+            command = result.value
             if command == "stop":
                 runtime.request_stop()
                 return
@@ -517,7 +972,16 @@ class ConnectorWorker:
                     except asyncio.CancelledError as error:
                         _request_runtime_stop_safely(runtime)
                         raise error
-                    except Exception:
+                    except Exception as error:
+                        self._consider_control_failure(
+                            self._build_control_failure(
+                                "wait_for_stop",
+                                error,
+                                time.monotonic_ns(),
+                                self._phase,
+                                _runtime_state(runtime),
+                            )
+                        )
                         self._ipc_failure = True
                         _request_runtime_stop_safely(runtime)
                     except BaseException:
@@ -533,12 +997,14 @@ class ConnectorWorker:
                 return _WorkerRuntimeOutcome(
                     exit_code=_exit_code_for_failure(code.value),
                     failure_code=code,
+                    connector_state=_runtime_state(runtime),
                 )
 
             if self._ipc_failure:
                 return _WorkerRuntimeOutcome(
                     exit_code=ConnectorWorkerExitCode.IPC_UNAVAILABLE,
                     failure_code=ConnectorFailureCode.IPC_UNAVAILABLE,
+                    connector_state=_runtime_state(runtime),
                 )
 
             result_value = _enum_value(result)
@@ -546,12 +1012,14 @@ class ConnectorWorker:
                 return _WorkerRuntimeOutcome(
                     exit_code=ConnectorWorkerExitCode.STOPPED,
                     report_stopped=True,
+                    connector_state=ConnectorState.STOPPED.value,
                 )
 
             code = _runtime_failure_code(runtime, result)
             return _WorkerRuntimeOutcome(
                 exit_code=_exit_code_for_failure(code.value),
                 failure_code=code,
+                connector_state=_runtime_state(runtime),
             )
         except asyncio.CancelledError:
             _request_runtime_stop_safely(runtime)
@@ -571,24 +1039,71 @@ class ConnectorWorker:
                 control_task,
                 on_cancel=control_task.cancel,
             )
+            await self._wait_for_inflight_control_calls()
 
     async def _finish_runtime_outcome(
         self,
         control: ConnectorControlPort,
         outcome: _WorkerRuntimeOutcome,
     ) -> ConnectorWorkerExitCode:
+        self._drain_pending_control_failures()
         if outcome.failure_code is not None:
-            await self._report_failure_safely(
+            failure_report_succeeded = await self._report_failure_safely(
                 control,
                 outcome.failure_code,
+                connector_state=outcome.connector_state,
             )
+            control_failure = self._first_control_failure
+            drain = self._last_control_thread_drain
             logger.warning(
                 "connector_worker_runtime_failed connector_id=%s "
-                "worker_generation=%s pid=%s code=%s",
+                "worker_generation=%s pid=%s code=%s "
+                "ipc_error_kind=%s ipc_protocol_code=%s ipc_operation=%s "
+                "ipc_occurred_at_ns=%s failure_report_succeeded=%s "
+                "control_threads_expected=%s control_threads_completed=%s "
+                "control_threads_pending=%s control_thread_drain=%s "
+                "exit_code=%s ipc_transport_code=%s ipc_winerror=%s",
                 self.config.connector_id,
                 self.config.worker_generation,
                 self.process_id,
                 outcome.failure_code.value,
+                (
+                    control_failure.kind.value
+                    if control_failure is not None
+                    else "none"
+                ),
+                (
+                    control_failure.protocol_code or "none"
+                    if control_failure is not None
+                    else "none"
+                ),
+                (
+                    control_failure.operation
+                    if control_failure is not None
+                    else "none"
+                ),
+                (
+                    control_failure.occurred_at_ns
+                    if control_failure is not None
+                    else "none"
+                ),
+                str(failure_report_succeeded).lower(),
+                drain.expected,
+                drain.completed,
+                drain.pending,
+                drain.state,
+                int(outcome.exit_code),
+                (
+                    control_failure.transport_code or "none"
+                    if control_failure is not None
+                    else "none"
+                ),
+                (
+                    control_failure.winerror
+                    if control_failure is not None
+                    and control_failure.winerror is not None
+                    else "none"
+                ),
             )
             return outcome.exit_code
         if outcome.report_stopped:
@@ -597,26 +1112,72 @@ class ConnectorWorker:
                 ConnectorReportedState.STOPPED.value,
             )
             if not reported:
+                drain = self._last_control_thread_drain
                 logger.warning(
                     "connector_worker_stop_report_failed connector_id=%s "
-                    "worker_generation=%s pid=%s code=%s",
+                    "worker_generation=%s pid=%s code=%s "
+                    "ipc_error_kind=%s ipc_protocol_code=%s "
+                    "ipc_operation=report_state occurred_at_ns=%s "
+                    "control_threads_expected=%s "
+                    "control_threads_completed=%s "
+                    "control_threads_pending=%s control_thread_drain=%s "
+                    "exit_code=%s",
                     self.config.connector_id,
                     self.config.worker_generation,
                     self.process_id,
                     ConnectorFailureCode.IPC_UNAVAILABLE.value,
+                    (
+                        self._first_control_failure.kind.value
+                        if self._first_control_failure is not None
+                        else "none"
+                    ),
+                    (
+                        self._first_control_failure.protocol_code or "none"
+                        if self._first_control_failure is not None
+                        else "none"
+                    ),
+                    (
+                        self._first_control_failure.occurred_at_ns
+                        if self._first_control_failure is not None
+                        else "none"
+                    ),
+                    drain.expected,
+                    drain.completed,
+                    drain.pending,
+                    drain.state,
+                    int(ConnectorWorkerExitCode.IPC_UNAVAILABLE),
                 )
                 return ConnectorWorkerExitCode.IPC_UNAVAILABLE
+        drain = self._last_control_thread_drain
         logger.info(
             "connector_worker_stopped connector_id=%s "
-            "worker_generation=%s pid=%s exit_code=%s",
+            "worker_generation=%s pid=%s control_threads_expected=%s "
+            "control_threads_completed=%s control_threads_pending=%s "
+            "control_thread_drain=%s exit_code=%s",
             self.config.connector_id,
             self.config.worker_generation,
             self.process_id,
+            drain.expected,
+            drain.completed,
+            drain.pending,
+            drain.state,
             int(outcome.exit_code),
         )
         return outcome.exit_code
 
     async def run(self) -> ConnectorWorkerExitCode:
+        try:
+            return await self._run_once()
+        finally:
+            with self._control_failure_lock:
+                has_confirmed_inflight = any(
+                    not registration.timeout_unconfirmed
+                    for registration in self._inflight_control_calls.values()
+                )
+            if has_confirmed_inflight:
+                await self._wait_for_inflight_control_calls()
+
+    async def _run_once(self) -> ConnectorWorkerExitCode:
         if self._started:
             raise RuntimeError("ConnectorWorker can only run once")
         self._started = True
@@ -643,29 +1204,61 @@ class ConnectorWorker:
             expected,
         )
         self._control = control
+        self._phase = "registering"
 
-        try:
-            await asyncio.to_thread(control.register)
-        except ConnectorControlRejected as error:
+        registration = await self._run_control_call(
+            "register",
+            control.register,
+        )
+        registration_failure = registration.failure
+        if registration_failure is not None:
+            if (
+                registration_failure.kind
+                is ConnectorControlFailureKind.REJECTED
+            ):
+                protocol_code = (
+                    registration_failure.protocol_code
+                    or ConnectorProtocolCode.INTERNAL_ERROR.value
+                )
+                logger.warning(
+                    "connector_worker_registration_rejected "
+                    "connector_id=%s worker_generation=%s pid=%s code=%s "
+                    "exit_code=%s",
+                    self.config.connector_id,
+                    self.config.worker_generation,
+                    self.process_id,
+                    protocol_code,
+                    int(ConnectorWorkerExitCode.REGISTRATION_REJECTED),
+                )
+                return ConnectorWorkerExitCode.REGISTRATION_REJECTED
+            if (
+                registration_failure.kind
+                is ConnectorControlFailureKind.UNAVAILABLE
+            ):
+                logger.warning(
+                    "connector_worker_registration_failed "
+                    "connector_id=%s worker_generation=%s pid=%s "
+                    "code=%s exit_code=%s",
+                    self.config.connector_id,
+                    self.config.worker_generation,
+                    self.process_id,
+                    ConnectorFailureCode.IPC_UNAVAILABLE.value,
+                    int(ConnectorWorkerExitCode.IPC_UNAVAILABLE),
+                )
+                return ConnectorWorkerExitCode.IPC_UNAVAILABLE
+            if registration.propagate_error is not None:
+                raise registration.propagate_error
             logger.warning(
-                "connector_worker_registration_rejected "
-                "connector_id=%s worker_generation=%s pid=%s code=%s",
+                "connector_worker_registration_failed "
+                "connector_id=%s worker_generation=%s pid=%s code=%s "
+                "exit_code=%s",
                 self.config.connector_id,
                 self.config.worker_generation,
                 self.process_id,
-                error.code,
+                ConnectorFailureCode.RUNTIME_FAILED.value,
+                int(ConnectorWorkerExitCode.INTERNAL_ERROR),
             )
-            return ConnectorWorkerExitCode.REGISTRATION_REJECTED
-        except ConnectorControlUnavailable:
-            logger.warning(
-                "connector_worker_registration_failed connector_id=%s "
-                "worker_generation=%s pid=%s code=%s",
-                self.config.connector_id,
-                self.config.worker_generation,
-                self.process_id,
-                ConnectorFailureCode.IPC_UNAVAILABLE.value,
-            )
-            return ConnectorWorkerExitCode.IPC_UNAVAILABLE
+            return ConnectorWorkerExitCode.INTERNAL_ERROR
         logger.info(
             "connector_worker_registered connector_id=%s "
             "worker_generation=%s pid=%s",
@@ -674,6 +1267,7 @@ class ConnectorWorker:
             self.process_id,
         )
 
+        self._phase = "acquiring_lease"
         try:
             lease = await asyncio.to_thread(
                 self._worker_lease_factory,
@@ -725,9 +1319,11 @@ class ConnectorWorker:
             self.config.worker_generation,
             self.process_id,
         )
+        self._phase = "runtime"
         try:
             outcome = await self._run_runtime_outcome(control)
         except BaseException:
+            self._phase = "finalizing"
             try:
                 released = await asyncio.to_thread(lease.close_checked)
             except BaseException:
@@ -743,6 +1339,7 @@ class ConnectorWorker:
                     pass
             raise
 
+        self._phase = "finalizing"
         try:
             released = bool(
                 await asyncio.to_thread(lease.close_checked)

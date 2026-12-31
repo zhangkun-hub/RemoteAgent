@@ -93,6 +93,9 @@ _ENVELOPE_KEYS = frozenset(
     }
 )
 _MAX_WAIT_SECONDS = 30.0
+_DEFAULT_REQUEST_TIMEOUT_SECONDS = 2.0
+_DEFAULT_REGISTRATION_REQUEST_TIMEOUT_SECONDS = 7.0
+_DEFAULT_WAIT_TIMEOUT_GRACE_SECONDS = 2.0
 
 
 class ConnectorControlRejected(RuntimeError):
@@ -107,6 +110,30 @@ class ConnectorControlRejected(RuntimeError):
 
 class ConnectorControlUnavailable(RuntimeError):
     """The per-worker control transport cannot be used."""
+
+    def __init__(
+        self,
+        message: str = "Connector control transport is unavailable",
+        *,
+        transport_code: str | None = None,
+        winerror: int | None = None,
+    ) -> None:
+        self.transport_code = (
+            transport_code
+            if isinstance(transport_code, str)
+            and 0 < len(transport_code) <= 64
+            and all(
+                character.isalnum() or character == "_"
+                for character in transport_code
+            )
+            else None
+        )
+        self.winerror = (
+            winerror
+            if isinstance(winerror, int) and not isinstance(winerror, bool)
+            else None
+        )
+        super().__init__(message)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -609,10 +636,57 @@ class NamedPipeControlTransport:
         *,
         connect_retries: int = 3,
         connect_backoff: float = 0.05,
+        request_timeout_seconds: float = _DEFAULT_REQUEST_TIMEOUT_SECONDS,
+        registration_request_timeout_seconds: float = (
+            _DEFAULT_REGISTRATION_REQUEST_TIMEOUT_SECONDS
+        ),
+        wait_timeout_grace_seconds: float = (
+            _DEFAULT_WAIT_TIMEOUT_GRACE_SECONDS
+        ),
     ) -> None:
+        for name, value in (
+            ("request_timeout_seconds", request_timeout_seconds),
+            (
+                "registration_request_timeout_seconds",
+                registration_request_timeout_seconds,
+            ),
+            ("wait_timeout_grace_seconds", wait_timeout_grace_seconds),
+        ):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(float(value))
+                or float(value) <= 0
+            ):
+                raise ValueError(f"{name} must be positive")
         self.pipe_name = pipe_name
         self.connect_retries = connect_retries
         self.connect_backoff = connect_backoff
+        self.request_timeout_seconds = float(request_timeout_seconds)
+        self.registration_request_timeout_seconds = float(
+            registration_request_timeout_seconds
+        )
+        self.wait_timeout_grace_seconds = float(wait_timeout_grace_seconds)
+
+    def _request_timeout(self, message: dict[str, Any]) -> float:
+        message_type = message.get("message_type")
+        if message_type == ConnectorMessageType.REGISTER.value:
+            return self.registration_request_timeout_seconds
+        if message_type == ConnectorMessageType.WAIT_FOR_STOP.value:
+            payload = message.get("payload")
+            if isinstance(payload, dict):
+                timeout = payload.get("timeout_seconds")
+                if (
+                    not isinstance(timeout, bool)
+                    and isinstance(timeout, (int, float))
+                    and math.isfinite(float(timeout))
+                    and 0 < float(timeout) <= _MAX_WAIT_SECONDS
+                ):
+                    return (
+                        min(float(timeout), _MAX_WAIT_SECONDS)
+                        + self.wait_timeout_grace_seconds
+                    )
+        return self.request_timeout_seconds
 
     def request(self, message: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -621,19 +695,24 @@ class NamedPipeControlTransport:
                 message,
                 connect_retries=self.connect_retries,
                 connect_backoff=self.connect_backoff,
+                timeout_seconds=self._request_timeout(message),
             )
-        except NamedPipeRequestError:
+        except NamedPipeRequestError as error:
             raise ConnectorControlUnavailable(
-                "Connector control pipe is unavailable"
+                "Connector control pipe is unavailable",
+                transport_code=getattr(error, "code", None),
+                winerror=getattr(error, "winerror", None),
             ) from None
         if not isinstance(response, dict) or response.get("ok") is not True:
             raise ConnectorControlUnavailable(
-                "Connector control pipe rejected the transport request"
+                "Connector control pipe rejected the transport request",
+                transport_code="response_invalid",
             )
         result = response.get("result")
         if type(result) is not dict:
             raise ConnectorControlUnavailable(
-                "Connector control response is invalid"
+                "Connector control response is invalid",
+                transport_code="response_invalid",
             )
         return result
 
@@ -647,6 +726,13 @@ class ConnectorControlClient:
         transport: ConnectorControlTransport | None = None,
         connect_retries: int = 3,
         connect_backoff: float = 0.05,
+        request_timeout_seconds: float = _DEFAULT_REQUEST_TIMEOUT_SECONDS,
+        registration_request_timeout_seconds: float = (
+            _DEFAULT_REGISTRATION_REQUEST_TIMEOUT_SECONDS
+        ),
+        wait_timeout_grace_seconds: float = (
+            _DEFAULT_WAIT_TIMEOUT_GRACE_SECONDS
+        ),
     ) -> None:
         if not isinstance(expected, ConnectorExpectedIdentity):
             raise TypeError("expected must be ConnectorExpectedIdentity")
@@ -655,6 +741,11 @@ class ConnectorControlClient:
             pipe_name,
             connect_retries=connect_retries,
             connect_backoff=connect_backoff,
+            request_timeout_seconds=request_timeout_seconds,
+            registration_request_timeout_seconds=(
+                registration_request_timeout_seconds
+            ),
+            wait_timeout_grace_seconds=wait_timeout_grace_seconds,
         )
 
     def _request(
@@ -677,13 +768,22 @@ class ConnectorControlClient:
             response = self._transport.request(message)
         except ConnectorControlUnavailable:
             raise
-        except (NamedPipeRequestError, OSError):
+        except NamedPipeRequestError as error:
             raise ConnectorControlUnavailable(
-                "Connector control transport failed"
+                "Connector control transport failed",
+                transport_code=getattr(error, "code", None),
+                winerror=getattr(error, "winerror", None),
+            ) from None
+        except OSError as error:
+            raise ConnectorControlUnavailable(
+                "Connector control transport failed",
+                transport_code="transport_failed",
+                winerror=getattr(error, "winerror", None),
             ) from None
         if not isinstance(response, dict):
             raise ConnectorControlUnavailable(
-                "Connector control response is invalid"
+                "Connector control response is invalid",
+                transport_code="response_invalid",
             )
         if response.get("ok") is not True:
             code = response.get("code")

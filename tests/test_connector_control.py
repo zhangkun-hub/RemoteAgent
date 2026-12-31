@@ -3,22 +3,26 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime
 import json
+import os
 import threading
 import time
 from uuid import uuid4
 
 import pytest
 
+import backend.channels.connector_control as connector_control_module
 from backend.channels.connector_control import (
     ConnectorControlClient,
     ConnectorControlRejected,
     ConnectorControlServer,
     ConnectorControlState,
+    ConnectorControlUnavailable,
     ConnectorExpectedIdentity,
     ConnectorFailureCode,
     ConnectorMessageType,
     ConnectorProtocolCode,
     ConnectorReportedState,
+    NamedPipeControlTransport,
 )
 from backend.channels.connector_worker import (
     ConnectorWorker,
@@ -26,6 +30,7 @@ from backend.channels.connector_worker import (
     ConnectorWorkerExitCode,
 )
 from backend.channels.connector import ConnectorState
+from backend.process.ipc import NamedPipeRequestError
 
 
 def _identity(*, process_id: int = 4100):
@@ -1339,3 +1344,152 @@ def test_report_failure_cannot_mutate_after_close():
     assert state.failure_code == "connection_failed"
     assert state.reported_state == "FAILED"
     assert revision_after_close == state.revision
+
+
+def test_transport_applies_bounded_timeouts_per_message(monkeypatch):
+    calls = []
+
+    def fake_named_pipe_request(
+        _pipe_name,
+        message,
+        *,
+        connect_retries,
+        connect_backoff,
+        timeout_seconds,
+    ):
+        calls.append((message["message_type"], timeout_seconds))
+        return {"ok": True, "result": {}}
+
+    monkeypatch.setattr(
+        connector_control_module,
+        "named_pipe_request",
+        fake_named_pipe_request,
+    )
+    transport = NamedPipeControlTransport(
+        "bounded-control-pipe",
+        request_timeout_seconds=0.5,
+        registration_request_timeout_seconds=3.0,
+        wait_timeout_grace_seconds=0.25,
+    )
+
+    for message_type, payload in (
+        ("register", {}),
+        ("report_state", {"state": "RUNNING"}),
+        ("wait_for_stop", {"timeout_seconds": 0.75}),
+        ("report_failure", {"error_code": "ipc_unavailable"}),
+    ):
+        transport.request(
+            {
+                "message_type": message_type,
+                "payload": payload,
+            }
+        )
+
+    assert calls == [
+        ("register", 3.0),
+        ("report_state", 0.5),
+        ("wait_for_stop", 1.0),
+        ("report_failure", 0.5),
+    ]
+
+
+def test_transport_preserves_safe_error_classification(monkeypatch):
+    def fail_named_pipe_request(*_args, **_kwargs):
+        raise NamedPipeRequestError(
+            "sensitive raw detail",
+            code="connect_unavailable",
+            winerror=231,
+        )
+
+    monkeypatch.setattr(
+        connector_control_module,
+        "named_pipe_request",
+        fail_named_pipe_request,
+    )
+    transport = NamedPipeControlTransport("unused-pipe")
+
+    with pytest.raises(ConnectorControlUnavailable) as captured:
+        transport.request(
+            {
+                "message_type": "report_state",
+                "payload": {"state": "CONNECTING"},
+            }
+        )
+
+    assert captured.value.transport_code == "connect_unavailable"
+    assert captured.value.winerror == 231
+    assert "sensitive raw detail" not in str(captured.value)
+
+
+def test_real_control_pipe_report_state_and_wait_for_stop_concurrently():
+    expected = ConnectorExpectedIdentity(
+        connector_id=uuid4(),
+        worker_generation=uuid4(),
+        process_id=os.getpid(),
+        process_started_at=datetime.now(UTC),
+    )
+    pipe_name = f"RemoteAgent.Test.ControlConcurrent.{uuid4().hex}"
+    server = ConnectorControlServer(
+        pipe_name,
+        expected,
+        identity_matcher=lambda _pid, _started: True,
+    )
+    server.start()
+    assert server.wait_ready(timeout=2.0)
+    client = ConnectorControlClient(
+        pipe_name,
+        expected,
+        connect_retries=3,
+        connect_backoff=0.005,
+        request_timeout_seconds=2.0,
+        registration_request_timeout_seconds=2.0,
+        wait_timeout_grace_seconds=0.5,
+    )
+    try:
+        client.register()
+        for index in range(12):
+            reported_state = (
+                "CONNECTING"
+                if index % 2 == 0
+                else "INITIALIZING"
+            )
+            barrier = threading.Barrier(2)
+            errors = []
+            commands = []
+
+            def report_state():
+                barrier.wait(timeout=2.0)
+                try:
+                    client.report_state(reported_state)
+                except BaseException as error:
+                    errors.append(error)
+
+            def wait_for_stop():
+                barrier.wait(timeout=2.0)
+                try:
+                    commands.append(
+                        client.wait_for_stop(timeout=0.05)
+                    )
+                except BaseException as error:
+                    errors.append(error)
+
+            report_thread = threading.Thread(
+                target=report_state,
+                daemon=True,
+            )
+            wait_thread = threading.Thread(
+                target=wait_for_stop,
+                daemon=True,
+            )
+            report_thread.start()
+            wait_thread.start()
+            report_thread.join(timeout=3.0)
+            wait_thread.join(timeout=3.0)
+
+            assert report_thread.is_alive() is False
+            assert wait_thread.is_alive() is False
+            assert errors == []
+            assert commands == ["none"]
+            assert server.state.reported_state == reported_state
+    finally:
+        assert server.close(timeout_seconds=3.0) is True

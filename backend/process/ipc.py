@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import base64
 import json
+import math
 import os
 import threading
 import time
@@ -36,29 +37,91 @@ class OutputOverflowError(SupervisorUnavailable):
 class NamedPipeRequestError(RuntimeError):
     """Generic Named Pipe transport failure without request content."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "transport_error",
+        winerror: int | None = None,
+    ) -> None:
+        self.code = code if isinstance(code, str) and code else "transport_error"
+        self.winerror = (
+            winerror
+            if isinstance(winerror, int) and not isinstance(winerror, bool)
+            else None
+        )
+        super().__init__(message)
+
 
 ERROR_FILE_NOT_FOUND = 2
+ERROR_PIPE_BUSY = 231
+ERROR_TIMEOUT = 1460
+FILE_FLAG_OVERLAPPED = 0x40000000
+ERROR_IO_PENDING = 997
+ERROR_OPERATION_ABORTED = 995
+ERROR_NOT_FOUND = 1168
+ERROR_BROKEN_PIPE = 109
+ERROR_NO_DATA = 232
+ERROR_PIPE_NOT_CONNECTED = 233
+WAIT_OBJECT_0 = 0
+WAIT_TIMEOUT = 258
+_CLIENT_CANCEL_CONFIRM_TIMEOUT_SECONDS = 1.0
+_TRANSIENT_CONNECT_ERRORS = frozenset(
+    {
+        ERROR_FILE_NOT_FOUND,
+        ERROR_PIPE_BUSY,
+    }
+)
 
 
-def _open_named_pipe(kernel32, name: str, *, retries: int = 3, backoff: float = 0.05):
-    """Open a named pipe, retrying only transient ERROR_FILE_NOT_FOUND (2).
+def _open_named_pipe(
+    kernel32,
+    name: str,
+    *,
+    retries: int = 3,
+    backoff: float = 0.05,
+    deadline: float | None = None,
+    overlapped: bool = False,
+):
+    """Open a named pipe with bounded retries on transient busy/not-found.
 
     ``WaitNamedPipeW`` returns ERROR_FILE_NOT_FOUND immediately when no pipe
-    instance exists for the name.  The Supervisor listener re-creates instances
-    one at a time, so a client polling rapidly can observe a brief zero-instance
-    window.  A bounded retry on WinError 2 absorbs that window without masking a
-    Supervisor that has actually died (other errors fail immediately).
+    instance exists for the name.  ``CreateFileW`` can return ERROR_PIPE_BUSY
+    when two clients race for the listener's current pending instance.  The
+    server re-creates instances one at a time, so bounded retries absorb both
+    short windows without masking permanent errors or exceeding the deadline.
     """
     for attempt in range(retries + 1):
-        if kernel32.WaitNamedPipeW(name, 1500):
-            handle = kernel32.CreateFileW(name, 0xC0000000, 0, None, 3, 0, None)
+        wait_ms = 1500
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None, ERROR_TIMEOUT
+            wait_ms = max(1, min(1500, math.ceil(remaining * 1000)))
+        if kernel32.WaitNamedPipeW(name, wait_ms):
+            flags = FILE_FLAG_OVERLAPPED if overlapped else 0
+            handle = kernel32.CreateFileW(
+                name,
+                0xC0000000,
+                0,
+                None,
+                3,
+                flags,
+                None,
+            )
             if handle != ctypes.c_void_p(-1).value:
                 return handle, 0
             error = kernel32.GetLastError()
         else:
             error = kernel32.GetLastError()
-        if error == ERROR_FILE_NOT_FOUND and attempt < retries:
-            time.sleep(backoff)
+        if error in _TRANSIENT_CONNECT_ERRORS and attempt < retries:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None, ERROR_TIMEOUT
+                time.sleep(min(backoff, remaining))
+            else:
+                time.sleep(backoff)
             continue
         return None, error
     return None, 0
@@ -999,26 +1062,355 @@ class ConfirmableNamedPipe:
             return True
 
 
+class _ClientIoTimeout(Exception):
+    pass
+
+
+class _ClientIoUnconfirmed(Exception):
+    pass
+
+
+@dataclass(slots=True)
+class _UnresolvedClientIo:
+    handle: int
+    buffer: Any
+    overlapped: _ConfirmableOverlapped
+    event_handle: int
+    operation: str
+
+
+_UNRESOLVED_CLIENT_IO: list[_UnresolvedClientIo] = []
+_UNRESOLVED_CLIENT_IO_LOCK = threading.Lock()
+
+
+def _retain_unresolved_client_io(
+    handle: int,
+    buffer: Any,
+    overlapped: _ConfirmableOverlapped,
+    event_handle: int,
+    operation: str,
+) -> None:
+    with _UNRESOLVED_CLIENT_IO_LOCK:
+        _UNRESOLVED_CLIENT_IO.append(
+            _UnresolvedClientIo(
+                handle=handle,
+                buffer=buffer,
+                overlapped=overlapped,
+                event_handle=event_handle,
+                operation=operation,
+            )
+        )
+
+
+def _client_overlapped_result(
+    kernel32,
+    handle: int,
+    overlapped: _ConfirmableOverlapped,
+) -> tuple[int, bool]:
+    transferred = wintypes.DWORD()
+    if kernel32.GetOverlappedResult(
+        handle,
+        ctypes.byref(overlapped),
+        ctypes.byref(transferred),
+        False,
+    ):
+        return int(transferred.value), False
+    error = int(ctypes.get_last_error())
+    if error == NamedPipe.ERROR_MORE_DATA:
+        return int(transferred.value), True
+    raise NamedPipeRequestError(
+        "Named Pipe overlapped operation failed",
+        code="overlapped_failed",
+        winerror=error,
+    )
+
+
+def _cancel_client_overlapped(
+    kernel32,
+    handle: int,
+    overlapped: _ConfirmableOverlapped,
+    event_handle: int,
+) -> tuple[int, bool]:
+    kernel32.CancelIoEx(handle, ctypes.byref(overlapped))
+    confirmation = kernel32.WaitForSingleObject(
+        event_handle,
+        int(_CLIENT_CANCEL_CONFIRM_TIMEOUT_SECONDS * 1000),
+    )
+    if confirmation != WAIT_OBJECT_0:
+        raise _ClientIoUnconfirmed()
+    transferred = wintypes.DWORD()
+    if kernel32.GetOverlappedResult(
+        handle,
+        ctypes.byref(overlapped),
+        ctypes.byref(transferred),
+        False,
+    ):
+        return int(transferred.value), False
+    error = int(ctypes.get_last_error())
+    if error == NamedPipe.ERROR_MORE_DATA:
+        return int(transferred.value), True
+    # The event is signaled, so the kernel no longer uses the buffers.
+    raise _ClientIoTimeout()
+
+
+def _wait_client_overlapped(
+    kernel32,
+    handle: int,
+    overlapped: _ConfirmableOverlapped,
+    event_handle: int,
+    deadline: float,
+) -> tuple[int, bool]:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return _cancel_client_overlapped(
+            kernel32,
+            handle,
+            overlapped,
+            event_handle,
+        )
+    timeout_ms = min(
+        max(1, math.ceil(remaining * 1000)),
+        0xFFFFFFFE,
+    )
+    result = kernel32.WaitForSingleObject(event_handle, timeout_ms)
+    if result == WAIT_OBJECT_0:
+        return _client_overlapped_result(
+            kernel32,
+            handle,
+            overlapped,
+        )
+    if result == WAIT_TIMEOUT:
+        return _cancel_client_overlapped(
+            kernel32,
+            handle,
+            overlapped,
+            event_handle,
+        )
+    raise _ClientIoUnconfirmed()
+
+
+def _write_named_pipe_request_overlapped(
+    kernel32,
+    handle: int,
+    data: bytes,
+    *,
+    deadline: float,
+) -> None:
+    buffer = ctypes.create_string_buffer(data)
+    overlapped = _ConfirmableOverlapped()
+    event_handle = kernel32.CreateEventW(None, True, False, None)
+    if not event_handle:
+        raise NamedPipeRequestError(
+            "Could not create Named Pipe write event",
+            code="write_failed",
+            winerror=int(ctypes.get_last_error()),
+        )
+    overlapped.event = event_handle
+    retain_resources = False
+    try:
+        written = wintypes.DWORD()
+        ok = kernel32.WriteFile(
+            handle,
+            buffer,
+            len(data),
+            ctypes.byref(written),
+            ctypes.byref(overlapped),
+        )
+        if ok:
+            transferred = int(written.value)
+        else:
+            error = int(ctypes.get_last_error())
+            if error != ERROR_IO_PENDING:
+                raise NamedPipeRequestError(
+                    "Could not send request to Named Pipe",
+                    code="write_failed",
+                    winerror=error,
+                )
+            try:
+                transferred, _more_data = _wait_client_overlapped(
+                    kernel32,
+                    handle,
+                    overlapped,
+                    event_handle,
+                    deadline,
+                )
+            except NamedPipeRequestError as wait_error:
+                raise NamedPipeRequestError(
+                    str(wait_error),
+                    code="write_failed",
+                    winerror=wait_error.winerror,
+                ) from None
+            except _ClientIoTimeout:
+                raise NamedPipeRequestError(
+                    "Named Pipe request timed out",
+                    code="write_timeout",
+                    winerror=ERROR_TIMEOUT,
+                ) from None
+        if transferred != len(data):
+            raise NamedPipeRequestError(
+                "Named Pipe wrote an incomplete request",
+                code="write_incomplete",
+            )
+    except _ClientIoUnconfirmed:
+        _retain_unresolved_client_io(
+            handle,
+            buffer,
+            overlapped,
+            event_handle,
+            "write",
+        )
+        retain_resources = True
+        raise
+    finally:
+        if not retain_resources:
+            kernel32.CloseHandle(event_handle)
+
+
+def _read_named_pipe_response_overlapped(
+    kernel32,
+    handle: int,
+    *,
+    deadline: float,
+) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        if time.monotonic() >= deadline:
+            raise NamedPipeRequestError(
+                "Named Pipe response timed out",
+                code="read_timeout",
+                winerror=ERROR_TIMEOUT,
+            )
+        buffer = ctypes.create_string_buffer(NamedPipe.MAX_MESSAGE_BYTES)
+        overlapped = _ConfirmableOverlapped()
+        event_handle = kernel32.CreateEventW(None, True, False, None)
+        if not event_handle:
+            raise NamedPipeRequestError(
+                "Could not create Named Pipe read event",
+                code="read_failed",
+                winerror=int(ctypes.get_last_error()),
+            )
+        overlapped.event = event_handle
+        retain_resources = False
+        try:
+            read = wintypes.DWORD()
+            ok = kernel32.ReadFile(
+                handle,
+                buffer,
+                len(buffer),
+                ctypes.byref(read),
+                ctypes.byref(overlapped),
+            )
+            if ok:
+                transferred = int(read.value)
+                more_data = False
+            else:
+                error = int(ctypes.get_last_error())
+                if error == NamedPipe.ERROR_MORE_DATA:
+                    transferred = int(read.value)
+                    more_data = True
+                elif error == ERROR_IO_PENDING:
+                    try:
+                        transferred, more_data = _wait_client_overlapped(
+                            kernel32,
+                            handle,
+                            overlapped,
+                            event_handle,
+                            deadline,
+                        )
+                    except NamedPipeRequestError as wait_error:
+                        raise NamedPipeRequestError(
+                            str(wait_error),
+                            code="read_failed",
+                            winerror=wait_error.winerror,
+                        ) from None
+                    except _ClientIoTimeout:
+                        raise NamedPipeRequestError(
+                            "Named Pipe response timed out",
+                            code="read_timeout",
+                            winerror=ERROR_TIMEOUT,
+                        ) from None
+                else:
+                    raise NamedPipeRequestError(
+                        "Could not read Named Pipe response",
+                        code="read_failed",
+                        winerror=error,
+                    )
+        except _ClientIoUnconfirmed:
+            _retain_unresolved_client_io(
+                handle,
+                buffer,
+                overlapped,
+                event_handle,
+                "read",
+            )
+            retain_resources = True
+            raise
+        finally:
+            if not retain_resources:
+                kernel32.CloseHandle(event_handle)
+        total += transferred
+        if total > NamedPipe.MAX_MESSAGE_BYTES or (
+            more_data and total >= NamedPipe.MAX_MESSAGE_BYTES
+        ):
+            raise NamedPipeRequestError(
+                "Named Pipe response exceeds the message limit",
+                code="response_too_large",
+            )
+        chunks.append(buffer.raw[:transferred])
+        if not more_data:
+            return b"".join(chunks)
+
+
 def named_pipe_request(
     pipe_name: str,
     request: dict[str, Any],
     *,
     connect_retries: int = 3,
     connect_backoff: float = 0.05,
+    timeout_seconds: float | None = None,
 ) -> dict[str, Any]:
     """Send one JSON request over a local Named Pipe and return its response."""
     if os.name != "nt":
-        raise NamedPipeRequestError("Named Pipe IPC is Windows-only")
+        raise NamedPipeRequestError(
+            "Named Pipe IPC is Windows-only",
+            code="unsupported_platform",
+        )
     if not isinstance(pipe_name, str) or not pipe_name:
-        raise NamedPipeRequestError("Invalid Named Pipe name")
+        raise NamedPipeRequestError(
+            "Invalid Named Pipe name",
+            code="invalid_request",
+        )
     if not isinstance(request, dict):
-        raise NamedPipeRequestError("Named Pipe request must be an object")
+        raise NamedPipeRequestError(
+            "Named Pipe request must be an object",
+            code="invalid_request",
+        )
     try:
         data = json.dumps(request, separators=(",", ":")).encode("utf-8")
     except (TypeError, ValueError):
-        raise NamedPipeRequestError("Named Pipe request is not serializable") from None
+        raise NamedPipeRequestError(
+            "Named Pipe request is not serializable",
+            code="invalid_request",
+        ) from None
     if len(data) > NamedPipe.MAX_MESSAGE_BYTES:
-        raise NamedPipeRequestError("Named Pipe request exceeds the message limit")
+        raise NamedPipeRequestError(
+            "Named Pipe request exceeds the message limit",
+            code="invalid_request",
+        )
+    deadline: float | None = None
+    if timeout_seconds is not None:
+        if (
+            isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, (int, float))
+            or not math.isfinite(float(timeout_seconds))
+            or float(timeout_seconds) <= 0
+        ):
+            raise NamedPipeRequestError(
+                "Named Pipe timeout must be positive",
+                code="invalid_request",
+            )
+        deadline = time.monotonic() + float(timeout_seconds)
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.WaitNamedPipeW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
@@ -1049,67 +1441,165 @@ def named_pipe_request(
     ]
     kernel32.ReadFile.restype = wintypes.BOOL
     kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CreateEventW.argtypes = [
+        ctypes.c_void_p,
+        wintypes.BOOL,
+        wintypes.BOOL,
+        wintypes.LPCWSTR,
+    ]
+    kernel32.CreateEventW.restype = wintypes.HANDLE
+    kernel32.WaitForSingleObject.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+    ]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.CancelIoEx.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+    ]
+    kernel32.CancelIoEx.restype = wintypes.BOOL
+    kernel32.GetOverlappedResult.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_ConfirmableOverlapped),
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.BOOL,
+    ]
+    kernel32.GetOverlappedResult.restype = wintypes.BOOL
+    kernel32.SetNamedPipeHandleState.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.SetNamedPipeHandleState.restype = wintypes.BOOL
     name = rf"\\.\pipe\{pipe_name}"
     handle, error = _open_named_pipe(
         kernel32,
         name,
         retries=connect_retries,
         backoff=connect_backoff,
+        deadline=deadline,
+        overlapped=deadline is not None,
     )
     if handle is None:
         raise NamedPipeRequestError(
-            f"Named Pipe is unavailable (WinError {error})"
+            f"Named Pipe is unavailable (WinError {error})",
+            code="connect_unavailable",
+            winerror=error,
         )
+    retain_handle = False
     try:
-        written = wintypes.DWORD()
-        buffer = ctypes.create_string_buffer(data)
-        if not kernel32.WriteFile(
-            handle,
-            buffer,
-            len(data),
-            ctypes.byref(written),
-            None,
-        ):
-            raise NamedPipeRequestError(
-                "Could not send request to Named Pipe"
-            )
-        if written.value != len(data):
-            raise NamedPipeRequestError("Named Pipe wrote an incomplete request")
-        chunks = []
-        total = 0
-        while True:
-            response_buffer = ctypes.create_string_buffer(65536)
-            read = wintypes.DWORD()
-            ok = kernel32.ReadFile(
+        if deadline is not None:
+            mode = wintypes.DWORD(NamedPipe.PIPE_READMODE_MESSAGE)
+            if not kernel32.SetNamedPipeHandleState(
                 handle,
-                response_buffer,
-                len(response_buffer),
-                ctypes.byref(read),
+                ctypes.byref(mode),
                 None,
-            )
-            if not ok and ctypes.get_last_error() != NamedPipe.ERROR_MORE_DATA:
+                None,
+            ):
                 raise NamedPipeRequestError(
-                    "Could not read Named Pipe response"
+                    "Could not enable Named Pipe message mode",
+                    code="configure_failed",
+                    winerror=int(ctypes.get_last_error()),
                 )
-            total += read.value
-            if total > NamedPipe.MAX_MESSAGE_BYTES:
+            try:
+                _write_named_pipe_request_overlapped(
+                    kernel32,
+                    handle,
+                    data,
+                    deadline=deadline,
+                )
+            except _ClientIoUnconfirmed:
+                retain_handle = True
                 raise NamedPipeRequestError(
-                    "Named Pipe response exceeds the message limit"
+                    "Named Pipe write cancellation could not be confirmed",
+                    code="write_unconfirmed",
+                ) from None
+            try:
+                raw_response = _read_named_pipe_response_overlapped(
+                    kernel32,
+                    handle,
+                    deadline=deadline,
                 )
-            chunks.append(response_buffer.raw[: read.value])
-            if ok:
-                break
+            except _ClientIoUnconfirmed:
+                retain_handle = True
+                raise NamedPipeRequestError(
+                    "Named Pipe read cancellation could not be confirmed",
+                    code="read_unconfirmed",
+                ) from None
+        else:
+            written = wintypes.DWORD()
+            buffer = ctypes.create_string_buffer(data)
+            if not kernel32.WriteFile(
+                handle,
+                buffer,
+                len(data),
+                ctypes.byref(written),
+                None,
+            ):
+                error = int(ctypes.get_last_error())
+                raise NamedPipeRequestError(
+                    "Could not send request to Named Pipe",
+                    code="write_failed",
+                    winerror=error,
+                )
+            if written.value != len(data):
+                raise NamedPipeRequestError(
+                    "Named Pipe wrote an incomplete request",
+                    code="write_incomplete",
+                )
+            chunks = []
+            total = 0
+            while True:
+                response_buffer = ctypes.create_string_buffer(65536)
+                read = wintypes.DWORD()
+                ok = kernel32.ReadFile(
+                    handle,
+                    response_buffer,
+                    len(response_buffer),
+                    ctypes.byref(read),
+                    None,
+                )
+                if not ok:
+                    error = int(ctypes.get_last_error())
+                    if error != NamedPipe.ERROR_MORE_DATA:
+                        raise NamedPipeRequestError(
+                            "Could not read Named Pipe response",
+                            code="read_failed",
+                            winerror=error,
+                        )
+                total += read.value
+                if total > NamedPipe.MAX_MESSAGE_BYTES:
+                    raise NamedPipeRequestError(
+                        "Named Pipe response exceeds the message limit",
+                        code="response_too_large",
+                    )
+                chunks.append(response_buffer.raw[: read.value])
+                if ok:
+                    raw_response = b"".join(chunks)
+                    break
         try:
-            response = json.loads(b"".join(chunks).decode("utf-8"))
+            response = json.loads(raw_response.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
-            raise NamedPipeRequestError("Named Pipe response is invalid") from None
+            raise NamedPipeRequestError(
+                "Named Pipe response is invalid",
+                code="response_invalid",
+            ) from None
         if not isinstance(response, dict):
-            raise NamedPipeRequestError("Named Pipe response must be an object")
+            raise NamedPipeRequestError(
+                "Named Pipe response must be an object",
+                code="response_invalid",
+            )
         return response
     except OSError as error:
-        raise NamedPipeRequestError("Named Pipe transport failed") from None
+        raise NamedPipeRequestError(
+            "Named Pipe transport failed",
+            code="transport_failed",
+            winerror=getattr(error, "winerror", None),
+        ) from None
     finally:
-        kernel32.CloseHandle(handle)
+        if not retain_handle:
+            kernel32.CloseHandle(handle)
 
 
 class SupervisorClient:
