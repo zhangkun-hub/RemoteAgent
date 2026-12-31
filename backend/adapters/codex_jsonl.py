@@ -8,6 +8,7 @@ contain zero, one, or many JSONL records.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -116,6 +117,57 @@ def extract_item_text(event: CodexEvent) -> str:
             if isinstance(part, dict) and isinstance(part.get("text"), str):
                 return part["text"]
     return ""
+
+
+def extract_mcp_tool_observation(
+    event: CodexEvent,
+) -> dict[str, str | bool] | None:
+    """Return only safe, enumerated MCP item metadata."""
+    item = event.data.get("item")
+    if not isinstance(item, dict) or item.get("type") != "mcp_tool_call":
+        return None
+    raw_status = item.get("status")
+    status = (
+        raw_status
+        if isinstance(raw_status, str)
+        and raw_status in {"in_progress", "completed", "failed"}
+        else "other"
+    )
+    server = item.get("server")
+    tool = item.get("tool")
+
+    def safe_name(value: object) -> str | None:
+        if (
+            isinstance(value, str)
+            and 0 < len(value) <= 128
+            and re.fullmatch(r"[A-Za-z0-9_.:-]+", value)
+        ):
+            return value
+        return None
+
+    result = item.get("result")
+    result_error = (
+        isinstance(result, dict)
+        and result.get("isError") is True
+    )
+    is_error = (
+        status == "failed"
+        or item.get("error") is not None
+        or result_error
+    )
+    observation: dict[str, str | bool] = {
+        "mcp_item_status": status,
+        "mcp_is_error": is_error,
+    }
+    safe_server = safe_name(server)
+    safe_tool = safe_name(tool)
+    if safe_server is not None:
+        observation["mcp_server"] = safe_server
+    if safe_tool is not None:
+        observation["mcp_tool"] = safe_tool
+    if is_error:
+        observation["mcp_error_category"] = "mcp_tool_failed"
+    return observation
 
 
 def extract_usage(event: CodexEvent) -> dict[str, Any]:

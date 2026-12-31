@@ -115,6 +115,10 @@ class WindowsJobInitializationError(OSError):
         )
 
 
+class ProcessTreeTerminationUnconfirmed(RuntimeError):
+    """A Job process or the complete tree did not confirm termination."""
+
+
 class WindowsJob:
     KILL_ON_JOB_CLOSE = 0x2000
     EXTENDED_LIMIT_INFORMATION = 9
@@ -236,6 +240,43 @@ class WindowsJob:
             raise ctypes.WinError(ctypes.get_last_error())
         return info.active_processes
 
+    def contains_process(self, pid: int) -> bool:
+        """Return whether an existing process is assigned to this Job."""
+        if type(pid) is not int or pid <= 0:
+            return False
+        kernel32 = self.kernel32
+        kernel32.OpenProcess.argtypes = [
+            wintypes.DWORD,
+            wintypes.BOOL,
+            wintypes.DWORD,
+        ]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.IsProcessInJob.argtypes = [
+            wintypes.HANDLE,
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.BOOL),
+        ]
+        kernel32.IsProcessInJob.restype = wintypes.BOOL
+        process = kernel32.OpenProcess(
+            0x1000,
+            False,
+            pid,
+        )
+        if not process:
+            return False
+        try:
+            in_job = wintypes.BOOL()
+            return bool(
+                kernel32.IsProcessInJob(
+                    process,
+                    self.handle,
+                    ctypes.byref(in_job),
+                )
+                and in_job.value
+            )
+        finally:
+            kernel32.CloseHandle(process)
+
     def wait_until_empty(self, timeout: float) -> bool:
         if timeout < 0:
             raise ValueError("timeout must be non-negative")
@@ -272,7 +313,7 @@ class WindowsJob:
                     remaining_ms,
                 )
                 if state != 0:
-                    raise RuntimeError(
+                    raise ProcessTreeTerminationUnconfirmed(
                         "A process in the Job Object did not confirm "
                         "termination"
                     )
@@ -386,7 +427,7 @@ class WindowsJob:
     def _wait_empty(self, deadline: float) -> None:
         while self.active_processes():
             if time.monotonic() >= deadline:
-                raise RuntimeError(
+                raise ProcessTreeTerminationUnconfirmed(
                     "Process tree termination was not confirmed"
                 )
             time.sleep(0.025)

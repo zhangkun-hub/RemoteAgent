@@ -295,6 +295,525 @@ def test_does_not_retry_non_transient_error():
     assert kernel32.wait_calls == 1
 
 
+def test_real_confirmable_pipe_handles_two_concurrent_clients():
+    name = f"RemoteAgent.Test.Concurrent.{uuid4().hex}"
+
+    def handler(request, _client_pid):
+        return {"slot": request["slot"]}
+
+    pipe = ConfirmableNamedPipe(name)
+    listener = threading.Thread(
+        target=pipe.serve_forever,
+        args=(handler,),
+        name="remote-agent-concurrent-pipe-test",
+        daemon=True,
+    )
+    listener.start()
+    assert pipe.ready.wait(timeout=5.0)
+    try:
+        for round_index in range(20):
+            barrier = threading.Barrier(2)
+            results = {}
+            errors = []
+
+            def call(slot):
+                barrier.wait(timeout=2.0)
+                try:
+                    results[slot] = named_pipe_request(
+                        name,
+                        {"round": round_index, "slot": slot},
+                        connect_retries=3,
+                        connect_backoff=0.005,
+                        timeout_seconds=2.0,
+                    )
+                except BaseException as error:
+                    errors.append(error)
+
+            threads = [
+                threading.Thread(target=call, args=(slot,), daemon=True)
+                for slot in range(2)
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=3.0)
+                assert thread.is_alive() is False
+            assert errors == []
+            assert {
+                slot: response["result"]["slot"]
+                for slot, response in results.items()
+            } == {0: 0, 1: 1}
+    finally:
+        assert pipe.stop_and_join(
+            timeout_seconds=3.0,
+            listener_thread=listener,
+        )
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Named Pipe semantics")
+def test_confirmable_pipe_allows_delayed_read_after_server_close():
+    name = f"RemoteAgent.Test.DelayedRead.{uuid4().hex}"
+    handled = []
+
+    def handler(request, _client_pid):
+        handled.append(request)
+        return {"state": "RUNNING"}
+
+    pipe = ConfirmableNamedPipe(name)
+    listener = threading.Thread(
+        target=pipe.serve_forever,
+        args=(handler,),
+        name="remote-agent-delayed-read-pipe-test",
+        daemon=True,
+    )
+    listener.start()
+    assert pipe.ready.wait(timeout=5.0)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.SetNamedPipeHandleState.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.SetNamedPipeHandleState.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    handle = None
+    try:
+        deadline = time.monotonic() + 2.0
+        handle, error = _open_named_pipe(
+            kernel32,
+            rf"\\.\pipe\{name}",
+            retries=3,
+            backoff=0.01,
+            deadline=deadline,
+            overlapped=True,
+        )
+        assert handle is not None and error == 0
+        mode = wintypes.DWORD(
+            ipc_module.NamedPipe.PIPE_READMODE_MESSAGE
+        )
+        assert kernel32.SetNamedPipeHandleState(
+            handle,
+            ctypes.byref(mode),
+            None,
+            None,
+        )
+        request = {
+            "message_type": "report_state",
+            "payload": {"state": "RUNNING"},
+        }
+        ipc_module._write_named_pipe_request_overlapped(
+            kernel32,
+            handle,
+            json.dumps(request).encode("utf-8"),
+            deadline=deadline,
+        )
+        with pipe._condition:
+            assert pipe._condition.wait_for(
+                lambda: not pipe._connections,
+                timeout=3.0,
+            )
+        raw_response = (
+            ipc_module._read_named_pipe_response_overlapped(
+                kernel32,
+                handle,
+                deadline=time.monotonic() + 2.0,
+            )
+        )
+        assert json.loads(raw_response.decode("utf-8")) == {
+            "ok": True,
+            "result": {"state": "RUNNING"},
+        }
+        assert handled == [request]
+    finally:
+        if handle is not None:
+            kernel32.CloseHandle(handle)
+        assert pipe.stop_and_join(
+            timeout_seconds=3.0,
+            listener_thread=listener,
+        )
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Named Pipe semantics")
+def test_connector_report_state_running_survives_server_close():
+    started_at = process_started_at(os.getpid())
+    assert started_at is not None
+    expected = ConnectorExpectedIdentity(
+        connector_id=uuid4(),
+        worker_generation=uuid4(),
+        process_id=os.getpid(),
+        process_started_at=started_at,
+    )
+    pipe_name = (
+        f"RemoteAgent.Connector.{expected.connector_id.hex}."
+        f"{expected.worker_generation.hex}"
+    )
+
+    def envelope(message_type, payload):
+        return {
+            "connector_id": str(expected.connector_id),
+            "worker_generation": str(expected.worker_generation),
+            "process_id": expected.process_id,
+            "process_started_at": expected.process_started_at.isoformat(),
+            "message_type": message_type.value,
+            "payload": payload,
+        }
+
+    server = ConnectorControlServer(pipe_name, expected)
+    server.start()
+    assert server.wait_ready(timeout=5.0)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.SetNamedPipeHandleState.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.SetNamedPipeHandleState.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    handle = None
+    try:
+        registered = named_pipe_request(
+            pipe_name,
+            envelope(ConnectorMessageType.REGISTER, {}),
+            connect_retries=3,
+            connect_backoff=0.01,
+            timeout_seconds=2.0,
+        )
+        assert registered["ok"] is True
+        assert server.state.registered is True
+
+        deadline = time.monotonic() + 2.0
+        handle, error = _open_named_pipe(
+            kernel32,
+            rf"\\.\pipe\{pipe_name}",
+            retries=3,
+            backoff=0.01,
+            deadline=deadline,
+            overlapped=True,
+        )
+        assert handle is not None and error == 0
+        mode = wintypes.DWORD(
+            ipc_module.NamedPipe.PIPE_READMODE_MESSAGE
+        )
+        assert kernel32.SetNamedPipeHandleState(
+            handle,
+            ctypes.byref(mode),
+            None,
+            None,
+        )
+        running = envelope(
+            ConnectorMessageType.REPORT_STATE,
+            {"state": ConnectorReportedState.RUNNING.value},
+        )
+        ipc_module._write_named_pipe_request_overlapped(
+            kernel32,
+            handle,
+            json.dumps(running).encode("utf-8"),
+            deadline=deadline,
+        )
+        pipe = server._pipe
+        with pipe._condition:
+            assert pipe._condition.wait_for(
+                lambda: not pipe._connections,
+                timeout=3.0,
+            )
+        raw_response = (
+            ipc_module._read_named_pipe_response_overlapped(
+                kernel32,
+                handle,
+                deadline=time.monotonic() + 2.0,
+            )
+        )
+        response = json.loads(raw_response.decode("utf-8"))
+        assert response["ok"] is True
+        assert response["result"]["ok"] is True
+        assert server.state.reported_state == "RUNNING"
+    finally:
+        if handle is not None:
+            kernel32.CloseHandle(handle)
+        assert server.close(timeout_seconds=3.0) is True
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Named Pipe semantics")
+def test_named_pipe_allows_delayed_read_after_server_close():
+    name = f"RemoteAgent.Test.SyncDelayedRead.{uuid4().hex}"
+    handled = []
+
+    def handler(request, _client_pid):
+        handled.append(request)
+        return {"status": "accepted"}
+
+    pipe = NamedPipe(name)
+    closed = threading.Event()
+    real_kernel32 = pipe.kernel32
+
+    class TrackingKernel32:
+        def __init__(self):
+            self.connection_handle = None
+
+        def GetNamedPipeClientProcessId(self, handle, client_pid):
+            self.connection_handle = int(handle)
+            return real_kernel32.GetNamedPipeClientProcessId(
+                handle,
+                client_pid,
+            )
+
+        def CloseHandle(self, handle):
+            result = real_kernel32.CloseHandle(handle)
+            if (
+                self.connection_handle is not None
+                and int(handle) == self.connection_handle
+            ):
+                closed.set()
+            return result
+
+        def __getattr__(self, item):
+            return getattr(real_kernel32, item)
+
+    pipe.kernel32 = TrackingKernel32()
+    listener = threading.Thread(
+        target=pipe.serve_forever,
+        args=(handler,),
+        name="remote-agent-sync-delayed-read-test",
+        daemon=True,
+    )
+    listener.start()
+    assert pipe.ready.wait(timeout=5.0)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.WriteFile.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.c_void_p,
+    ]
+    kernel32.WriteFile.restype = wintypes.BOOL
+    kernel32.ReadFile.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.c_void_p,
+    ]
+    kernel32.ReadFile.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    handle = None
+    try:
+        handle, error = _open_named_pipe(
+            kernel32,
+            rf"\\.\pipe\{name}",
+            retries=3,
+            backoff=0.01,
+            overlapped=False,
+        )
+        assert handle is not None and error == 0
+        request = {"probe": "sync-delayed-read"}
+        data = json.dumps(request).encode("utf-8")
+        request_buffer = ctypes.create_string_buffer(data)
+        written = wintypes.DWORD()
+        assert kernel32.WriteFile(
+            handle,
+            request_buffer,
+            len(data),
+            ctypes.byref(written),
+            None,
+        )
+        assert written.value == len(data)
+        assert closed.wait(timeout=3.0)
+        response_buffer = ctypes.create_string_buffer(65536)
+        read = wintypes.DWORD()
+        assert kernel32.ReadFile(
+            handle,
+            response_buffer,
+            len(response_buffer),
+            ctypes.byref(read),
+            None,
+        )
+        assert json.loads(
+            response_buffer.raw[: read.value].decode("utf-8")
+        ) == {
+            "ok": True,
+            "result": {"status": "accepted"},
+        }
+        assert handled == [request]
+    finally:
+        if handle is not None:
+            kernel32.CloseHandle(handle)
+        pipe.stop()
+        listener.join(timeout=3.0)
+        assert not listener.is_alive()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Named Pipe semantics")
+def test_named_pipe_handles_concurrent_clients_and_large_response():
+    name = f"RemoteAgent.Test.SyncConcurrent.{uuid4().hex}"
+    payload = "x" * 90000
+
+    def handler(request, _client_pid):
+        return {
+            "slot": request["slot"],
+            "payload": payload,
+        }
+
+    pipe = NamedPipe(name)
+    listener = threading.Thread(
+        target=pipe.serve_forever,
+        args=(handler,),
+        name="remote-agent-sync-concurrent-test",
+        daemon=True,
+    )
+    listener.start()
+    assert pipe.ready.wait(timeout=5.0)
+    try:
+        barrier = threading.Barrier(2)
+        results = {}
+        errors = []
+
+        def call(slot):
+            barrier.wait(timeout=2.0)
+            try:
+                results[slot] = named_pipe_request(
+                    name,
+                    {"slot": slot},
+                    connect_retries=3,
+                    connect_backoff=0.01,
+                    timeout_seconds=2.0,
+                )
+            except BaseException as error:
+                errors.append(error)
+
+        threads = [
+            threading.Thread(target=call, args=(slot,), daemon=True)
+            for slot in range(2)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=3.0)
+            assert not thread.is_alive()
+        assert errors == []
+        assert {
+            slot: response["result"]
+            for slot, response in results.items()
+        } == {
+            0: {"slot": 0, "payload": payload},
+            1: {"slot": 1, "payload": payload},
+        }
+    finally:
+        pipe.stop()
+        listener.join(timeout=3.0)
+        assert not listener.is_alive()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Named Pipe semantics")
+def test_named_pipe_response_write_failure_never_looks_successful():
+    name = f"RemoteAgent.Test.SyncWriteFailure.{uuid4().hex}"
+
+    class FailingWritePipe(NamedPipe):
+        def _write_message(self, handle, data):
+            raise OSError("synthetic server write failure")
+
+    pipe = FailingWritePipe(name)
+    listener = threading.Thread(
+        target=pipe.serve_forever,
+        args=(lambda _request, _pid: {"accepted": True},),
+        name="remote-agent-sync-write-failure-test",
+        daemon=True,
+    )
+    listener.start()
+    assert pipe.ready.wait(timeout=5.0)
+    try:
+        with pytest.raises(NamedPipeRequestError) as captured:
+            named_pipe_request(
+                name,
+                {"probe": "write-failure"},
+                connect_retries=0,
+                timeout_seconds=1.0,
+            )
+        assert captured.value.code == "read_failed"
+        assert captured.value.winerror in {
+            ipc_module.ERROR_PIPE_NOT_CONNECTED,
+            ipc_module.ERROR_BROKEN_PIPE,
+        }
+    finally:
+        pipe.stop()
+        listener.join(timeout=3.0)
+        assert not listener.is_alive()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Named Pipe semantics")
+def test_delayed_read_reports_failure_when_server_closes_without_response():
+    name = f"RemoteAgent.Test.NoResponse.{uuid4().hex}"
+    server = RawMessagePipeServer(
+        name,
+        RawMessagePipeServer.read_message,
+    ).start()
+    assert server.ready.wait(timeout=5.0)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.WriteFile.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.c_void_p,
+    ]
+    kernel32.WriteFile.restype = wintypes.BOOL
+    kernel32.ReadFile.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.c_void_p,
+    ]
+    kernel32.ReadFile.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    handle = None
+    try:
+        handle, error = _open_named_pipe(
+            kernel32,
+            rf"\\.\pipe\{name}",
+            retries=3,
+            backoff=0.01,
+            overlapped=False,
+        )
+        assert handle is not None and error == 0
+        data = b'{"probe":"no-response"}'
+        request_buffer = ctypes.create_string_buffer(data)
+        written = wintypes.DWORD()
+        assert kernel32.WriteFile(
+            handle,
+            request_buffer,
+            len(data),
+            ctypes.byref(written),
+            None,
+        )
+        assert written.value == len(data)
+        assert server.done.wait(timeout=3.0)
+        response_buffer = ctypes.create_string_buffer(65536)
+        read = wintypes.DWORD()
+        ok = kernel32.ReadFile(
+            handle,
+            response_buffer,
+            len(response_buffer),
+            ctypes.byref(read),
+            None,
+        )
+        assert not ok
+        assert ctypes.get_last_error() in {
+            ipc_module.ERROR_PIPE_NOT_CONNECTED,
+            ipc_module.ERROR_BROKEN_PIPE,
+        }
+    finally:
+        if handle is not None:
+            kernel32.CloseHandle(handle)
+        assert server.done.wait(timeout=3.0)
+
+
 def test_timed_request_times_out_when_server_handler_never_responds():
     name = f"RemoteAgent.Test.TimedRequest.{uuid4().hex}"
     handler_entered = threading.Event()

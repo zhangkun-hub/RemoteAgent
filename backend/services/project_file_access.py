@@ -153,6 +153,10 @@ class FileSystemContext:
     def file_exists(self, relative_path: str) -> bool:
         return self._check(relative_path) == "file"
 
+    def path_kind(self, relative_path: str) -> str:
+        """Return file, directory, or absent for a confined relative path."""
+        return self._check(relative_path)
+
     def _check(self, relative_path: str) -> str:
         try:
             parts = validate_relative_path(relative_path)

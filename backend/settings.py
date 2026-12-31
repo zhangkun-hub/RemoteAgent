@@ -150,6 +150,14 @@ class Settings(BaseSettings):
         le=2048,
     )
 
+    @property
+    def codex_workspace_write_capable(self) -> bool:
+        return (
+            (self.worker_adapter or "").strip().lower() == "codex"
+            and (self.codex_sandbox or "").strip().lower()
+            == "workspace-write"
+        )
+
     @field_validator(
         "connector_runtime_poll_interval_seconds",
         "conversation_history_max_chars",

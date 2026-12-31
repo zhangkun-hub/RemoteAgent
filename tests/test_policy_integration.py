@@ -800,7 +800,7 @@ def test_scheduler_records_blocked_candidate_and_claims_next_valid_task(
     assert "task.policy_execution_blocked" in event_types(db, blocked)
 
 
-def test_scheduler_blocks_runtime_adapter_profile_and_capability_mismatch(
+def test_scheduler_allows_read_only_task_when_worker_max_is_workspace_write(
     db, user, project, remote_session
 ):
     task = generic_task(db, user, project, remote_session)
@@ -813,19 +813,18 @@ def test_scheduler_blocks_runtime_adapter_profile_and_capability_mismatch(
             codex_sandbox="workspace-write",
         )
     )
-    assert (
-        Scheduler(db, runtime_profile=workspace).claim_next(
-            worker.worker_id, worker.instance_id
-        )
-        is None
+    claim = Scheduler(db, runtime_profile=workspace).claim_next(
+        worker.worker_id, worker.instance_id
     )
-    event = db.scalar(
-        select(TaskEvent).where(
-            TaskEvent.task_id == task.id,
-            TaskEvent.event_type == "task.policy_execution_blocked",
-        )
+    assert claim is not None and claim.task_id == task.id
+    db.refresh(task)
+    assert task.status == "running"
+    TaskStateMachine(db).transition(
+        task.id,
+        "cancelled",
+        "task.cancelled",
     )
-    assert event.metadata_json["reason_code"] == "runtime_profile_mismatch"
+    db.commit()
 
     second = generic_task(
         db,
@@ -854,7 +853,7 @@ def test_scheduler_blocks_runtime_adapter_profile_and_capability_mismatch(
             TaskEvent.event_type == "task.policy_execution_blocked",
         )
     )
-    assert blocked.metadata_json["reason_code"] == "runtime_capability_mismatch"
+    assert blocked.metadata_json["reason_code"] == "runtime_profile_mismatch"
 
     third = generic_task(
         db,

@@ -3823,6 +3823,50 @@
     }
   }
 
+  function createFileOperationReview(details) {
+    if (
+      !Array.isArray(details.file_operations) ||
+      details.file_operations.length === 0
+    ) {
+      return null;
+    }
+    const panel = createTextElement("section", "approval-policy");
+    panel.appendChild(
+      createTextElement(
+        "p",
+        "",
+        `文件操作集：${details.file_operation_set_id || "未知"}`,
+      ),
+    );
+    panel.appendChild(
+      createTextElement(
+        "p",
+        "",
+        `操作集 SHA256：${details.file_operation_set_sha256 || "未知"}`,
+      ),
+    );
+    for (const operation of details.file_operations) {
+      if (!operation || typeof operation !== "object") {
+        continue;
+      }
+      const lines = [
+        `${operation.ordinal}. ${operation.operation}`,
+        `路径：${operation.relative_path}`,
+        `编码：${operation.encoding || "不适用"}`,
+        `大小：${operation.content_size}`,
+        `SHA256：${operation.content_sha256 || "不适用"}`,
+        `overwrite：${operation.overwrite === true ? "true" : "false"}`,
+      ];
+      if (typeof operation.content_preview === "string" && operation.content_preview) {
+        lines.push(`内容预览：${operation.content_preview}`);
+      }
+      panel.appendChild(
+        createTextElement("pre", "task-description", lines.join("\n")),
+      );
+    }
+    return panel;
+  }
+
   function renderApprovalList() {
     elements.approvalList.textContent = "";
     for (const approval of workspace.approvals) {
@@ -3886,6 +3930,11 @@
             details.description,
           ),
         );
+      }
+
+      const fileOperationReview = createFileOperationReview(details);
+      if (fileOperationReview) {
+        main.appendChild(fileOperationReview);
       }
 
       if (policy && typeof policy.risk === "string") {

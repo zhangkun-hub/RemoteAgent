@@ -26,6 +26,11 @@ from backend.security.policy_engine import (
     MOCK_PROFILE,
     MOCK_RULE,
     POLICY_RULES_VERSION,
+    PROJECT_FILE_CREATE_CAPABILITIES,
+    PROJECT_FILE_CREATE_CAPABILITY,
+    PROJECT_FILE_CREATE_OPERATION,
+    PROJECT_FILE_CREATE_PROFILE,
+    PROJECT_FILE_CREATE_RULE,
     REGISTERED_RULES,
     ApprovalScope,
     PolicyContext,
@@ -87,6 +92,7 @@ def test_risk_levels_approval_scopes_and_registered_rule_inventory():
         GENERIC_AGENT_OPERATION,
         HPC_SLURM_OPERATION,
         MOCK_OPERATION,
+        PROJECT_FILE_CREATE_OPERATION,
     }
     assert all(rule.risk is not RiskLevel.CRITICAL for rule in REGISTERED_RULES)
     assert POLICY_RULES_VERSION == "policy-rules-1"
@@ -114,6 +120,101 @@ def test_hpc_policy_is_registered_high_risk_owner_approval():
     assert decision.approval_scope is ApprovalScope.OWNER
     assert decision.execution_profile_id == HPC_SLURM_PROFILE
     assert frozenset(decision.execution_capabilities) == HPC_SLURM_CAPABILITIES
+
+
+def test_project_file_create_uses_dedicated_high_owner_profile():
+    digest = "a" * 64
+    decision = run_policy(
+        PolicyContext(
+            task_type="agent_task",
+            operation_type=PROJECT_FILE_CREATE_OPERATION,
+            adapter_type="codex",
+            execution_profile_id=PROJECT_FILE_CREATE_PROFILE,
+            execution_capabilities=PROJECT_FILE_CREATE_CAPABILITIES,
+            app_env="production",
+            file_operation_set_sha256=digest,
+        )
+    )
+
+    assert decision.rule_id == PROJECT_FILE_CREATE_RULE.rule_id
+    assert decision.execution_profile_id == PROJECT_FILE_CREATE_PROFILE
+    assert decision.risk is RiskLevel.HIGH
+    assert decision.approval_required is True
+    assert decision.approval_scope is ApprovalScope.OWNER
+    assert decision.file_operation_set_sha256 == digest
+    assert frozenset(decision.execution_capabilities) == (
+        PROJECT_FILE_CREATE_CAPABILITIES
+    )
+    assert {
+        "sandbox.workspace_write",
+        "agent.unstructured_prompt",
+        "host.read_boundary_unverified",
+    }.isdisjoint(decision.execution_capabilities)
+
+
+@pytest.mark.parametrize(
+    ("profile", "capabilities", "expected_rule"),
+    [
+        (
+            PROJECT_FILE_CREATE_PROFILE,
+            PROJECT_FILE_CREATE_CAPABILITIES
+            | {"sandbox.workspace_write"},
+            "project_file_create_capability_mismatch",
+        ),
+        (
+            GENERIC_CODEX_WORKSPACE_WRITE_PROFILE,
+            PROJECT_FILE_CREATE_CAPABILITIES,
+            "project_file_create_profile_mismatch",
+        ),
+    ],
+)
+def test_project_file_create_rejects_wrong_profile_or_extra_capability(
+    profile,
+    capabilities,
+    expected_rule,
+):
+    decision = run_policy(
+        PolicyContext(
+            task_type="agent_task",
+            operation_type=PROJECT_FILE_CREATE_OPERATION,
+            adapter_type="codex",
+            execution_profile_id=profile,
+            execution_capabilities=capabilities,
+            app_env="production",
+            file_operation_set_sha256="b" * 64,
+        )
+    )
+
+    assert decision.rule_id == expected_rule
+    assert decision.approval_required is True
+    assert decision.approval_scope is ApprovalScope.OWNER
+
+
+def test_generic_workspace_write_cannot_add_project_file_create_digest():
+    capabilities = frozenset(
+        GENERIC_CODEX_REQUIRED_CAPABILITIES
+        | {
+            "sandbox.workspace_write",
+            PROJECT_FILE_CREATE_CAPABILITY,
+        }
+    )
+    decision = run_policy(
+        PolicyContext(
+            task_type="agent_task",
+            operation_type=GENERIC_AGENT_OPERATION,
+            adapter_type="codex",
+            execution_profile_id=GENERIC_CODEX_WORKSPACE_WRITE_PROFILE,
+            execution_capabilities=capabilities,
+            app_env="production",
+            file_operation_set_sha256="c" * 64,
+        )
+    )
+
+    assert decision.rule_id == "generic_file_operation_forbidden"
+    assert decision.execution_profile_id == (
+        GENERIC_CODEX_WORKSPACE_WRITE_PROFILE
+    )
+    assert PROJECT_FILE_CREATE_CAPABILITY in decision.execution_capabilities
 
 
 def test_hpc_policy_fails_closed_when_profile_or_capabilities_mismatch():

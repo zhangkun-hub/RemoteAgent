@@ -26,6 +26,10 @@ class ExecutionLost(RuntimeError):
     """The Supervisor confirmed this execution no longer has a live Job."""
 
 
+class WriteGateClosed(RuntimeError):
+    """The authoritative Supervisor write gate denied a process launch."""
+
+
 class StdinBackpressure(SupervisorUnavailable):
     """The Supervisor stdin queue is full; retry or stop the task."""
 
@@ -317,6 +321,7 @@ class NamedPipe:
             self._listen_handle = None
 
     def _serve_connection(self, handle, handler) -> None:
+        response_written = False
         try:
             client_pid = wintypes.ULONG()
             if not self.kernel32.GetNamedPipeClientProcessId(handle, ctypes.byref(client_pid)):
@@ -331,11 +336,16 @@ class NamedPipe:
             except Exception as exc:
                 response = {"ok": False, "error": type(exc).__name__, "detail": str(exc)[:500]}
             self._write_message(handle, json.dumps(response, separators=(",", ":")).encode("utf-8"))
+            response_written = True
         except Exception:
             # The peer may disconnect at any point; never log request content here.
             pass
         finally:
-            self.kernel32.DisconnectNamedPipe(handle)
+            # A one-shot response must remain readable after the server closes.
+            # DisconnectNamedPipe can discard an unread message; CloseHandle
+            # disconnects the instance while allowing the client to drain it.
+            if not response_written:
+                self.kernel32.DisconnectNamedPipe(handle)
             self.kernel32.CloseHandle(handle)
 
     def _read_message(self, handle) -> bytes:
@@ -860,6 +870,7 @@ class ConfirmableNamedPipe:
         handler: Callable[[dict[str, Any], int], dict[str, Any]],
     ) -> None:
         handle = record.handle
+        response_written = False
         try:
             client_pid = wintypes.ULONG()
             if not self.kernel32.GetNamedPipeClientProcessId(
@@ -888,6 +899,7 @@ class ConfirmableNamedPipe:
                     "detail": str(exc)[:500],
                 }
             self._write_message(handle, json.dumps(response, separators=(",", ":")).encode("utf-8"))
+            response_written = True
         except _PipeStopped:
             pass
         except _PipeCancellationUnconfirmed:
@@ -897,7 +909,11 @@ class ConfirmableNamedPipe:
         finally:
             if record.close_failed:
                 return
-            self.kernel32.DisconnectNamedPipe(handle)
+            # CloseHandle lets a one-shot client drain the response already
+            # written to the pipe. An explicit DisconnectNamedPipe can discard
+            # that unread message, leaving the client with WinError 233.
+            if not response_written:
+                self.kernel32.DisconnectNamedPipe(handle)
             if self._close_handle(handle):
                 with self._condition:
                     for connection_id, current in tuple(self._connections.items()):
@@ -1653,6 +1669,10 @@ class SupervisorClient:
                 raise SupervisorNotReady(response.get("detail", "Supervisor is not READY"))
             if response.get("error") == "ExecutionLost":
                 raise ExecutionLost(response.get("detail", "Execution has stopped"))
+            if response.get("error") == "WriteGateClosed":
+                raise WriteGateClosed(
+                    response.get("detail", "Runtime write gate is closed")
+                )
             if response.get("error") == "StdinBackpressure":
                 raise StdinBackpressure(response.get("detail", "stdin queue is full"))
             if response.get("error") == "OutputOverflow":
@@ -1772,3 +1792,47 @@ class RemoteManagedProcess:
 class RemoteProcessResult:
     state: str
     exit_code: int | None
+
+
+class SupervisorControlClient:
+    """Same-user local client for the Supervisor-owned Runtime Write Gate."""
+
+    def __init__(
+        self,
+        pipe_name: str,
+        *,
+        connect_retries: int = 3,
+        connect_backoff: float = 0.05,
+    ):
+        self.pipe_name = pipe_name
+        self.connect_retries = connect_retries
+        self.connect_backoff = connect_backoff
+
+    def _request(self, command: str, **payload: Any) -> dict[str, Any]:
+        try:
+            response = named_pipe_request(
+                self.pipe_name,
+                {"operation": command, **payload},
+                connect_retries=self.connect_retries,
+                connect_backoff=self.connect_backoff,
+            )
+        except NamedPipeRequestError as error:
+            raise SupervisorUnavailable(str(error)) from None
+        if not response.get("ok"):
+            if response.get("error") == "SupervisorNotReady":
+                raise SupervisorNotReady(
+                    response.get("detail", "Supervisor is not READY")
+                )
+            raise SupervisorUnavailable(
+                response.get("detail", "Supervisor rejected the request")
+            )
+        return response["result"]
+
+    def status(self) -> dict[str, Any]:
+        return dict(self._request("write_gate_status"))
+
+    def open(self) -> dict[str, Any]:
+        return dict(self._request("write_gate_open"))
+
+    def close(self) -> dict[str, Any]:
+        return dict(self._request("write_gate_close"))

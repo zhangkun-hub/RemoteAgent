@@ -19,6 +19,13 @@ from backend.storage.models.conversation_channel_binding import (
 from backend.storage.models.conversation_message import ConversationMessage
 from backend.storage.models.hpc_job import HPC_JOB_STATES, HpcJob, HpcJobSpec
 from backend.storage.models.project import Project
+from backend.storage.models.project_file_operation import (
+    ProjectFileOperation,
+    ProjectFileOperationJournal,
+    ProjectFileOperationRun,
+    ProjectFileOperationSet,
+)
+from backend.storage.models.runtime_write_gate import RuntimeWriteGate
 from backend.storage.models.session import SessionRecord
 from backend.storage.models.task import Task
 from backend.storage.models.task_event import TaskEvent
@@ -46,6 +53,11 @@ __all__ = [
     "HpcJob",
     "HpcJobSpec",
     "Project",
+    "ProjectFileOperation",
+    "ProjectFileOperationJournal",
+    "ProjectFileOperationRun",
+    "ProjectFileOperationSet",
+    "RuntimeWriteGate",
     "SessionRecord",
     "Task",
     "TaskEvent",

@@ -6,16 +6,28 @@ from uuid import UUID, uuid4
 from sqlalchemy import Integer, cast, exists, func, select, update
 from sqlalchemy.orm import Session, aliased
 
+from backend.security.policy_engine import (
+    PROJECT_FILE_CREATE_CAPABILITY,
+    PROJECT_FILE_CREATE_RULE,
+)
 from backend.security.policy_runtime import (
     PolicyExecutionError,
     RuntimeExecutionProfile,
     resolve_execution_profile,
+    task_requires_write_admission,
     validate_task_for_execution,
 )
 from backend.services.db import transaction
 from backend.services.errors import DomainError
+from backend.services.project_file_operation_service import (
+    load_operation_set,
+)
+from backend.services.project_write_authorization import (
+    validate_project_write_for_scheduling,
+)
+from backend.services.runtime_write_gate import read_runtime_write_gate
 from backend.services.task_state_machine import TaskStateMachine, append_event
-from backend.settings import get_settings
+from backend.settings import Settings, get_settings
 from backend.storage.models import Task, TaskEvent, Worker
 from backend.storage.models.base import utc_now
 
@@ -32,8 +44,10 @@ class Scheduler:
         self,
         db: Session,
         runtime_profile: RuntimeExecutionProfile | None = None,
+        settings: Settings | None = None,
     ):
         self.db = db
+        self.settings = settings
         self.runtime_profile = runtime_profile or resolve_execution_profile(
             get_settings()
         )
@@ -110,7 +124,7 @@ class Scheduler:
             task = None
             for candidate in candidates:
                 try:
-                    validate_task_for_execution(
+                    decision = validate_task_for_execution(
                         self.db,
                         candidate,
                         self.runtime_profile,
@@ -123,6 +137,56 @@ class Scheduler:
                         "Task blocked by policy execution check",
                         {"reason_code": exc.code},
                     )
+                    continue
+                requires_file_binding_check = bool(
+                    decision is not None
+                    and (
+                        decision.rule_id
+                        == PROJECT_FILE_CREATE_RULE.rule_id
+                        or decision.file_operation_set_sha256 is not None
+                        or PROJECT_FILE_CREATE_CAPABILITY
+                        in decision.execution_capabilities
+                    )
+                ) or load_operation_set(self.db, candidate.id) is not None
+                if requires_file_binding_check:
+                    if self.settings is None:
+                        append_event(
+                            self.db,
+                            candidate,
+                            "task.policy_execution_blocked",
+                            "Task blocked by missing scheduling settings",
+                            {
+                                "reason_code": (
+                                    "project_file_create_settings_missing"
+                                )
+                            },
+                        )
+                        continue
+                    scheduling_validation = (
+                        validate_project_write_for_scheduling(
+                            self.db,
+                            self.settings,
+                            candidate,
+                        )
+                    )
+                    if not scheduling_validation.authorized:
+                        append_event(
+                            self.db,
+                            candidate,
+                            "task.policy_execution_blocked",
+                            "Task blocked by file-operation scheduling check",
+                            {
+                                "reason_code": (
+                                    scheduling_validation.reason_code
+                                    or "file_operation_not_authorized"
+                                )
+                            },
+                        )
+                        continue
+                if (
+                    task_requires_write_admission(candidate)
+                    and not read_runtime_write_gate(self.db).is_open
+                ):
                     continue
                 task = candidate
                 break

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
@@ -15,6 +15,7 @@ from backend.security.policy_engine import (
     HPC_SLURM_OPERATION,
     HPC_SLURM_PROFILE,
     MOCK_OPERATION,
+    PROJECT_FILE_CREATE_OPERATION,
     ApprovalScope,
     PolicyEngine,
     PolicyContext,
@@ -29,6 +30,14 @@ from backend.services.db import transaction
 from backend.services.errors import DomainError
 from backend.security.redaction import redact_metadata, redact_text
 from backend.services.result_validator import ResultValidator, ValidationError
+from backend.services.project_service import ProjectService
+from backend.services.project_file_operation_service import (
+    FileOperationSpecError,
+    FileOperationSet,
+    operation_set_summary,
+    persist_operation_set,
+    prepare_operation_set,
+)
 from backend.services.task_state_machine import TaskStateMachine, append_event
 from backend.settings import Settings, get_settings
 from backend.storage.models import (
@@ -81,6 +90,97 @@ class TaskService:
             timeout_seconds=timeout_seconds,
             validation=validation,
             operation_type=GENERIC_AGENT_OPERATION,
+            requested_sandbox="read-only",
+        )
+
+    def create_project_write_task(
+        self,
+        user: User,
+        *,
+        project_id: UUID,
+        session_id: UUID,
+        agent_type: str | None,
+        task_type: str,
+        description: str,
+        priority: int,
+        timeout_seconds: int | None,
+        validation: dict[str, Any] | None = None,
+    ) -> Task:
+        """Legacy generic write entry is permanently disabled."""
+        raise DomainError(
+            409,
+            "legacy_project_write_disabled",
+        )
+
+    def create_project_file_operation_task(
+        self,
+        user: User,
+        *,
+        project_id: UUID,
+        session_id: UUID,
+        agent_type: str | None,
+        task_type: str,
+        description: str,
+        priority: int,
+        timeout_seconds: int | None,
+        operations: list[dict[str, Any]],
+    ) -> Task:
+        """Trusted internal entry for exact controlled Project file creation."""
+        if (
+            self.settings.worker_adapter or ""
+        ).strip().lower() != "codex":
+            raise DomainError(409, "Project write capability is disabled")
+        if (
+            self.settings.codex_sandbox or ""
+        ).strip().lower() != "workspace-write":
+            raise DomainError(409, "Project write capability is disabled")
+        if agent_type != "codex":
+            raise DomainError(
+                409,
+                "Controlled file creation requires the Codex adapter",
+            )
+        project = ProjectService(
+            self.db,
+            self.settings,
+        ).get(user, project_id)
+        if project.project_type != "managed":
+            raise DomainError(
+                409,
+                "Project write requires a managed Project",
+            )
+        task_id = uuid4()
+        try:
+            operation_set = prepare_operation_set(
+                self.db,
+                self.settings,
+                task_id=task_id,
+                project_id=project_id,
+                operations=operations,
+            )
+        except FileOperationSpecError as exc:
+            raise DomainError(
+                409,
+                f"file_operation_spec_invalid:{exc}",
+            ) from exc
+        except Exception as exc:
+            raise DomainError(
+                409,
+                "file_operation_spec_unavailable",
+            ) from exc
+        return self._create(
+            user,
+            task_id=task_id,
+            project_id=project_id,
+            session_id=session_id,
+            agent_type=agent_type,
+            task_type=task_type,
+            description=description,
+            priority=priority,
+            timeout_seconds=timeout_seconds,
+            validation=None,
+            operation_type=PROJECT_FILE_CREATE_OPERATION,
+            requested_sandbox="workspace-write",
+            file_operation_set=operation_set,
         )
 
     def create_registered_mock_task(
@@ -154,6 +254,8 @@ class TaskService:
         operation_type: str,
         execution_backend: str = "local",
         task_id: UUID | None = None,
+        requested_sandbox: str = "read-only",
+        file_operation_set: FileOperationSet | None = None,
     ) -> Task:
         if user.status != "active":
             raise DomainError(403, "User is inactive")
@@ -163,6 +265,29 @@ class TaskService:
             raise DomainError(409, "HPC task operation is invalid")
         if execution_backend == "local" and operation_type == HPC_SLURM_OPERATION:
             raise DomainError(409, "HPC task must use hpc execution_backend")
+        if requested_sandbox == "workspace-write":
+            if execution_backend != "local" or project_id is None:
+                raise DomainError(
+                    409,
+                    "Project write requires a local Project task",
+                )
+        if file_operation_set is not None:
+            if (
+                requested_sandbox != "workspace-write"
+                or operation_type != PROJECT_FILE_CREATE_OPERATION
+                or task_id is None
+                or file_operation_set.task_id != task_id
+                or file_operation_set.project_id != project_id
+            ):
+                raise DomainError(
+                    409,
+                    "File operation set binding is inconsistent",
+                )
+        elif operation_type == PROJECT_FILE_CREATE_OPERATION:
+            raise DomainError(
+                409,
+                "Controlled file creation requires a FileOperationSet",
+            )
         if task_id is not None and not isinstance(task_id, UUID):
             raise DomainError(422, "Task ID must be a UUID")
         description = description.strip()
@@ -199,6 +324,12 @@ class TaskService:
                     operation_type=operation_type,
                     access_scope=(
                         "workspace" if project_id is None else "project"
+                    ),
+                    requested_sandbox=requested_sandbox,
+                    file_operation_set_sha256=(
+                        file_operation_set.operation_set_sha256
+                        if file_operation_set is not None
+                        else None
                     ),
                 )
             decision = self.policy_engine.evaluate(policy_context)
@@ -260,6 +391,14 @@ class TaskService:
                     raise DomainError(409, "Session is closed")
                 if project.status != "active":
                     raise DomainError(409, "Project is inactive")
+                if (
+                    requested_sandbox == "workspace-write"
+                    and project.project_type != "managed"
+                ):
+                    raise DomainError(
+                        409,
+                        "Project write requires a managed Project",
+                    )
                 active_project = self.db.execute(
                     update(Project)
                     .where(
@@ -374,6 +513,8 @@ class TaskService:
             )
             self.db.add(task)
             self.db.flush()
+            if file_operation_set is not None:
+                persist_operation_set(self.db, file_operation_set)
             session.last_activity_at = utc_now()
             append_event(self.db, task, "task.created", "Task created")
             append_event(
@@ -406,6 +547,27 @@ class TaskService:
                     request_details["workspace_scope"] = "conversation"
                     request_details["conversation_id"] = str(
                         session.conversation_id
+                    )
+                if file_operation_set is not None:
+                    summary = operation_set_summary(file_operation_set)
+                    request_details.update(
+                        {
+                            "task_id": str(task.id),
+                            "project_root_identity": summary[
+                                "project_root_identity"
+                            ],
+                            "file_operation_set_id": summary[
+                                "operation_set_id"
+                            ],
+                            "file_operation_set_sha256": summary[
+                                "operation_set_sha256"
+                            ],
+                            "policy_rule": decision.rule_id,
+                            "execution_profile_id": (
+                                decision.execution_profile_id
+                            ),
+                            "file_operations": summary["operations"],
+                        }
                     )
                 approval = Approval(
                     task_id=task.id,

@@ -28,6 +28,11 @@ from backend.security.policy_engine import (
     MOCK_PROFILE,
     MOCK_RULE,
     POLICY_RULES_VERSION,
+    PROJECT_FILE_CREATE_CAPABILITY,
+    PROJECT_FILE_CREATE_CAPABILITIES,
+    PROJECT_FILE_CREATE_OPERATION,
+    PROJECT_FILE_CREATE_PROFILE,
+    PROJECT_FILE_CREATE_RULE,
     ApprovalScope,
     PolicyContext,
     PolicyDecision,
@@ -56,6 +61,8 @@ class RuntimeExecutionProfile:
     adapter_type: str | None
     execution_profile_id: str | None
     execution_capabilities: frozenset[str]
+    allowed_sandboxes: frozenset[str] = frozenset()
+    supports_project_file_create: bool = False
 
 
 def resolve_execution_profile(
@@ -63,6 +70,7 @@ def resolve_execution_profile(
     *,
     adapter: object | None = None,
     access_scope: str = "project",
+    requested_sandbox: str | None = None,
 ) -> RuntimeExecutionProfile:
     """Resolve the actual configured or injected execution capability profile."""
     environment = (settings.app_env or "").strip().lower()
@@ -77,16 +85,38 @@ def resolve_execution_profile(
         sandbox = (settings.codex_sandbox or "").strip().lower()
 
     if adapter_type == "codex":
+        if sandbox not in {"read-only", "workspace-write"}:
+            return RuntimeExecutionProfile(
+                app_env=environment,
+                adapter_type=adapter_type,
+                execution_profile_id="codex.generic.invalid",
+                execution_capabilities=frozenset(),
+                allowed_sandboxes=frozenset(),
+            )
+        allowed_sandboxes = frozenset(
+            {"read-only", "workspace-write"}
+            if sandbox == "workspace-write"
+            else {"read-only"}
+        )
+        selected_sandbox = requested_sandbox or sandbox
+        if selected_sandbox not in allowed_sandboxes:
+            return RuntimeExecutionProfile(
+                app_env=environment,
+                adapter_type=adapter_type,
+                execution_profile_id="codex.generic.invalid",
+                execution_capabilities=frozenset(),
+                allowed_sandboxes=allowed_sandboxes,
+            )
         required = (
             GENERIC_CODEX_WORKSPACE_REQUIRED_CAPABILITIES
             if access_scope == "workspace"
             else GENERIC_CODEX_REQUIRED_CAPABILITIES
         )
         capabilities = set(required)
-        if sandbox == "read-only":
+        if selected_sandbox == "read-only":
             capabilities.add("sandbox.read_only")
             profile_id = GENERIC_CODEX_READ_ONLY_PROFILE
-        elif sandbox == "workspace-write":
+        elif selected_sandbox == "workspace-write":
             capabilities.add("sandbox.workspace_write")
             profile_id = GENERIC_CODEX_WORKSPACE_WRITE_PROFILE
         else:
@@ -96,6 +126,10 @@ def resolve_execution_profile(
             adapter_type=adapter_type,
             execution_profile_id=profile_id,
             execution_capabilities=frozenset(capabilities),
+            allowed_sandboxes=allowed_sandboxes,
+            supports_project_file_create=(
+                settings.codex_workspace_write_capable
+            ),
         )
 
     if adapter_type == "mock":
@@ -122,6 +156,42 @@ def resolve_execution_profile(
     )
 
 
+def resolve_project_file_create_profile(
+    settings: Settings,
+    *,
+    adapter: object | None = None,
+    access_scope: str = "project",
+) -> RuntimeExecutionProfile:
+    """Resolve the dedicated controlled file-creation runtime profile."""
+    environment = (settings.app_env or "").strip().lower()
+    configured_adapter = (settings.worker_adapter or "").strip().lower()
+    if adapter is not None:
+        adapter_type, _sandbox = _actual_adapter_identity(adapter)
+    else:
+        adapter_type = configured_adapter or None
+    if (
+        adapter_type != "codex"
+        or configured_adapter != "codex"
+        or access_scope != "project"
+        or not settings.codex_workspace_write_capable
+    ):
+        return RuntimeExecutionProfile(
+            app_env=environment,
+            adapter_type=adapter_type,
+            execution_profile_id=PROJECT_FILE_CREATE_PROFILE,
+            execution_capabilities=frozenset(),
+            allowed_sandboxes=frozenset(),
+        )
+    return RuntimeExecutionProfile(
+        app_env=environment,
+        adapter_type="codex",
+        execution_profile_id=PROJECT_FILE_CREATE_PROFILE,
+        execution_capabilities=PROJECT_FILE_CREATE_CAPABILITIES,
+        allowed_sandboxes=frozenset({"read-only"}),
+        supports_project_file_create=True,
+    )
+
+
 def build_policy_context(
     settings: Settings,
     *,
@@ -129,20 +199,44 @@ def build_policy_context(
     operation_type: str,
     adapter: object | None = None,
     access_scope: str = "project",
+    requested_sandbox: str | None = None,
+    file_operation_set_sha256: str | None = None,
 ) -> PolicyContext:
     """Build trusted internal context without reading client-controlled fields."""
+    if operation_type == PROJECT_FILE_CREATE_OPERATION:
+        if file_operation_set_sha256 is None:
+            raise PolicyEvaluationError(
+                "project.file_create requires an operation-set digest"
+            )
+        profile = resolve_project_file_create_profile(
+            settings,
+            adapter=adapter,
+            access_scope=access_scope,
+        )
+        return PolicyContext(
+            task_type=task_type,
+            operation_type=operation_type,
+            adapter_type=profile.adapter_type,
+            execution_profile_id=profile.execution_profile_id,
+            execution_capabilities=profile.execution_capabilities,
+            app_env=profile.app_env,
+            file_operation_set_sha256=file_operation_set_sha256,
+        )
     profile = resolve_execution_profile(
         settings,
         adapter=adapter,
         access_scope=access_scope,
+        requested_sandbox=requested_sandbox,
     )
+    capabilities = set(profile.execution_capabilities)
     return PolicyContext(
         task_type=task_type,
         operation_type=operation_type,
         adapter_type=profile.adapter_type,
         execution_profile_id=profile.execution_profile_id,
-        execution_capabilities=profile.execution_capabilities,
+        execution_capabilities=frozenset(capabilities),
         app_env=profile.app_env,
+        file_operation_set_sha256=file_operation_set_sha256,
     )
 
 
@@ -156,7 +250,7 @@ def parse_policy_decision(snapshot: object) -> PolicyDecision:
     if not isinstance(snapshot, dict):
         raise PolicyExecutionError("policy_decision_invalid")
     try:
-        expected_keys = {
+        required_keys = {
             "risk",
             "approval_required",
             "approval_scope",
@@ -169,7 +263,9 @@ def parse_policy_decision(snapshot: object) -> PolicyDecision:
             "execution_profile_id",
             "execution_capabilities",
         }
-        if set(snapshot) != expected_keys:
+        snapshot_keys = set(snapshot)
+        digest_keys = required_keys | {"file_operation_set_sha256"}
+        if snapshot_keys != required_keys and snapshot_keys != digest_keys:
             raise PolicyExecutionError("policy_decision_invalid")
         decided_at_raw = snapshot["decided_at"]
         capabilities = snapshot["execution_capabilities"]
@@ -189,6 +285,9 @@ def parse_policy_decision(snapshot: object) -> PolicyDecision:
             adapter_type=snapshot["adapter_type"],
             execution_capabilities=tuple(capabilities),
             execution_profile_id=snapshot["execution_profile_id"],
+            file_operation_set_sha256=snapshot.get(
+                "file_operation_set_sha256"
+            ),
         )
     except PolicyExecutionError:
         raise
@@ -222,6 +321,22 @@ def validate_registered_decision(
                 GENERIC_CODEX_WORKSPACE_WRITE_PROFILE,
             }
             or decision.execution_capabilities != expected_capabilities
+        ):
+            raise PolicyExecutionError("policy_decision_contradiction")
+        return PolicyRequirement.OWNER_APPROVAL
+
+    if decision.rule_id == PROJECT_FILE_CREATE_RULE.rule_id:
+        if (
+            decision.operation_type != PROJECT_FILE_CREATE_OPERATION
+            or decision.adapter_type != "codex"
+            or decision.risk is not RiskLevel.HIGH
+            or decision.approval_required is not True
+            or decision.approval_scope is not ApprovalScope.OWNER
+            or decision.execution_profile_id
+            != PROJECT_FILE_CREATE_PROFILE
+            or frozenset(decision.execution_capabilities)
+            != PROJECT_FILE_CREATE_CAPABILITIES
+            or decision.file_operation_set_sha256 is None
         ):
             raise PolicyExecutionError("policy_decision_contradiction")
         return PolicyRequirement.OWNER_APPROVAL
@@ -311,6 +426,37 @@ def validate_task_for_execution(
     return decision
 
 
+def task_execution_sandbox(task: Task) -> str | None:
+    """Return the exact sandbox granted by a validated Codex decision."""
+    _require_consistent_policy_marker(task)
+    decision = parse_policy_decision(task.policy_decision_json)
+    validate_registered_decision(decision)
+    if decision.adapter_type != "codex":
+        return None
+    if decision.execution_profile_id == GENERIC_CODEX_READ_ONLY_PROFILE:
+        return "read-only"
+    if (
+        decision.execution_profile_id
+        == GENERIC_CODEX_WORKSPACE_WRITE_PROFILE
+    ):
+        return "workspace-write"
+    if decision.execution_profile_id == PROJECT_FILE_CREATE_PROFILE:
+        return "read-only"
+    raise PolicyExecutionError("policy_decision_contradiction")
+
+
+def task_requires_write_admission(task: Task) -> bool:
+    """Return whether a validated Task still requires the Runtime Write Gate."""
+    _require_consistent_policy_marker(task)
+    decision = parse_policy_decision(task.policy_decision_json)
+    validate_registered_decision(decision)
+    return (
+        decision.rule_id == PROJECT_FILE_CREATE_RULE.rule_id
+        or decision.execution_profile_id
+        == GENERIC_CODEX_WORKSPACE_WRITE_PROFILE
+    )
+
+
 def _require_consistent_policy_marker(task: Task) -> None:
     decision_json = task.policy_decision_json
     if decision_json is None:
@@ -341,6 +487,14 @@ def _actual_adapter_identity(adapter: object) -> tuple[str, str]:
 def _generic_expected_capabilities(
     decision: PolicyDecision,
 ) -> tuple[str, ...]:
+    capabilities = frozenset(decision.execution_capabilities)
+    if (
+        decision.file_operation_set_sha256 is not None
+        or PROJECT_FILE_CREATE_CAPABILITY in capabilities
+    ):
+        raise PolicyExecutionError(
+            "generic_file_operation_forbidden"
+        )
     if decision.execution_profile_id == GENERIC_CODEX_READ_ONLY_PROFILE:
         sandbox = "sandbox.read_only"
     elif (
@@ -350,7 +504,6 @@ def _generic_expected_capabilities(
         sandbox = "sandbox.workspace_write"
     else:
         raise PolicyExecutionError("policy_decision_contradiction")
-    capabilities = frozenset(decision.execution_capabilities)
     project_access = "project.cwd_access" in capabilities
     workspace_access = "workspace.cwd_access" in capabilities
     if project_access == workspace_access:
@@ -360,9 +513,9 @@ def _generic_expected_capabilities(
         if workspace_access
         else GENERIC_CODEX_REQUIRED_CAPABILITIES
     )
-    return tuple(
-        sorted(required | {sandbox})
-    )
+    expected = set(required | {sandbox})
+    expected_capabilities = tuple(sorted(expected))
+    return expected_capabilities
 
 
 def _runtime_profile_for_task(
@@ -413,6 +566,10 @@ def _runtime_profile_for_task(
         execution_capabilities=frozenset(
             required | {sandbox_capability}
         ),
+        allowed_sandboxes=profile.allowed_sandboxes,
+        supports_project_file_create=(
+            profile.supports_project_file_create
+        ),
     )
 
 
@@ -420,6 +577,49 @@ def _require_runtime_match(
     decision: PolicyDecision,
     runtime_profile: RuntimeExecutionProfile,
 ) -> None:
+    if decision.rule_id == PROJECT_FILE_CREATE_RULE.rule_id:
+        if (
+            runtime_profile.adapter_type != "codex"
+            or not runtime_profile.supports_project_file_create
+        ):
+            raise PolicyExecutionError(
+                "project_file_create_runtime_unavailable"
+            )
+        return
+    if (
+        decision.rule_id == GENERIC_CODEX_RULE.rule_id
+        and runtime_profile.adapter_type == "codex"
+    ):
+        if decision.adapter_type != "codex":
+            raise PolicyExecutionError("runtime_adapter_mismatch")
+        if decision.execution_profile_id == GENERIC_CODEX_READ_ONLY_PROFILE:
+            sandbox = "read-only"
+        elif (
+            decision.execution_profile_id
+            == GENERIC_CODEX_WORKSPACE_WRITE_PROFILE
+        ):
+            sandbox = "workspace-write"
+        else:
+            raise PolicyExecutionError("policy_decision_contradiction")
+        allowed = runtime_profile.allowed_sandboxes
+        if not allowed:
+            allowed = frozenset(
+                {
+                    "read-only"
+                    for _ in [0]
+                    if "sandbox.read_only"
+                    in runtime_profile.execution_capabilities
+                }
+                | {
+                    "workspace-write"
+                    for _ in [0]
+                    if "sandbox.workspace_write"
+                    in runtime_profile.execution_capabilities
+                }
+            )
+        if sandbox not in allowed:
+            raise PolicyExecutionError("runtime_profile_mismatch")
+        return
     if decision.adapter_type != runtime_profile.adapter_type:
         raise PolicyExecutionError("runtime_adapter_mismatch")
     if (

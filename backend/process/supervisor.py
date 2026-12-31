@@ -134,6 +134,7 @@ class ProcessSupervisor:
         cwd: str | None = None,
         env: dict[str, str] | None = None,
         stdio_endpoint: StdioEndpoint | None = None,
+        before_resume: Callable[[ManagedProcess], None] | None = None,
     ) -> ManagedProcess:
         if not command or any(not isinstance(item, str) for item in command):
             raise ValueError("command must be a non-empty sequence of strings")
@@ -236,6 +237,21 @@ class ProcessSupervisor:
             kernel32.IsProcessInJob.restype = wintypes.BOOL
             if not kernel32.IsProcessInJob(process_handle, job.handle, ctypes.byref(in_job)) or not in_job.value:
                 raise RuntimeError("CreateProcessW did not place the child in its Job Object")
+            process = _WindowsProcess(
+                kernel32,
+                process_handle,
+                process_info.dwProcessId,
+            )
+            started = self._handle_creation_time(kernel32, process.handle)
+            if started is None:
+                started = process_started_at(process.pid)
+            if started is None:
+                raise RuntimeError("Could not read the child process creation time")
+            managed = ManagedProcess(process, process.pid, started, job)
+            process_handle = None
+            managed_process = managed
+            if before_resume is not None:
+                before_resume(managed)
             if self._resume_thread(thread_handle) == 0xFFFFFFFF:
                 raise ctypes.WinError(ctypes.get_last_error())
             self._delete_attribute_list(attribute_buffer)
@@ -257,17 +273,6 @@ class ProcessSupervisor:
                     raise
                 self._stdio = stdio_endpoint
                 stdio_started = True
-            process = _WindowsProcess(kernel32, process_handle, process_info.dwProcessId)
-            managed_process = process
-            process_handle = None
-            started = self._handle_creation_time(kernel32, process.handle)
-            if started is None:
-                # Fall back to reopening by PID for children that are still
-                # alive; the handle-based read already covers instant exits.
-                started = process_started_at(process.pid)
-            if started is None:
-                raise RuntimeError("Could not read the child process creation time")
-            managed = ManagedProcess(process, process.pid, started, job)
             self._processes[managed.process_id] = managed
             logger.info("Started supervised process pid=%s", managed.process_id)
             return managed
@@ -294,9 +299,9 @@ class ProcessSupervisor:
             if attribute_buffer is not None:
                 self._delete_attribute_list(attribute_buffer)
             if managed_process:
-                if managed_process.poll() is None:
+                if managed_process.process.poll() is None:
                     cleanup_confirmed = False
-                managed_process.close()
+                managed_process.process.close()
             elif process_handle:
                 job.kernel32.CloseHandle(process_handle)
             if cleanup_confirmed:
@@ -346,6 +351,12 @@ class ProcessSupervisor:
     @property
     def active_job_processes(self) -> int:
         return self._job.active_processes() if self._job is not None else 0
+
+    def contains_process(self, pid: int) -> bool:
+        return bool(
+            self._job is not None
+            and self._job.contains_process(pid)
+        )
 
     def active_processes(self) -> int:
         """Return the real Job Object active-process count (0 when no Job)."""

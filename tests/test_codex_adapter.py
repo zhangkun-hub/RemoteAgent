@@ -891,6 +891,72 @@ def test_tool_output_is_not_final_answer(db_factory, tmp_path):
     assert result.final_answer == "real answer"
 
 
+def test_mcp_failure_metadata_is_safe_and_does_not_change_read_only_success(
+    db_factory,
+    tmp_path,
+):
+    root = tmp_path / "proj"
+    root.mkdir()
+    task_id, _user_id, _session_id, project_id = seed_codex_task(
+        db_factory, root
+    )
+    adapter = CodexAdapter(
+        db_factory,
+        Settings(codex_output_poll_interval=0.01),
+        cli_paths=make_cli_paths(tmp_path / "cli"),
+        project_root=tmp_path,
+    )
+    stdout = make_items_stdout(
+        [
+            {
+                "type": "item.completed",
+                "item": {
+                    "type": "mcp_tool_call",
+                    "server": "remoteagent_file_ops",
+                    "tool": "execute_approved_file_operations",
+                    "status": "failed",
+                    "error": None,
+                    "result": {
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": "raw-sensitive-tool-output",
+                            }
+                        ]
+                    },
+                },
+            },
+            agent_message("The tool failed."),
+        ]
+    )
+    events = []
+    result = adapter.execute(
+        TaskInput(task_id, project_id, "codex", "hello", 30),
+        emit=lambda event_type, content, metadata: events.append(
+            (event_type, content, metadata)
+        ),
+        cancellation_requested=lambda: False,
+        process_supervisor=FakeSupervisor(stdout=stdout),
+    )
+    assert result.succeeded is True
+    mcp_event = next(
+        item
+        for item in events
+        if item[0] == "agent.output"
+        and item[2].get("item_type") == "mcp_tool_call"
+    )
+    assert mcp_event[1] is None
+    assert mcp_event[2]["mcp_server"] == "remoteagent_file_ops"
+    assert (
+        mcp_event[2]["mcp_tool"]
+        == "execute_approved_file_operations"
+    )
+    assert mcp_event[2]["mcp_item_status"] == "failed"
+    assert mcp_event[2]["mcp_is_error"] is True
+    assert mcp_event[2]["mcp_error_category"] == "mcp_tool_failed"
+    assert "raw-sensitive-tool-output" not in json.dumps(mcp_event[2])
+
+
 def test_stateless_first_turn_sends_current_request_only_without_resume(
     db_factory,
     tmp_path,

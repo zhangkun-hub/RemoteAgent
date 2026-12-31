@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 from sqlalchemy import select
 
 from backend.channel_cli import register_channel_commands, run_channel_command
+from backend.process.ipc import SupervisorControlClient
 from backend.security.password import PasswordPolicyError, validate_password
 from backend.services.auth_service import AuthService
 from backend.services.db import transaction
@@ -123,6 +124,14 @@ def main(argv: list[str] | None = None) -> None:
         help="promote an existing active user to the first administrator",
     )
     bootstrap.add_argument("--username", required=True)
+    gate_parser = sub.add_parser(
+        "codex-write-gate",
+        help="inspect or control the Supervisor-owned project write gate",
+    )
+    gate_sub = gate_parser.add_subparsers(dest="action", required=True)
+    gate_sub.add_parser("status")
+    gate_sub.add_parser("open")
+    gate_sub.add_parser("close")
     register_channel_commands(sub)
 
     args = parser.parse_args(argv)
@@ -135,6 +144,23 @@ def main(argv: list[str] | None = None) -> None:
             bootstrap_admin(args.username)
     elif args.command == "channel":
         run_channel_command(args, session_factory=SessionLocal)
+    elif args.command == "codex-write-gate":
+        settings = get_settings()
+        client = SupervisorControlClient(settings.supervisor_pipe_name)
+        try:
+            if args.action == "status":
+                result = client.status()
+            elif args.action == "open":
+                result = client.open()
+            else:
+                result = client.close()
+        except Exception as exc:
+            raise SystemExit(str(exc)) from exc
+        print(
+            f"Runtime Write Gate state={result.get('state')} "
+            f"epoch={result.get('epoch')} "
+            f"updated_by={result.get('updated_by')}"
+        )
 
 
 if __name__ == "__main__":

@@ -19,7 +19,12 @@ from backend.adapters.base import AdapterResult, AgentAdapter, TaskCancelled, Ta
 from backend.process.identity import process_identity_matches, process_started_at
 from backend.process.ipc import ExecutionLost, SupervisorClient, SupervisorNotReady, SupervisorUnavailable
 from backend.process.supervisor import ProcessSupervisor
-from backend.security.policy_runtime import resolve_execution_profile
+from backend.security.policy_engine import PROJECT_FILE_CREATE_CAPABILITY
+from backend.security.policy_runtime import (
+    parse_policy_decision,
+    resolve_execution_profile,
+    task_execution_sandbox,
+)
 from backend.security.redaction import redact_text
 from backend.services.conversation_workspace_service import (
     ConversationWorkspaceService,
@@ -27,6 +32,24 @@ from backend.services.conversation_workspace_service import (
 from backend.services.db import transaction
 from backend.services.errors import DomainError
 from backend.services.project_file_access import FileSystemAccessError, FileSystemContext
+from backend.services.project_write_authorization import (
+    is_controlled_project_file_create_task,
+    is_project_write_task,
+    validate_project_write_task,
+)
+from backend.services.project_change_service import (
+    ProjectChangeReport,
+    ProjectSnapshot,
+    compare_project_snapshots,
+    capture_project_snapshot,
+)
+from backend.services.project_file_operation_service import (
+    DirectoryObservation,
+    FileOperationSet,
+    capture_directory_evidence,
+    load_operation_set,
+    verify_completed_file_operation_execution,
+)
 from backend.services.result_validator import (
     VALIDATOR_VERSION,
     ResultValidator,
@@ -86,6 +109,10 @@ class PendingFinalization:
     result: AdapterResult
     report: ValidationReport | None = None
     validation_resolved: bool = False
+    controlled_file_task: bool = False
+    change_report: ProjectChangeReport | None = None
+    final_snapshot: ProjectSnapshot | None = None
+    directory_evidence: tuple[DirectoryObservation, ...] = ()
 
 
 class Worker:
@@ -209,7 +236,9 @@ class Worker:
         )
         with self.session_factory() as db:
             claim = Scheduler(
-                db, runtime_profile=runtime_profile
+                db,
+                runtime_profile=runtime_profile,
+                settings=self.settings,
             ).claim_next(self.worker_id, self.instance_id)
         if claim is None:
             return False
@@ -544,6 +573,7 @@ class Worker:
             task = db.get(Task, task_id)
             if task is None or task.status != "running":
                 return
+        self._record_interrupted_change_report(claim)
         try:
             # The cancel_requested check happens inside _finish()'s transaction
             # so a user cancellation is never lost between read and transition.
@@ -562,6 +592,89 @@ class Worker:
                 self.worker_id,
                 task_id,
             )
+
+    def _record_interrupted_change_report(
+        self,
+        claim: ExecutionClaim,
+    ) -> None:
+        """Persist one incomplete report when an interrupted write has no baseline."""
+        with self.session_factory() as db:
+            task = db.get(Task, claim.task_id)
+            if task is None or not is_project_write_task(task):
+                return
+            existing = db.scalar(
+                select(TaskEvent.id)
+                .where(
+                    TaskEvent.task_id == task.id,
+                    TaskEvent.event_type == "task.filesystem_changes",
+                )
+            )
+            if existing is not None:
+                events = list(
+                    db.scalars(
+                        select(TaskEvent).where(
+                            TaskEvent.task_id == task.id,
+                            TaskEvent.event_type
+                            == "task.filesystem_changes",
+                        )
+                    )
+                )
+                if any(
+                    isinstance(event.metadata_json, dict)
+                    and event.metadata_json.get("execution_id")
+                    == str(claim.execution_id)
+                    for event in events
+                ):
+                    return
+            project = (
+                db.get(Project, task.project_id)
+                if task.project_id is not None
+                else None
+            )
+        record_count = 0
+        total_bytes = 0
+        if project is not None:
+            after = capture_project_snapshot(project.root_path)
+            record_count = after.record_count
+            total_bytes = after.total_bytes
+        with self.session_factory() as db:
+            with transaction(db):
+                task = db.get(Task, claim.task_id)
+                if task is None or task.status != "running":
+                    return
+                events = list(
+                    db.scalars(
+                        select(TaskEvent).where(
+                            TaskEvent.task_id == task.id,
+                            TaskEvent.event_type
+                            == "task.filesystem_changes",
+                        )
+                    )
+                )
+                if any(
+                    isinstance(event.metadata_json, dict)
+                    and event.metadata_json.get("execution_id")
+                    == str(claim.execution_id)
+                    for event in events
+                ):
+                    return
+                append_event(
+                    db,
+                    task,
+                    "task.filesystem_changes",
+                    "Project file-state verification incomplete after interruption",
+                    {
+                        "status": "incomplete",
+                        "reason_code": "baseline_unavailable",
+                        "execution_id": str(claim.execution_id),
+                        "job_id": str(claim.job_id),
+                        "record_count": record_count,
+                        "total_bytes": total_bytes,
+                        "added": [],
+                        "modified": [],
+                        "deleted": [],
+                    },
+                )
 
     def _record_manual_review(self, claim: ExecutionClaim | None, reason: str) -> None:
         task_id = claim.task_id if claim is not None else self._owned_task_id()
@@ -698,6 +811,35 @@ class Worker:
             task_timeout = task.timeout_seconds
             task_user_id = task.user_id
             task_status = task.status
+            task_sandbox = task_execution_sandbox(task)
+            task_policy = parse_policy_decision(
+                task.policy_decision_json
+            )
+            controlled_operation_set: FileOperationSet | None = (
+                load_operation_set(db, task_id_value)
+            )
+            controlled_file_task = (
+                is_controlled_project_file_create_task(task)
+            )
+            file_operation_binding_present = bool(
+                controlled_operation_set is not None
+                or task_policy.file_operation_set_sha256 is not None
+                or PROJECT_FILE_CREATE_CAPABILITY
+                in task_policy.execution_capabilities
+            )
+            project_write_validation = (
+                validate_project_write_task(
+                    db,
+                    self.settings,
+                    task,
+                    require_approval_binding=True,
+                )
+                if (
+                    is_project_write_task(task)
+                    or file_operation_binding_present
+                )
+                else None
+            )
             session_conversation_id = (
                 remote_session.conversation_id
                 if remote_session is not None
@@ -727,6 +869,9 @@ class Worker:
                 db.get(Project, task_project_id)
                 if task_project_id is not None
                 else None
+            )
+            task_project_root = (
+                project.root_path if project is not None else None
             )
             project_status = project.status if project is not None else None
             project_owner_id = (
@@ -769,6 +914,35 @@ class Worker:
             )
             return
 
+        if (
+            project_write_validation is not None
+            and not project_write_validation.authorized
+        ):
+            if not self._confirm_execution_stopped(claim):
+                return
+            cancelled = (
+                project_write_validation.reason_code
+                == "project_write_disabled"
+            )
+            self._finish_with_retry(
+                task_id=task_id,
+                status="cancelled" if cancelled else "failed",
+                event_type="task.cancelled" if cancelled else "task.failed",
+                content=(
+                    "Project write cancelled before process start"
+                    if cancelled
+                    else "Project write validation failed before process start"
+                ),
+                error_message=(
+                    None
+                    if cancelled
+                    else "project_write_preflight_failed:"
+                    f"{project_write_validation.reason_code}"
+                ),
+                claim=claim,
+            )
+            return
+
         def emit(event_type: str, content: str | None, metadata: dict | None) -> None:
             with self.session_factory() as event_db:
                 with transaction(event_db):
@@ -798,6 +972,33 @@ class Worker:
             except Exception:
                 logger.exception("Could not read cancellation request task_id=%s", task_id)
                 return False
+
+        def record_project_changes() -> (
+            tuple[ProjectChangeReport, ProjectSnapshot] | None
+        ):
+            if (
+                project_write_validation is None
+                or project_write_validation.project is None
+                or project_write_validation.snapshot is None
+            ):
+                return None
+            after = capture_project_snapshot(
+                project_write_validation.project.root_path
+            )
+            report = compare_project_snapshots(
+                project_write_validation.snapshot,
+                after,
+            )
+            emit(
+                "task.filesystem_changes",
+                (
+                    "Project file-state verification complete"
+                    if report.complete
+                    else "Project file-state verification incomplete"
+                ),
+                report.metadata(),
+            )
+            return report, after
 
         try:
             workspace_root = None
@@ -852,6 +1053,8 @@ class Worker:
                 description=task_description,
                 timeout_seconds=task_timeout,
                 workspace_root=workspace_root,
+                sandbox_mode=task_sandbox,
+                controlled_file_operations=controlled_file_task,
             )
             result = self.adapter.execute(
                 task_input,
@@ -862,6 +1065,7 @@ class Worker:
         except TaskCancelled as exc:
             if not self._confirm_execution_stopped(claim):
                 return
+            record_project_changes()
             self._finish_with_retry(
                 task_id=task_id,
                 status="cancelled",
@@ -873,6 +1077,7 @@ class Worker:
         except TaskTimedOut as exc:
             if not self._confirm_execution_stopped(claim):
                 return
+            record_project_changes()
             self._finish_with_retry(
                 task_id=task_id,
                 status="timed_out",
@@ -892,6 +1097,7 @@ class Worker:
             safe_message = redact_text(str(exc)) or "Adapter failed"
             if not self._confirm_execution_stopped(claim):
                 return
+            record_project_changes()
             logger.error(
                 "Task adapter failed worker_id=%s task_id=%s error=%s",
                 self.worker_id,
@@ -918,6 +1124,13 @@ class Worker:
             return
         if not self._confirm_execution_stopped(claim):
             return
+        change_evidence = record_project_changes()
+        change_report = (
+            change_evidence[0] if change_evidence is not None else None
+        )
+        final_snapshot = (
+            change_evidence[1] if change_evidence is not None else None
+        )
         if leftover_processes:
             self._finish_with_retry(
                 task_id=task_id,
@@ -930,6 +1143,43 @@ class Worker:
             )
             return
         if result.succeeded:
+            if controlled_file_task:
+                directory_evidence: tuple[
+                    DirectoryObservation, ...
+                ] = ()
+                if (
+                    controlled_operation_set is not None
+                    and task_project_root is not None
+                ):
+                    directory_evidence = capture_directory_evidence(
+                        task_project_root,
+                        controlled_operation_set.project_root_identity,
+                        controlled_operation_set,
+                    )
+                self._finish_succeeded_execution(
+                    task_id,
+                    result,
+                    claim,
+                    controlled_file_task=True,
+                    change_report=change_report,
+                    final_snapshot=final_snapshot,
+                    directory_evidence=directory_evidence,
+                )
+                return
+            if change_report is not None and not change_report.complete:
+                self._finish_with_retry(
+                    task_id=task_id,
+                    status="failed",
+                    event_type="task.failed",
+                    content="Project file-state verification incomplete",
+                    error_message=(
+                        "project_change_verification_incomplete:"
+                        f"{change_report.reason_code or 'unknown'}"
+                    ),
+                    claim=claim,
+                    execution_result=result,
+                )
+                return
             self._finish_succeeded_execution(task_id, result, claim)
             return
         self._finish_with_retry(
@@ -1016,7 +1266,15 @@ class Worker:
         return "failed", "task.failed", error_message
 
     def _finish_succeeded_execution(
-        self, task_id: UUID, result: AdapterResult, claim: ExecutionClaim
+        self,
+        task_id: UUID,
+        result: AdapterResult,
+        claim: ExecutionClaim,
+        *,
+        controlled_file_task: bool = False,
+        change_report: ProjectChangeReport | None = None,
+        final_snapshot: ProjectSnapshot | None = None,
+        directory_evidence: tuple[DirectoryObservation, ...] = (),
     ) -> None:
         """Build a pending finalization and attempt it once.
 
@@ -1024,7 +1282,14 @@ class Worker:
         caller.  The pending object keeps the original ``AdapterResult`` so a
         transient database failure never discards a completed execution.
         """
-        pending = PendingFinalization(claim=claim, result=result)
+        pending = PendingFinalization(
+            claim=claim,
+            result=result,
+            controlled_file_task=controlled_file_task,
+            change_report=change_report,
+            final_snapshot=final_snapshot,
+            directory_evidence=directory_evidence,
+        )
         self._pending_finalization = pending
         self._attempt_pending_finalization(pending)
         self._pending_finalization = None
@@ -1136,6 +1401,10 @@ class Worker:
             claim=pending.claim,
             execution_result=pending.result,
             validation_report=pending.report,
+            controlled_file_task=pending.controlled_file_task,
+            change_report=pending.change_report,
+            final_snapshot=pending.final_snapshot,
+            directory_evidence=pending.directory_evidence,
         )
 
     def _run_validation(
@@ -1215,6 +1484,10 @@ class Worker:
         claim: ExecutionClaim | None = None,
         execution_result: AdapterResult | None = None,
         validation_report: ValidationReport | None = None,
+        controlled_file_task: bool = False,
+        change_report: ProjectChangeReport | None = None,
+        final_snapshot: ProjectSnapshot | None = None,
+        directory_evidence: tuple[DirectoryObservation, ...] = (),
     ) -> None:
         """Finalize a task with bounded retries for transient database errors.
 
@@ -1236,6 +1509,10 @@ class Worker:
                     claim=claim,
                     execution_result=execution_result,
                     validation_report=validation_report,
+                    controlled_file_task=controlled_file_task,
+                    change_report=change_report,
+                    final_snapshot=final_snapshot,
+                    directory_evidence=directory_evidence,
                 )
                 return
             except DomainError as exc:
@@ -1264,6 +1541,10 @@ class Worker:
         claim: ExecutionClaim | None = None,
         execution_result: AdapterResult | None = None,
         validation_report: ValidationReport | None = None,
+        controlled_file_task: bool = False,
+        change_report: ProjectChangeReport | None = None,
+        final_snapshot: ProjectSnapshot | None = None,
+        directory_evidence: tuple[DirectoryObservation, ...] = (),
     ) -> None:
         now = utc_now()
         with self.session_factory() as db:
@@ -1300,17 +1581,95 @@ class Worker:
                         raise RuntimeError("Cannot finish task without durable process.stop_confirmed")
                 persisted_final_answer: str | None = None
                 persisted_final_answer_truncated = False
-                if execution_result is not None:
+                effective_execution_result = execution_result
+                controlled_metadata: dict[str, object] = {}
+                if controlled_file_task and status == "succeeded":
+                    if claim is None:
+                        completion_complete = False
+                        completion_reason = "execution_claim_missing"
+                        operation_set_id = None
+                        run_id = None
+                    else:
+                        verdict = verify_completed_file_operation_execution(
+                            db,
+                            task,
+                            execution_id=claim.execution_id,
+                            job_id=claim.job_id,
+                            change_report=change_report,
+                            final_snapshot=final_snapshot,
+                            directory_observations=directory_evidence,
+                        )
+                        completion_complete = verdict.complete
+                        completion_reason = verdict.reason_code
+                        operation_set_id = verdict.operation_set_id
+                        run_id = verdict.run_id
+                    controlled_metadata = {
+                        "controlled_file_operation_verified": (
+                            completion_complete
+                        ),
+                        **(
+                            {
+                                "controlled_file_operation_reason": (
+                                    completion_reason
+                                )
+                            }
+                            if completion_reason
+                            else {}
+                        ),
+                        **(
+                            {
+                                "file_operation_set_id": str(
+                                    operation_set_id
+                                )
+                            }
+                            if operation_set_id is not None
+                            else {}
+                        ),
+                        **(
+                            {"file_operation_run_id": str(run_id)}
+                            if run_id is not None
+                            else {}
+                        ),
+                    }
+                    if not completion_complete:
+                        reason = (
+                            completion_reason or "verification_failed"
+                        )
+                        status = "failed"
+                        event_type = "task.failed"
+                        content = (
+                            "Controlled file operation completion "
+                            "verification failed"
+                        )
+                        result_summary = content
+                        error_message = (
+                            "controlled_file_operation_not_completed:"
+                            f"{reason}"
+                        )
+                        if execution_result is not None:
+                            effective_execution_result = AdapterResult(
+                                False,
+                                execution_result.summary,
+                                exit_code=execution_result.exit_code,
+                                error_message=error_message,
+                                final_answer=execution_result.final_answer,
+                                final_answer_truncated=(
+                                    execution_result.final_answer_truncated
+                                ),
+                            )
+                if effective_execution_result is not None:
                     final_answer_digest = None
-                    if execution_result.final_answer is not None:
+                    if effective_execution_result.final_answer is not None:
                         final_answer_digest = "sha256:" + hashlib.sha256(
-                            execution_result.final_answer.encode("utf-8")
+                            effective_execution_result.final_answer.encode(
+                                "utf-8"
+                            )
                         ).hexdigest()
                     append_event(
                         db,
                         task,
                         "task.execution_result",
-                        execution_result.summary[:2000],
+                        effective_execution_result.summary[:2000],
                         {
                             **(
                                 {
@@ -1320,16 +1679,21 @@ class Worker:
                                 if claim is not None
                                 else {}
                             ),
-                            "exit_code": execution_result.exit_code,
-                            "succeeded": execution_result.succeeded,
-                            "final_answer_truncated": execution_result.final_answer_truncated,
+                            "exit_code": effective_execution_result.exit_code,
+                            "succeeded": effective_execution_result.succeeded,
+                            "final_answer_truncated": (
+                                effective_execution_result.final_answer_truncated
+                            ),
                             "final_answer_digest": final_answer_digest,
+                            **controlled_metadata,
                         },
                     )
-                    if execution_result.final_answer is not None:
-                        persisted_final_answer = execution_result.final_answer
+                    if effective_execution_result.final_answer is not None:
+                        persisted_final_answer = (
+                            effective_execution_result.final_answer
+                        )
                         persisted_final_answer_truncated = bool(
-                            execution_result.final_answer_truncated
+                            effective_execution_result.final_answer_truncated
                         )
                         if (
                             len(persisted_final_answer)

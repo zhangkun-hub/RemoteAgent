@@ -18,6 +18,7 @@ from backend.adapters.codex_cli import (
     SAFE_SANDBOX_MODES,
     CodexCliError,
     CodexCliPaths,
+    ControlledExecutionContext,
     assert_no_forbidden_arguments,
     build_argv,
     build_env,
@@ -29,10 +30,15 @@ from backend.adapters.codex_jsonl import (
     CodexJsonlParser,
     extract_item_text,
     extract_item_type,
+    extract_mcp_tool_observation,
     extract_thread_id,
     extract_usage,
 )
-from backend.process.ipc import OutputOverflowError, StdinBackpressure
+from backend.process.ipc import (
+    OutputOverflowError,
+    StdinBackpressure,
+    SupervisorClient,
+)
 from backend.security.redaction import (
     redact_metadata,
     redact_text,
@@ -91,6 +97,25 @@ class CodexAdapter:
     ) -> AdapterResult:
         if self.sandbox not in SAFE_SANDBOX_MODES:
             raise CodexCliError(f"Refusing unsafe Codex sandbox mode: {self.sandbox!r}")
+        execution_sandbox = task.sandbox_mode or self.sandbox
+        if execution_sandbox not in SAFE_SANDBOX_MODES:
+            raise CodexCliError(
+                f"Refusing unsafe task sandbox mode: {execution_sandbox!r}"
+            )
+        if (
+            execution_sandbox == "workspace-write"
+            and self.sandbox != "workspace-write"
+        ):
+            raise CodexCliError(
+                "CodexAdapter is not configured for workspace-write"
+            )
+        if (
+            execution_sandbox == "workspace-write"
+            and not isinstance(process_supervisor, SupervisorClient)
+        ):
+            raise CodexCliError(
+                "workspace-write requires the controlled Process Supervisor"
+            )
         spec = resolve_provider(self.settings)
         paths = self.cli_paths or CodexCliPaths(
             node_exe=spec.node_exe,
@@ -127,18 +152,66 @@ class CodexAdapter:
                     task.description,
                     conversation_context,
                 )
+            provider_env = build_provider_env(self.settings, spec)
+            redaction_secrets = secret_values_from_env(provider_env)
+            runtime_env = dict(provider_env)
+            controlled_context: ControlledExecutionContext | None = None
+            if task.controlled_file_operations:
+                if not isinstance(
+                    process_supervisor,
+                    SupervisorClient,
+                ):
+                    raise CodexCliError(
+                        "Controlled file operations require Supervisor"
+                    )
+                execution_id = getattr(
+                    process_supervisor,
+                    "execution_id",
+                    None,
+                )
+                job_id = getattr(process_supervisor, "job_id", None)
+                bound_task_id = getattr(
+                    process_supervisor,
+                    "task_id",
+                    None,
+                )
+                if (
+                    execution_id is None
+                    or job_id is None
+                    or bound_task_id != str(task.id)
+                ):
+                    raise CodexCliError(
+                        "Controlled file operation execution context missing"
+                    )
+                try:
+                    controlled_context = ControlledExecutionContext(
+                        execution_id=UUID(str(execution_id)),
+                        job_id=UUID(str(job_id)),
+                        task_id=UUID(str(task.id)),
+                        database_url=self.settings.database_url,
+                        supervisor_pipe_name=(
+                            self.settings.supervisor_pipe_name
+                        ),
+                    )
+                except (CodexCliError, TypeError, ValueError):
+                    raise CodexCliError(
+                        "Controlled file operation execution context is invalid"
+                    ) from None
+                runtime_env.update(controlled_context.environment())
             argv = build_argv(
                 paths,
                 cwd=working_directory,
-                sandbox=self.sandbox,
+                sandbox=execution_sandbox,
                 resume_id=resume_id,
                 model=spec.model,
                 skip_git_repo_check=self.settings.codex_skip_git_repo_check,
+                controlled_file_operations=(
+                    task.controlled_file_operations
+                ),
+                controlled_execution_context=controlled_context,
             )
             assert_no_forbidden_arguments(argv)
-            provider_env = build_provider_env(self.settings, spec)
-            redaction_secrets = secret_values_from_env(provider_env)
-            env = build_env(paths, extra=provider_env)
+            env = build_env(paths, extra=runtime_env)
 
             def safe_emit(
                 event_type: str,
@@ -473,16 +546,30 @@ class CodexAdapter:
         elif event_type == "turn.started":
             emit("task.progress", "Codex turn started", {"agent": "codex"})
         elif event_type == "item.started":
-            emit("task.progress", None, {"agent": "codex", "item_type": extract_item_type(event)})
+            metadata = {
+                "agent": "codex",
+                "item_type": extract_item_type(event),
+            }
+            observation = extract_mcp_tool_observation(event)
+            if observation is not None:
+                metadata.update(observation)
+            emit("task.progress", None, metadata)
         elif event_type == "item.completed":
             text = extract_item_text(event)
             item_type = extract_item_type(event)
             if text and item_type == "agent_message":
                 state["final_text"] = text
+            metadata = {
+                "agent": "codex",
+                "item_type": item_type,
+            }
+            observation = extract_mcp_tool_observation(event)
+            if observation is not None:
+                metadata.update(observation)
             emit(
                 "agent.output",
                 text[:2000] if text else None,
-                {"agent": "codex", "item_type": item_type},
+                metadata,
             )
         elif event_type == "turn.completed":
             state["turn_completed"] = True

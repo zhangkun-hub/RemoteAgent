@@ -56,6 +56,11 @@ from backend.services.project_management_service import (
     ProjectManagementIntent,
     ProjectManagementService,
 )
+from backend.services.project_change_service import capture_project_snapshot
+from backend.services.project_write_authorization import (
+    is_controlled_project_file_create_task,
+    is_project_write_task,
+)
 from backend.services.project_service import ProjectService
 from backend.services.session_service import SessionService
 from backend.services.db import transaction
@@ -226,6 +231,8 @@ class PreparedProjectTaskSubmission:
     identity_id: UUID
     project_id: UUID
     prompt: str
+    write_requested: bool = False
+    file_operations: tuple[dict[str, Any], ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1087,6 +1094,61 @@ class ChannelInboxService:
                         f"   审批状态：{approval_status}",
                     ]
                 )
+                if is_project_write_task(task) and task.project_id is not None:
+                    project = self.db.get(Project, task.project_id)
+                    if project is not None and project.owner_id == user.id:
+                        write_capability = (
+                            "project.file_create（受控）"
+                            if is_controlled_project_file_create_task(task)
+                            else "workspace-write"
+                        )
+                        lines.extend(
+                            [
+                                f"   写入能力：{write_capability}",
+                                f"   Project：{project.name}",
+                                f"   根目录：{project.root_path}",
+                            ]
+                        )
+                request_details = approval.request_details
+                file_operations = (
+                    request_details.get("file_operations")
+                    if isinstance(request_details, Mapping)
+                    else None
+                )
+                if isinstance(file_operations, list) and file_operations:
+                    lines.append(
+                        "   文件操作集 SHA256："
+                        f"{request_details.get('file_operation_set_sha256')}"
+                    )
+                    for operation in file_operations:
+                        if not isinstance(operation, Mapping):
+                            continue
+                        preview = operation.get("content_preview")
+                        preview_text = (
+                            self._safe_text(
+                                preview,
+                                fallback="无",
+                                limit=160,
+                            )
+                            if preview is not None
+                            else "无"
+                        )
+                        lines.extend(
+                            [
+                                "   文件操作："
+                                f"{operation.get('operation')} "
+                                f"{operation.get('relative_path')}",
+                                "     编码："
+                                f"{operation.get('encoding')}；"
+                                "大小："
+                                f"{operation.get('content_size')}；"
+                                "overwrite："
+                                f"{operation.get('overwrite')}",
+                                "     SHA256："
+                                f"{operation.get('content_sha256')}",
+                                f"     内容预览：{preview_text}",
+                            ]
+                        )
             if len(approvals) > _TASK_COMMAND_LIMIT:
                 lines.append(
                     f"仅显示最近 {_TASK_COMMAND_LIMIT} 条，"
@@ -2453,19 +2515,39 @@ class ChannelInboxService:
         priority: int,
         timeout_seconds: int | None,
         propagate_task_domain_error: bool = False,
+        project_write: bool = False,
+        file_operations: tuple[dict[str, Any], ...] | None = None,
     ) -> InboundProcessingResult:
         try:
-            task = self.task_service.create(
-                user,
-                project_id=project_id,
-                session_id=session_id,
-                agent_type=agent_type,
-                task_type=task_type,
-                description=description,
-                priority=priority,
-                timeout_seconds=timeout_seconds,
-                validation=None,
-            )
+            if project_write:
+                if not file_operations:
+                    raise DomainError(
+                        409,
+                        "file_operation_clarification_required",
+                    )
+                task = self.task_service.create_project_file_operation_task(
+                    user,
+                    project_id=project_id,
+                    session_id=session_id,
+                    agent_type=agent_type,
+                    task_type=task_type,
+                    description=description,
+                    priority=priority,
+                    timeout_seconds=timeout_seconds,
+                    operations=list(file_operations),
+                )
+            else:
+                task = self.task_service.create(
+                    user,
+                    project_id=project_id,
+                    session_id=session_id,
+                    agent_type=agent_type,
+                    task_type=task_type,
+                    description=description,
+                    priority=priority,
+                    timeout_seconds=timeout_seconds,
+                    validation=None,
+                )
         except DomainError as exc:
             if propagate_task_domain_error:
                 raise
@@ -2532,6 +2614,25 @@ class ChannelInboxService:
                     self.db,
                     self.settings,
                 ).validate_usable_path(project)
+                if prepared.write_requested:
+                    if not self.settings.codex_workspace_write_capable:
+                        raise DomainError(
+                            409,
+                            "project_write_disabled",
+                        )
+                    if project.project_type != "managed":
+                        raise DomainError(
+                            409,
+                            "project_write_requires_managed",
+                        )
+                    snapshot = capture_project_snapshot(
+                        project.root_path
+                    )
+                    if not snapshot.complete:
+                        raise DomainError(
+                            409,
+                            "project_path_unsafe",
+                        )
                 session = SessionService(self.db, self.settings).create(
                     user,
                     project_id=project.id,
@@ -2549,11 +2650,22 @@ class ChannelInboxService:
                     priority=_NATURAL_LANGUAGE_PRIORITY,
                     timeout_seconds=_NATURAL_LANGUAGE_TIMEOUT_SECONDS,
                     propagate_task_domain_error=True,
+                    project_write=prepared.write_requested,
+                    file_operations=prepared.file_operations,
                 )
         except DomainError as exc:
             if _is_sqlite_busy_domain_error(exc):
                 raise
-            result_code = "resource_unavailable"
+            result_code = (
+                exc.detail
+                if exc.detail
+                in {
+                    "project_write_disabled",
+                    "project_write_requires_managed",
+                    "project_path_unsafe",
+                }
+                else "resource_unavailable"
+            )
             result = self._finish_rejected(
                 inbound,
                 outcome="rejected",

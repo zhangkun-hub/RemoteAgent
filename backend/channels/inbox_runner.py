@@ -59,6 +59,9 @@ from backend.channels.project_target_resolver import (
     ProjectTargetResolutionCode,
     ProjectTargetResolver,
 )
+from backend.channels.file_operation_intent import (
+    parse_file_operation_intent,
+)
 from backend.services.channel_inbox_service import (
     ChannelInboxService,
     ChannelTaskTemplate,
@@ -697,7 +700,51 @@ class InboxRunner:
                 resolved = self._resolve_project_task(
                     request,
                     prompt=request.text,
+                    write_requested=routed.write_requested,
                 )
+                if (
+                    isinstance(
+                        resolved,
+                        PreparedProjectTaskSubmission,
+                    )
+                    and routed.write_requested
+                ):
+                    operations = parse_file_operation_intent(
+                        request.text
+                    )
+                    if operations is None:
+                        with self._session_factory() as db:
+                            changed = (
+                                self._new_inbox_service(db)
+                                .set_natural_language_route_state(
+                                    connector_id,
+                                    inbound_id,
+                                    expected_state=(
+                                        ROUTE_STATE_EXECUTE_WRITE
+                                    ),
+                                    new_state=ROUTE_STATE_CLARIFY,
+                                )
+                            )
+                        if not changed:
+                            return RejectedTaskSubmission(
+                                TaskSubmissionFailureCode.CHAT_ROUTE_UNAVAILABLE
+                            )
+                        return self._continue_routed_submission(
+                            connector_id,
+                            inbound_id,
+                            ChatRoute.CLARIFY,
+                            binding_id=routed.binding_id,
+                            conversation_id=routed.conversation_id,
+                        )
+                    return PreparedProjectTaskSubmission(
+                        connector_id=resolved.connector_id,
+                        inbound_id=resolved.inbound_id,
+                        identity_id=resolved.identity_id,
+                        project_id=resolved.project_id,
+                        prompt=resolved.prompt,
+                        write_requested=True,
+                        file_operations=operations,
+                    )
                 return resolved
             if routed is not None:
                 return routed
@@ -797,6 +844,7 @@ class InboxRunner:
         request: Any,
         *,
         prompt: str,
+        write_requested: bool = False,
     ):
         if self._settings is None or request.identity_id is None:
             return RejectedTaskSubmission(
@@ -825,6 +873,7 @@ class InboxRunner:
                 identity_id=request.identity_id,
                 project_id=resolution.project_id,
                 prompt=prompt,
+                write_requested=write_requested,
             )
 
     @staticmethod

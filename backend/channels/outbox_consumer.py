@@ -19,14 +19,20 @@ from backend.services.channel_outbox_service import (
     ChannelOutboxService,
     OutboxClaim,
 )
+from backend.services.project_write_authorization import (
+    is_controlled_project_file_create_task,
+    is_project_write_task,
+)
 from backend.storage.models import (
     ChannelConnector,
     ChannelIdentity,
     ChannelOutboxMessage,
     ChannelTaskLink,
     Conversation,
+    Project,
     SessionRecord,
     Task,
+    TaskEvent,
     User,
 )
 from backend.storage.models.base import utc_now
@@ -221,6 +227,7 @@ def _render_task_success(
     task: Task,
     *,
     conversation_title: str | None = None,
+    change_summary: str | None = None,
 ) -> str:
     body, stored_truncated = _task_result_text(task)
     header_lines = ["任务已成功完成。"]
@@ -229,9 +236,14 @@ def _render_task_success(
             _task_scope_line(task, conversation_title)
         )
     header_lines.append(f"Task ID: {task.id}")
+    suffix = (
+        f"\n\n文件状态变化：\n{change_summary}"
+        if change_summary
+        else ""
+    )
     return _bounded_markdown(
         "\n".join(header_lines) + "\n\n结果：\n",
-        body,
+        f"{body}{suffix}",
         stored_truncated=stored_truncated,
     )
 
@@ -240,19 +252,73 @@ def _render_natural_language_task_created(
     task: Task,
     *,
     conversation_title: str | None = None,
+    write_target: str | None = None,
 ) -> str:
     description = _TASK_STATUS_DESCRIPTIONS.get(task.status)
     if description is None:
         raise _InvalidMessage("unsupported_message_format")
-    return _bounded_markdown(
+    lines = [
         "**任务已创建**\n"
         f"Task ID: {task.id}\n"
         f"{_task_scope_line(task, conversation_title)}\n"
         f"Session ID: {task.session_id}\n"
         f"Task Status: {task.status}\n"
-        f"说明：{description}\n",
+        f"说明：{description}\n"
+    ]
+    if write_target:
+        write_capability = (
+            "project.file_create（受控）"
+            if is_controlled_project_file_create_task(task)
+            else "workspace-write"
+        )
+        lines.append(
+            f"写入能力：{write_capability}\n目标：{write_target}\n"
+        )
+    return _bounded_markdown(
+        "".join(lines),
         "",
     )
+
+
+def _change_summary(event: TaskEvent | None) -> str | None:
+    if event is None or not isinstance(event.metadata_json, dict):
+        return None
+    metadata = event.metadata_json
+    status = metadata.get("status")
+    added = metadata.get("added")
+    modified = metadata.get("modified")
+    deleted = metadata.get("deleted")
+    if (
+        status not in {"complete", "incomplete"}
+        or not isinstance(added, list)
+        or not isinstance(modified, list)
+        or not isinstance(deleted, list)
+    ):
+        return None
+    if status != "complete":
+        reason = metadata.get("reason_code")
+        return (
+            "核验不完整"
+            + (f"（{reason}）" if isinstance(reason, str) else "")
+            + "；可能仍发生部分文件变化。"
+        )
+    if not added and not modified and not deleted:
+        return "核验完整：未检测到文件变化。"
+    lines = [
+        "核验完整：",
+        f"新增 {len(added)}，修改 {len(modified)}，删除 {len(deleted)}",
+    ]
+    for label, values in (
+        ("新增", added),
+        ("修改", modified),
+        ("删除", deleted),
+    ):
+        safe_paths = [
+            item for item in values if isinstance(item, str)
+        ][:5]
+        if safe_paths:
+            lines.append(f"{label}：{', '.join(safe_paths)}")
+    return "\n".join(lines)
 
 
 def _render_safe_message(
@@ -260,6 +326,10 @@ def _render_safe_message(
     *,
     task: Task | None = None,
     conversation_title: str | None = None,
+    project_name: str | None = None,
+    project_root: str | None = None,
+    change_summary: str | None = None,
+    status_note: str | None = None,
 ) -> str:
     """Regenerate text from fixed templates; never transmit payload directly."""
     kind = claim.message_kind
@@ -282,6 +352,11 @@ def _render_safe_message(
         return _render_natural_language_task_created(
             task,
             conversation_title=conversation_title,
+            write_target=(
+                f"{project_name} ({project_root})"
+                if project_name and project_root
+                else None
+            ),
         )
     if kind in {"inbound_command_rejected", "inbound_command_failed"}:
         if claim.task_id is not None or payload not in _COMMAND_RESPONSE_TEXTS:
@@ -302,6 +377,19 @@ def _render_safe_message(
             return _render_task_success(
                 task,
                 conversation_title=conversation_title,
+                change_summary=change_summary,
+            )
+        if change_summary or status_note:
+            detail_lines = []
+            if status_note:
+                detail_lines.append(f"\n\n说明：{status_note}")
+            if change_summary:
+                detail_lines.append(
+                    f"\n\n文件状态变化：\n{change_summary}"
+                )
+            return _bounded_markdown(
+                expected,
+                "".join(detail_lines),
             )
         return expected
     if kind == "inbound_status_response":
@@ -471,8 +559,16 @@ class ChannelOutboxConsumer:
 
             task: Task | None = None
             conversation_title = None
+            project_name = None
+            project_root = None
+            change_summary = None
+            status_note = None
             if claim.message_kind in {
                 "task_succeeded",
+                "task_failed",
+                "task_cancelled",
+                "task_timed_out",
+                "task_interrupted",
                 "inbound_status_response",
                 "inbound_natural_language_task_created",
             }:
@@ -500,6 +596,55 @@ class ChannelOutboxConsumer:
                             and conversation.user_id == task.user_id
                         ):
                             conversation_title = conversation.title
+                elif is_project_write_task(task):
+                    project = db.get(Project, task.project_id)
+                    if project is not None and project.owner_id == task.user_id:
+                        project_name = project.name
+                        project_root = project.root_path
+                change_event = db.scalar(
+                    select(TaskEvent)
+                    .where(
+                        TaskEvent.task_id == task.id,
+                        TaskEvent.event_type
+                        == "task.filesystem_changes",
+                    )
+                    .order_by(TaskEvent.sequence.desc())
+                    .limit(1)
+                )
+                change_summary = _change_summary(change_event)
+                if claim.message_kind == "task_cancelled":
+                    cancel_event = db.scalar(
+                        select(TaskEvent)
+                        .where(
+                            TaskEvent.task_id == task.id,
+                            TaskEvent.event_type.in_(
+                                {
+                                    "task.cancel_requested",
+                                    "task.write_gate_closed",
+                                }
+                            ),
+                        )
+                        .order_by(TaskEvent.sequence.desc())
+                        .limit(1)
+                    )
+                    cancel_metadata = (
+                        cancel_event.metadata_json
+                        if cancel_event is not None
+                        else None
+                    )
+                    if (
+                        isinstance(cancel_metadata, dict)
+                        and (
+                            cancel_metadata.get("reason_code")
+                            == "project_write_gate_closed"
+                            or cancel_event.event_type
+                            == "task.write_gate_closed"
+                        )
+                    ):
+                        status_note = (
+                            "Runtime Write Gate 已关闭，"
+                            "Project 写入任务已取消。"
+                        )
                 if claim.message_kind in {
                     "task_succeeded",
                     "inbound_natural_language_task_created",
@@ -521,6 +666,10 @@ class ChannelOutboxConsumer:
                     claim,
                     task=task,
                     conversation_title=conversation_title,
+                    project_name=project_name,
+                    project_root=project_root,
+                    change_summary=change_summary,
+                    status_note=status_note,
                 )
             except _InvalidMessage as error:
                 return None, error.error_code, False

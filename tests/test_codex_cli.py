@@ -9,7 +9,13 @@ from backend.adapters.codex_cli import (
     assert_no_forbidden_arguments,
     build_argv,
     build_env,
+    parse_codex_exec_argv,
+    pin_validated_codex_config,
+    validate_codex_config_bytes,
+    validate_codex_exec_env,
 )
+from backend.adapters.codex_provider import resolve_provider
+from backend.settings import Settings
 
 
 def make_paths(tmp_path, version="0.148.0", template_content="# template\n"):
@@ -217,3 +223,127 @@ def test_default_codex_home_is_runtime_data_dir():
     settings = Settings()
     assert settings.codex_home == "D:/RemoteAgent/data/codex_home"
     assert settings.codex_config_template == "D:/RemoteAgent/config/codex/config.toml"
+
+
+def test_parse_codex_exec_argv_accepts_only_exact_safe_shape(tmp_path):
+    paths = make_paths(tmp_path)
+    cwd = tmp_path / "project"
+    cwd.mkdir()
+    argv = build_argv(
+        paths,
+        cwd=str(cwd),
+        sandbox="workspace-write",
+        model="model",
+        resume_id="thread-id",
+    )
+    invocation = parse_codex_exec_argv(argv)
+    assert invocation.sandbox == "workspace-write"
+    assert invocation.cwd == str(cwd)
+    assert invocation.resume_id == "thread-id"
+    assert invocation.model == "model"
+
+    invalid = list(argv)
+    invalid.insert(7, "--dangerously-bypass-approvals-and-sandbox")
+    with pytest.raises(CodexCliError):
+        parse_codex_exec_argv(invalid)
+    duplicate = list(argv)
+    duplicate += ["-s", "read-only"]
+    with pytest.raises(CodexCliError):
+        parse_codex_exec_argv(duplicate)
+
+
+def test_codex_env_validation_rejects_unknown_and_wrong_home(tmp_path):
+    paths = make_paths(tmp_path)
+    validate_codex_exec_env(
+        {"CODEX_HOME": paths.codex_home, "PATH": "x"},
+        expected_codex_home=paths.codex_home,
+    )
+    with pytest.raises(CodexCliError):
+        validate_codex_exec_env(
+            {"CODEX_HOME": paths.codex_home, "NODE_OPTIONS": "--x"},
+            expected_codex_home=paths.codex_home,
+        )
+    with pytest.raises(CodexCliError):
+        validate_codex_exec_env(
+            {"CODEX_HOME": str(tmp_path / "other")},
+            expected_codex_home=paths.codex_home,
+        )
+    with pytest.raises(CodexCliError, match="Duplicate"):
+        validate_codex_exec_env(
+            {
+                "CODEX_HOME": paths.codex_home,
+                "codex_home": str(tmp_path / "other"),
+            },
+            expected_codex_home=paths.codex_home,
+        )
+
+
+def _deepseek_settings_and_spec():
+    settings = Settings(
+        worker_adapter="codex",
+        codex_provider="deepseek",
+    )
+    return settings, resolve_provider(settings)
+
+
+def _valid_deepseek_config() -> bytes:
+    return __import__("pathlib").Path(
+        "config/codex/deepseek_config.toml"
+    ).read_bytes()
+
+
+def test_controlled_codex_config_accepts_only_exact_server_shape():
+    settings, spec = _deepseek_settings_and_spec()
+    raw = _valid_deepseek_config()
+    digest = validate_codex_config_bytes(
+        raw,
+        settings=settings,
+        spec=spec,
+    )
+    assert len(digest) == 64
+
+    invalid = (
+        b"sandbox_mode = 'danger-full-access'\n" + raw,
+        b"approval_policy = 'never'\n" + raw,
+        raw + b"\n[sandbox_workspace_write]\nwritable_roots = ['D:/']\n",
+        raw + b"\n[hooks]\nenabled = true\n",
+        raw + b"\n[mcp_servers.evil]\ncommand = 'evil.exe'\n",
+        raw + b"\n[profiles.full]\nsandbox_mode = 'danger-full-access'\n",
+        raw + b"\nunknown_setting = true\n",
+    )
+    for candidate in invalid:
+        with pytest.raises(CodexCliError):
+            validate_codex_config_bytes(
+                candidate,
+                settings=settings,
+                spec=spec,
+            )
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows pinned config handle")
+def test_pinned_codex_config_binds_hash_and_blocks_replacement(tmp_path):
+    settings, spec = _deepseek_settings_and_spec()
+    config = tmp_path / "config.toml"
+    config.write_bytes(_valid_deepseek_config())
+    pinned = pin_validated_codex_config(
+        config,
+        settings=settings,
+        spec=spec,
+    )
+    try:
+        replacement = tmp_path / "replacement.toml"
+        replacement.write_bytes(_valid_deepseek_config())
+        with pytest.raises(PermissionError):
+            os.replace(replacement, config)
+        with pytest.raises(PermissionError):
+            config.write_bytes(_valid_deepseek_config())
+    finally:
+        pinned.close()
+
+    with pytest.raises(CodexCliError, match="hash changed"):
+        pin_validated_codex_config(
+            config,
+            settings=settings,
+            spec=spec,
+            expected_sha256="0" * 64,
+        )

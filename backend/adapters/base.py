@@ -16,6 +16,8 @@ class TaskInput:
     description: str
     timeout_seconds: int | None
     workspace_root: str | None = None
+    sandbox_mode: str | None = None
+    controlled_file_operations: bool = False
 
 
 @dataclass(frozen=True)

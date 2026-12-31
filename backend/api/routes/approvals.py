@@ -2,13 +2,16 @@
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from backend.api.csrf import require_csrf
 from backend.api.dependencies import get_current_user
 from backend.schemas.approval import ApprovalDecision, ApprovalRead
-from backend.services.approval_service import ApprovalService
+from backend.services.approval_service import (
+    ApprovalRevalidationError,
+    ApprovalService,
+)
 from backend.storage.database import get_db
 from backend.storage.models import User
 
@@ -27,7 +30,20 @@ def get_approval(approval_id: UUID, db: Session = Depends(get_db), user: User = 
 
 @router.post("/{approval_id}/approve", response_model=ApprovalRead)
 def approve(approval_id: UUID, payload: ApprovalDecision, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    return ApprovalService(db).decide(user, approval_id, approve=True, reason=payload.reason)
+    try:
+        return ApprovalService(db).decide(
+            user,
+            approval_id,
+            approve=True,
+            reason=payload.reason,
+        )
+    except ApprovalRevalidationError as exc:
+        # The service committed only the append-only failure TaskEvent.
+        db.commit()
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail=exc.detail,
+        ) from exc
 
 
 @router.post("/{approval_id}/reject", response_model=ApprovalRead)

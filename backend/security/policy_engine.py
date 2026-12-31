@@ -55,12 +55,26 @@ GENERIC_CODEX_SANDBOX_CAPABILITIES = frozenset(
         "sandbox.workspace_write",
     }
 )
+PROJECT_FILE_CREATE_CAPABILITY = "project.file_create"
+PROJECT_FILE_CREATE_OPERATION = PROJECT_FILE_CREATE_CAPABILITY
+PROJECT_FILE_CREATE_PROFILE = "codex.project_file_create"
+PROJECT_FILE_CREATE_CAPABILITIES = frozenset(
+    {
+        PROJECT_FILE_CREATE_CAPABILITY,
+        "project.cwd_access",
+        "network.model_provider",
+        "credential.provider_injected",
+        "sandbox.read_only",
+    }
+)
+GENERIC_CODEX_OPTIONAL_CAPABILITIES = GENERIC_CODEX_SANDBOX_CAPABILITIES
 MOCK_CAPABILITIES = frozenset({"mock.deterministic_no_external_io"})
 
 KNOWN_CAPABILITIES = (
     GENERIC_CODEX_REQUIRED_CAPABILITIES
     | GENERIC_CODEX_WORKSPACE_REQUIRED_CAPABILITIES
     | GENERIC_CODEX_SANDBOX_CAPABILITIES
+    | {PROJECT_FILE_CREATE_CAPABILITY}
     | MOCK_CAPABILITIES
     | HPC_SLURM_CAPABILITIES
 )
@@ -108,6 +122,7 @@ class PolicyContext:
     execution_profile_id: str | None
     execution_capabilities: frozenset[str]
     app_env: str
+    file_operation_set_sha256: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.task_type, str):
@@ -124,6 +139,25 @@ class PolicyContext:
             self.execution_profile_id, field_name="execution_profile_id"
         )
         capabilities = _normalize_capabilities(self.execution_capabilities)
+        file_operation_set_sha256 = self.file_operation_set_sha256
+        if file_operation_set_sha256 is not None:
+            if (
+                not isinstance(file_operation_set_sha256, str)
+                or len(file_operation_set_sha256) != 64
+                or any(
+                    character not in "0123456789abcdef"
+                    for character in file_operation_set_sha256
+                )
+            ):
+                raise PolicyEvaluationError(
+                    "file_operation_set_sha256 must be lowercase sha256"
+                )
+        if (
+            PROJECT_FILE_CREATE_CAPABILITY in capabilities
+        ) != (file_operation_set_sha256 is not None):
+            raise PolicyEvaluationError(
+                "project.file_create and digest must be paired"
+            )
 
         if not isinstance(self.app_env, str):
             raise PolicyEvaluationError("app_env must be a string")
@@ -136,6 +170,11 @@ class PolicyContext:
         )
         object.__setattr__(self, "execution_capabilities", capabilities)
         object.__setattr__(self, "app_env", self.app_env.strip().lower())
+        object.__setattr__(
+            self,
+            "file_operation_set_sha256",
+            file_operation_set_sha256,
+        )
 
 
 @dataclass(frozen=True)
@@ -153,6 +192,7 @@ class PolicyDecision:
     adapter_type: str
     execution_capabilities: tuple[str, ...]
     execution_profile_id: str | None = None
+    file_operation_set_sha256: str | None = None
 
     def __post_init__(self) -> None:
         risk = _coerce_enum(RiskLevel, self.risk, "risk")
@@ -191,6 +231,25 @@ class PolicyDecision:
         capabilities = tuple(sorted(set(self.execution_capabilities)))
         for capability in capabilities:
             _decision_identifier(capability, field_name="execution_capability")
+        file_operation_set_sha256 = self.file_operation_set_sha256
+        if file_operation_set_sha256 is not None:
+            if (
+                not isinstance(file_operation_set_sha256, str)
+                or len(file_operation_set_sha256) != 64
+                or any(
+                    character not in "0123456789abcdef"
+                    for character in file_operation_set_sha256
+                )
+            ):
+                raise ValueError(
+                    "file_operation_set_sha256 must be lowercase sha256"
+                )
+        if (
+            PROJECT_FILE_CREATE_CAPABILITY in capabilities
+        ) != (file_operation_set_sha256 is not None):
+            raise ValueError(
+                "project.file_create and file operation digest must be paired"
+            )
 
         object.__setattr__(self, "risk", risk)
         object.__setattr__(self, "approval_scope", approval_scope)
@@ -199,10 +258,15 @@ class PolicyDecision:
         object.__setattr__(self, "adapter_type", adapter_type)
         object.__setattr__(self, "execution_profile_id", profile_id)
         object.__setattr__(self, "execution_capabilities", capabilities)
+        object.__setattr__(
+            self,
+            "file_operation_set_sha256",
+            file_operation_set_sha256,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         """Return a deterministic JSON-compatible representation."""
-        return {
+        result = {
             "risk": self.risk.value,
             "approval_required": self.approval_required,
             "approval_scope": self.approval_scope.value,
@@ -215,6 +279,11 @@ class PolicyDecision:
             "execution_profile_id": self.execution_profile_id,
             "execution_capabilities": list(self.execution_capabilities),
         }
+        if self.file_operation_set_sha256 is not None:
+            result["file_operation_set_sha256"] = (
+                self.file_operation_set_sha256
+            )
+        return result
 
     def to_json(self) -> str:
         """Return stable, compact JSON suitable for persistence or auditing."""
@@ -246,11 +315,27 @@ GENERIC_CODEX_RULE = RegisteredRule(
     adapter_type="codex",
     environments=ALLOWED_ENVIRONMENTS,
     required_capabilities=GENERIC_CODEX_BASE_CAPABILITIES,
-    optional_capabilities=GENERIC_CODEX_SANDBOX_CAPABILITIES,
+    optional_capabilities=GENERIC_CODEX_OPTIONAL_CAPABILITIES,
     exact_capabilities=None,
     risk=RiskLevel.HIGH,
     approval_scope=ApprovalScope.OWNER,
     reason="Generic agent prompts cannot be proven low risk from structured context",
+)
+
+PROJECT_FILE_CREATE_RULE = RegisteredRule(
+    rule_id="project_file_create",
+    operation_type=PROJECT_FILE_CREATE_OPERATION,
+    adapter_type="codex",
+    environments=ALLOWED_ENVIRONMENTS,
+    required_capabilities=PROJECT_FILE_CREATE_CAPABILITIES,
+    optional_capabilities=frozenset(),
+    exact_capabilities=PROJECT_FILE_CREATE_CAPABILITIES,
+    risk=RiskLevel.HIGH,
+    approval_scope=ApprovalScope.OWNER,
+    reason=(
+        "Controlled Project file creation requires owner approval and "
+        "an immutable FileOperationSet"
+    ),
 )
 
 MOCK_RULE = RegisteredRule(
@@ -279,7 +364,12 @@ HPC_SLURM_RULE = RegisteredRule(
     reason="HPC Slurm execution can submit or cancel external cluster jobs",
 )
 
-REGISTERED_RULES = (GENERIC_CODEX_RULE, MOCK_RULE, HPC_SLURM_RULE)
+REGISTERED_RULES = (
+    GENERIC_CODEX_RULE,
+    PROJECT_FILE_CREATE_RULE,
+    MOCK_RULE,
+    HPC_SLURM_RULE,
+)
 _RULES_BY_OPERATION = {rule.operation_type: rule for rule in REGISTERED_RULES}
 
 _FAIL_CLOSED_REASONS = {
@@ -298,6 +388,18 @@ _FAIL_CLOSED_REASONS = {
     "execution_profile_mismatch": "Execution profile does not match the declared capabilities",
     "mock_production_forbidden": "Mock execution is forbidden in production",
     "capability_profile_mismatch": "Execution capabilities do not match the registered operation",
+    "generic_file_operation_forbidden": (
+        "Generic agent tasks cannot carry controlled file operations"
+    ),
+    "project_file_create_profile_mismatch": (
+        "Controlled file creation requires its dedicated execution profile"
+    ),
+    "project_file_create_capability_mismatch": (
+        "Controlled file creation capabilities must match exactly"
+    ),
+    "project_file_create_digest_missing": (
+        "Controlled file creation requires an immutable FileOperationSet digest"
+    ),
     "policy_engine_fail_closed": "Policy evaluation failed and was closed for safety",
 }
 
@@ -370,6 +472,8 @@ class PolicyEngine:
 
         if rule is GENERIC_CODEX_RULE:
             return self._evaluate_generic_codex(context, rule)
+        if rule is PROJECT_FILE_CREATE_RULE:
+            return self._evaluate_project_file_create(context, rule)
         if rule is HPC_SLURM_RULE:
             return self._evaluate_hpc_slurm(context, rule)
         return self._evaluate_mock(context, rule)
@@ -380,6 +484,14 @@ class PolicyEngine:
         rule: RegisteredRule,
     ) -> PolicyDecision:
         capabilities = context.execution_capabilities
+        if (
+            context.file_operation_set_sha256 is not None
+            or PROJECT_FILE_CREATE_CAPABILITY in capabilities
+        ):
+            return self._fail_context(
+                context,
+                "generic_file_operation_forbidden",
+            )
         project_access = "project.cwd_access" in capabilities
         workspace_access = "workspace.cwd_access" in capabilities
         if project_access and workspace_access:
@@ -404,7 +516,6 @@ class PolicyEngine:
             )
         if GENERIC_CODEX_SANDBOX_CAPABILITIES.issubset(capabilities):
             return self._fail_context(context, "conflicting_capabilities")
-
         profile = context.execution_profile_id
         if profile is not None:
             if profile == GENERIC_CODEX_READ_ONLY_PROFILE:
@@ -428,6 +539,28 @@ class PolicyEngine:
                     context, "execution_profile_mismatch"
                 )
 
+        return self._decision(context, rule)
+
+    def _evaluate_project_file_create(
+        self,
+        context: PolicyContext,
+        rule: RegisteredRule,
+    ) -> PolicyDecision:
+        if context.execution_profile_id != PROJECT_FILE_CREATE_PROFILE:
+            return self._fail_context(
+                context,
+                "project_file_create_profile_mismatch",
+            )
+        if context.execution_capabilities != rule.exact_capabilities:
+            return self._fail_context(
+                context,
+                "project_file_create_capability_mismatch",
+            )
+        if context.file_operation_set_sha256 is None:
+            return self._fail_context(
+                context,
+                "project_file_create_digest_missing",
+            )
         return self._decision(context, rule)
 
     def _evaluate_mock(
@@ -485,6 +618,9 @@ class PolicyEngine:
             execution_profile_id=_safe_optional_identifier(
                 context.execution_profile_id
             ),
+            file_operation_set_sha256=(
+                context.file_operation_set_sha256
+            ),
         )
 
     def _decision(
@@ -508,6 +644,9 @@ class PolicyEngine:
             ),
             execution_profile_id=_safe_optional_identifier(
                 context.execution_profile_id
+            ),
+            file_operation_set_sha256=(
+                context.file_operation_set_sha256
             ),
         )
 
