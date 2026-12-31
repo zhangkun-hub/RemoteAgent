@@ -100,7 +100,13 @@ HELP_TEXT = (
     "/archive\n"
     "/restore [序号或ID]\n"
     "/help\n"
-    "也可以直接用自然语言创建、切换、查询、重命名、归档或恢复聊天。"
+    "也可以直接用自然语言创建、切换、查询、重命名、归档或恢复聊天。\n"
+    "任务与审批命令：\n"
+    "/tasks\n"
+    "/approvals\n"
+    "/approve [approval_id]\n"
+    "/reject [approval_id]\n"
+    "/status [task_id]"
 )
 
 NO_ACTIVE_CONVERSATION_MESSAGE = (

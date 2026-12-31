@@ -886,6 +886,9 @@ def test_connector_worker_environment_matches_parent_settings(monkeypatch):
         deepseek_task_intent_enabled=True,
         deepseek_task_intent_timeout_seconds=12.5,
         deepseek_task_intent_max_output_tokens=768,
+        deepseek_chat_enabled=True,
+        deepseek_chat_timeout_seconds=17.5,
+        deepseek_chat_max_output_tokens=1024,
     )
     environment = connector_worker_environment(settings)
 
@@ -919,6 +922,17 @@ def test_connector_worker_environment_matches_parent_settings(monkeypatch):
         ]
         == "768"
     )
+    assert environment["REMOTE_AGENT_DEEPSEEK_CHAT_ENABLED"] == "true"
+    assert (
+        environment["REMOTE_AGENT_DEEPSEEK_CHAT_TIMEOUT_SECONDS"]
+        == "17.5"
+    )
+    assert (
+        environment[
+            "REMOTE_AGENT_DEEPSEEK_CHAT_MAX_OUTPUT_TOKENS"
+        ]
+        == "1024"
+    )
     for forbidden in (
         "DEEPSEEK_API_KEY",
         "OPENAI_API_KEY",
@@ -939,6 +953,9 @@ def test_connector_worker_environment_matches_parent_settings(monkeypatch):
         "REMOTE_AGENT_DEEPSEEK_TASK_INTENT_ENABLED",
         "REMOTE_AGENT_DEEPSEEK_TASK_INTENT_TIMEOUT_SECONDS",
         "REMOTE_AGENT_DEEPSEEK_TASK_INTENT_MAX_OUTPUT_TOKENS",
+        "REMOTE_AGENT_DEEPSEEK_CHAT_ENABLED",
+        "REMOTE_AGENT_DEEPSEEK_CHAT_TIMEOUT_SECONDS",
+        "REMOTE_AGENT_DEEPSEEK_CHAT_MAX_OUTPUT_TOKENS",
     ):
         monkeypatch.setenv(key, environment[key])
     child_settings = Settings(_env_file=None)
@@ -961,6 +978,18 @@ def test_connector_worker_environment_matches_parent_settings(monkeypatch):
         child_settings.deepseek_task_intent_max_output_tokens
         == settings.deepseek_task_intent_max_output_tokens
     )
+    assert (
+        child_settings.deepseek_chat_enabled
+        is settings.deepseek_chat_enabled
+    )
+    assert (
+        child_settings.deepseek_chat_timeout_seconds
+        == settings.deepseek_chat_timeout_seconds
+    )
+    assert (
+        child_settings.deepseek_chat_max_output_tokens
+        == settings.deepseek_chat_max_output_tokens
+    )
 
 
 def test_connector_worker_environment_omits_unset_proxy_and_preserves_defaults():
@@ -981,6 +1010,17 @@ def test_connector_worker_environment_omits_unset_proxy_and_preserves_defaults()
     assert (
         environment[
             "REMOTE_AGENT_DEEPSEEK_TASK_INTENT_MAX_OUTPUT_TOKENS"
+        ]
+        == "1024"
+    )
+    assert environment["REMOTE_AGENT_DEEPSEEK_CHAT_ENABLED"] == "false"
+    assert (
+        environment["REMOTE_AGENT_DEEPSEEK_CHAT_TIMEOUT_SECONDS"]
+        == "30.0"
+    )
+    assert (
+        environment[
+            "REMOTE_AGENT_DEEPSEEK_CHAT_MAX_OUTPUT_TOKENS"
         ]
         == "1024"
     )

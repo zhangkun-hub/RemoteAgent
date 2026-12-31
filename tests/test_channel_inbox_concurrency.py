@@ -16,14 +16,17 @@ from backend.services.errors import DomainError
 from backend.services.task_service import TaskService
 from backend.settings import Settings
 from backend.storage.models import (
+    Approval,
     Base,
     ChannelConnector,
     ChannelIdentity,
     ChannelInboundMessage,
+    ChannelOutboxMessage,
     ChannelTaskLink,
     Project,
     SessionRecord,
     Task,
+    TaskEvent,
     User,
 )
 
@@ -269,4 +272,117 @@ def test_busy_claim_rolls_back_to_received_and_can_be_retried(tmp_path):
     finally:
         worker.dispose()
         blocker.dispose()
+        engine.dispose()
+
+
+def test_concurrent_approval_commands_apply_once(tmp_path):
+    path, engine, factory, ids = _setup(tmp_path)
+    try:
+        with factory() as db:
+            service = _service(db)
+            created_inbound = service.record_inbound(
+                ids["connector_id"],
+                ids["platform_user_id"],
+                "concurrent-approval-task",
+                _command(ids),
+            )
+            created = service.process_task_creation(
+                ids["connector_id"],
+                created_inbound.inbound_id,
+            )
+            assert created.task_id is not None
+            task_id = created.task_id
+            approval = db.scalar(
+                select(Approval).where(Approval.task_id == task_id)
+            )
+            assert approval is not None
+            approval_id = approval.id
+            bounded = []
+            for index in range(2):
+                bounded.append(
+                    service.record_inbound(
+                        ids["connector_id"],
+                        ids["platform_user_id"],
+                        f"concurrent-approval-{index}",
+                        {
+                            "name": "approval_decide",
+                            "version": 1,
+                            "approval_id": str(approval_id),
+                            "approve": True,
+                        },
+                    ).inbound_id
+                )
+
+        barrier = threading.Barrier(2)
+
+        def decide_once(inbound_id):
+            thread_engine = _sqlite_engine(path)
+            thread_factory = sessionmaker(
+                bind=thread_engine,
+                expire_on_commit=False,
+            )
+            try:
+                with thread_factory() as db:
+                    barrier.wait(timeout=5)
+                    try:
+                        result = _service(db).process_task_creation(
+                            ids["connector_id"],
+                            inbound_id,
+                        )
+                        return result.result_code
+                    except DomainError as exc:
+                        if exc.status_code == 409:
+                            return "retryable_busy"
+                        raise
+            finally:
+                thread_engine.dispose()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(decide_once, bounded))
+
+        with factory() as db:
+            service = _service(db)
+            for inbound_id in bounded:
+                inbound = db.get(ChannelInboundMessage, inbound_id)
+                if inbound.command_status == "received":
+                    outcomes.append(
+                        service.process_task_creation(
+                            ids["connector_id"],
+                            inbound_id,
+                        ).result_code
+                    )
+
+            approval = db.get(Approval, approval_id)
+            task = db.get(Task, task_id)
+            assert approval.status == "approved"
+            assert task.status == "queued"
+            events = list(
+                db.scalars(
+                    select(TaskEvent.event_type).where(
+                        TaskEvent.task_id == task.id
+                    )
+                )
+            )
+            assert events.count("task.approval_approved") == 1
+            assert events.count("task.queued") == 1
+            responses = list(
+                db.scalars(
+                    select(ChannelOutboxMessage).where(
+                        ChannelOutboxMessage.source_inbound_message_id.in_(
+                            bounded
+                        )
+                    )
+                )
+            )
+            assert len(responses) == 2
+            assert (
+                sum(
+                    "已批准审批" in (item.payload_summary or "")
+                    for item in responses
+                )
+                == 1
+            )
+            assert outcomes.count("approval_approved") == 1
+            assert outcomes.count("approval_conflict") == 1
+    finally:
         engine.dispose()

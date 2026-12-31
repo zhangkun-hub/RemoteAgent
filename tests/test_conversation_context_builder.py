@@ -209,6 +209,53 @@ def _add_current_turn(
     return task, user_message, assistant_message
 
 
+def _add_chat_message(
+    db,
+    conversation,
+    *,
+    role,
+    content,
+    status,
+):
+    message = ConversationMessage(
+        conversation_id=conversation.id,
+        sequence=_next_sequence(db, conversation.id) + 1,
+        role=role,
+        content=content,
+        status=status,
+        task_id=None,
+    )
+    db.add(message)
+    db.flush()
+    return message
+
+
+def _add_chat_round(
+    db,
+    conversation,
+    *,
+    user_content,
+    assistant_content,
+    assistant_status="completed",
+):
+    user_message = _add_chat_message(
+        db,
+        conversation,
+        role="user",
+        content=user_content,
+        status="completed",
+    )
+    assistant_message = _add_chat_message(
+        db,
+        conversation,
+        role="assistant",
+        content=assistant_content,
+        status=assistant_status,
+    )
+    db.commit()
+    return user_message, assistant_message
+
+
 def _build(db, task_id, settings=None):
     return ConversationContextBuilder(
         db,
@@ -922,3 +969,147 @@ def test_history_budget_settings_are_validated():
             conversation_history_max_chars=1000,
             conversation_history_max_message_chars=2000,
         )
+
+
+def test_successful_taskless_chat_and_task_rounds_share_history(db, user):
+    conversation, session = _conversation_session(db, user)
+    first_chat_user, _first_chat_assistant = _add_chat_round(
+        db,
+        conversation,
+        user_content="CHAT USER ONE",
+        assistant_content="CHAT ANSWER ONE",
+    )
+    task, task_user, _task_assistant = _add_complete_round(
+        db,
+        user,
+        session,
+        conversation,
+        user_content="TASK USER",
+        assistant_content="TASK ANSWER",
+    )
+    second_chat_user, _second_chat_assistant = _add_chat_round(
+        db,
+        conversation,
+        user_content="CHAT USER TWO",
+        assistant_content="CHAT ANSWER TWO",
+    )
+    current, *_ = _add_current_turn(
+        db,
+        user,
+        session,
+        conversation,
+    )
+
+    context = _build(db, current.id)
+
+    assert context.included_round_count == 3
+    assert [item.sequence for item in context.history_messages] == [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+    ]
+    assert [item.task_id for item in context.history_messages] == [
+        None,
+        None,
+        task.id,
+        task.id,
+        None,
+        None,
+    ]
+    assert context.history_text.index("CHAT USER ONE") < (
+        context.history_text.index("TASK USER")
+    )
+    assert context.history_text.index("TASK ANSWER") < (
+        context.history_text.index("CHAT USER TWO")
+    )
+    assert first_chat_user.task_id is None
+    assert task_user.task_id == task.id
+    assert second_chat_user.task_id is None
+
+
+def test_taskless_chat_history_excludes_unsuccessful_or_incomplete_rounds(
+    db,
+    user,
+):
+    conversation, _session = _conversation_session(db, user)
+    other_conversation, _other_session = _conversation_session(
+        db,
+        user,
+        title="Other",
+    )
+    first_user, first_assistant = _add_chat_round(
+        db,
+        conversation,
+        user_content="KEEP CHAT USER",
+        assistant_content="KEEP CHAT ANSWER",
+    )
+    _add_chat_round(
+        db,
+        conversation,
+        user_content="FAILED CHAT USER",
+        assistant_content="失败提示",
+        assistant_status="failed",
+    )
+    _add_chat_round(
+        db,
+        conversation,
+        user_content="PENDING CHAT USER",
+        assistant_content="",
+        assistant_status="pending",
+    )
+    _add_chat_round(
+        db,
+        conversation,
+        user_content="CANCELLED CHAT USER",
+        assistant_content="已取消",
+        assistant_status="cancelled",
+    )
+    _add_chat_message(
+        db,
+        conversation,
+        role="assistant",
+        content="ORPHAN ASSISTANT",
+        status="completed",
+    )
+    final_user, final_assistant = _add_chat_round(
+        db,
+        conversation,
+        user_content="KEEP FINAL USER",
+        assistant_content="KEEP FINAL ANSWER",
+    )
+    _add_chat_round(
+        db,
+        other_conversation,
+        user_content="OTHER CONVERSATION USER",
+        assistant_content="OTHER CONVERSATION ANSWER",
+    )
+    db.commit()
+
+    context = ConversationContextBuilder(
+        db,
+        _budget_settings(),
+    ).build_for_conversation(
+        conversation.id,
+        user.id,
+    )
+
+    assert [item.sequence for item in context.history_messages] == [
+        first_user.sequence,
+        first_assistant.sequence,
+        final_user.sequence,
+        final_assistant.sequence,
+    ]
+    assert context.included_round_count == 2
+    assert "KEEP CHAT" in context.history_text
+    assert "KEEP FINAL" in context.history_text
+    for forbidden in (
+        "FAILED CHAT",
+        "PENDING CHAT",
+        "CANCELLED CHAT",
+        "ORPHAN ASSISTANT",
+        "OTHER CONVERSATION",
+    ):
+        assert forbidden not in context.history_text

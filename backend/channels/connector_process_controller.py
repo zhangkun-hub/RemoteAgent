@@ -353,6 +353,15 @@ def connector_worker_environment(settings: Settings) -> dict[str, str]:
             "REMOTE_AGENT_DEEPSEEK_TASK_INTENT_MAX_OUTPUT_TOKENS": str(
                 settings.deepseek_task_intent_max_output_tokens
             ),
+            "REMOTE_AGENT_DEEPSEEK_CHAT_ENABLED": (
+                "true" if settings.deepseek_chat_enabled else "false"
+            ),
+            "REMOTE_AGENT_DEEPSEEK_CHAT_TIMEOUT_SECONDS": str(
+                settings.deepseek_chat_timeout_seconds
+            ),
+            "REMOTE_AGENT_DEEPSEEK_CHAT_MAX_OUTPUT_TOKENS": str(
+                settings.deepseek_chat_max_output_tokens
+            ),
             "REMOTE_AGENT_CODEX_DEEPSEEK_MODEL": (
                 _validated_environment_value(
                     "REMOTE_AGENT_CODEX_DEEPSEEK_MODEL",

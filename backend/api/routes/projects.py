@@ -22,8 +22,8 @@ def create_project(payload: ProjectCreate, db: Session = Depends(get_db), user: 
 
 
 @router.get("", response_model=list[ProjectRead])
-def list_projects(offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100), name: str | None = None, project_type: str | None = None, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    return ProjectService(db, get_settings()).list(user, offset=offset, limit=limit, name=name, project_type=project_type)
+def list_projects(offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100), name: str | None = None, project_type: str | None = None, status: str | None = None, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    return ProjectService(db, get_settings()).list(user, offset=offset, limit=limit, name=name, project_type=project_type, status=status)
 
 
 @router.get("/{project_id}", response_model=ProjectRead)
@@ -42,3 +42,8 @@ def patch_project(project_id: UUID, payload: ProjectPatch, db: Session = Depends
 @router.post("/{project_id}/deactivate", response_model=ProjectRead)
 def deactivate_project(project_id: UUID, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     return ProjectService(db, get_settings()).deactivate(user, project_id)
+
+
+@router.post("/{project_id}/restore", response_model=ProjectRead)
+def restore_project(project_id: UUID, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    return ProjectService(db, get_settings()).restore(user, project_id)

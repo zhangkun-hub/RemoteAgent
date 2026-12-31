@@ -43,6 +43,7 @@ class ChannelIdentity(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             sqlite_where=text("revoked_at IS NULL"),
         ),
         Index("ix_channel_identities_user_id", "user_id"),
+        Index("ix_channel_identities_selected_project_id", "selected_project_id"),
         Index(
             "ix_channel_identities_connector_enabled",
             "connector_id",
@@ -68,6 +69,15 @@ class ChannelIdentity(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             name="fk_channel_identities_user_id",
         ),
         nullable=False,
+    )
+    selected_project_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True, native_uuid=False),
+        ForeignKey(
+            "projects.id",
+            ondelete="RESTRICT",
+            name="fk_channel_identities_selected_project_id",
+        ),
+        nullable=True,
     )
     enabled: Mapped[bool] = mapped_column(
         Boolean,

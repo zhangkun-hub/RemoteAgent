@@ -341,6 +341,118 @@ def test_natural_language_management_intents(
 
 
 @pytest.mark.parametrize(
+    ("text", "expected_title"),
+    [
+        (
+            "请新建一个专门的测试聊天，标题为 M4-8C-B 测试聊天。",
+            "M4-8C-B 测试聊天",
+        ),
+        (
+            "新建一个聊天，标题为“文献检索对话”。",
+            "文献检索对话",
+        ),
+        (
+            "请新建一个聊天，标题是「DMRG 研究会话」。",
+            "DMRG 研究会话",
+        ),
+        (
+            '新建一个聊天，标题为 "关于聊天与对话的会话"。',
+            "关于聊天与对话的会话",
+        ),
+        (
+            "新建一个“研究计划”聊天。",
+            "研究计划",
+        ),
+    ],
+)
+def test_natural_language_create_title_preserves_explicit_title(
+    text,
+    expected_title,
+):
+    intent = parse_conversation_management_intent(text)
+    assert intent is not None
+    assert intent.action == "new"
+    assert intent.title == expected_title
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_title"),
+    [
+        (
+            "把当前聊天改名为 M4-8C-B 已重命名测试聊天。",
+            "M4-8C-B 已重命名测试聊天",
+        ),
+        (
+            "请把当前聊天改名为“文献检索对话”。",
+            "文献检索对话",
+        ),
+        (
+            "把当前聊天重命名为「DMRG 研究会话」。",
+            "DMRG 研究会话",
+        ),
+        (
+            "把当前聊天改名为关于聊天与对话的会话。",
+            "关于聊天与对话的会话",
+        ),
+    ],
+)
+def test_natural_language_rename_title_preserves_explicit_title(
+    text,
+    expected_title,
+):
+    intent = parse_conversation_management_intent(text)
+    assert intent is not None
+    assert intent.action == "rename"
+    assert intent.title == expected_title
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "请新建一个聊天。",
+        "我想新开一个对话。",
+        "新建一个专门用于讨论的聊天。",
+    ],
+)
+def test_natural_language_create_without_explicit_title_is_not_invented(
+    text,
+):
+    intent = parse_conversation_management_intent(text)
+    assert intent is not None
+    assert intent.action == "new"
+    assert intent.title is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "测试普通消息：当前没有活动聊天。",
+        "请分析当前聊天系统的性能。",
+        "请查看聊天系统的性能。",
+        "请总结这段关于会话恢复的说明。",
+    ],
+)
+def test_ordinary_text_with_current_or_chat_words_is_not_management(text):
+    assert parse_conversation_management_intent(text) is None
+
+
+@pytest.mark.parametrize(
+    ("text", "action"),
+    [
+        ("当前是哪个聊天？", "current"),
+        ("我现在在哪个对话？", "current"),
+        ("查看当前聊天。", "current"),
+        ("我现在有哪些聊天？", "list"),
+        ("请查看聊天列表。", "list"),
+    ],
+)
+def test_natural_language_query_intents_remain_supported(text, action):
+    intent = parse_conversation_management_intent(text)
+    assert intent is not None
+    assert intent.action == action
+
+
+@pytest.mark.parametrize(
     "text",
     [
         "新建或者归档聊天。",

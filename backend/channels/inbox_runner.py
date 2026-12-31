@@ -14,6 +14,20 @@ from uuid import UUID
 
 from sqlalchemy.exc import IntegrityError, OperationalError
 
+from backend.channels.chat import (
+    CHAT_CLARIFICATION_MESSAGE,
+    CHAT_FAILURE_MESSAGES,
+    ROUTE_STATE_CHAT,
+    ROUTE_STATE_CLARIFY,
+    ROUTE_STATE_EXECUTE,
+    ROUTE_STATE_EXECUTE_READ,
+    ROUTE_STATE_EXECUTE_WRITE,
+    ROUTE_STATE_FAILED,
+    ROUTE_STATE_PENDING,
+    ChatAdapterError,
+    ChatModelAdapter,
+    ChatRoute,
+)
 from backend.channels.commands import CommandParseError, parse_command
 from backend.channels.conversation_management_intent import (
     parse_conversation_management_intent,
@@ -38,14 +52,27 @@ from backend.channels.task_intent import (
 )
 from backend.channels.wecom_client import WeComClientHandle
 from backend.channels.wecom_inbound import WeComInboundAdapter
+from backend.channels.project_management_intent import (
+    parse_project_management_intent,
+)
+from backend.channels.project_target_resolver import (
+    ProjectTargetResolutionCode,
+    ProjectTargetResolver,
+)
 from backend.services.channel_inbox_service import (
     ChannelInboxService,
     ChannelTaskTemplate,
     InboundProcessingResult,
     InboundRecordResult,
+    PersistedRoutingMetadata,
+    PreparedChatSubmission,
     PreparedConversationSubmission,
     PreparedConversationManagementSubmission,
+    PreparedProjectManagementSubmission,
+    PreparedProjectTaskSubmission,
+    PreparedUnboundTaskSubmission,
 )
+from backend.services.project_management_service import ProjectManagementIntent
 from backend.services.errors import DomainError
 from backend.services.task_service import TaskService
 from backend.settings import Settings
@@ -62,6 +89,13 @@ _TERMINAL_DUPLICATE_CODES = {
 _TRANSIENT_RECOVERY_BACKOFF = (1.0, 2.0, 4.0, 8.0, 15.0, 30.0)
 _DETERMINISTIC_RECOVERY_BACKOFF = (5.0, 30.0, 120.0, 300.0)
 _RECOVERY_LIVE_BURST_LIMIT = 4
+
+
+@dataclass(frozen=True, slots=True)
+class _PersistedExecuteRoute:
+    binding_id: UUID | None
+    conversation_id: UUID | None
+    write_requested: bool = False
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -129,6 +163,8 @@ class InboxRunner:
         event_sink: Callable[[str], None] | None = None,
         recovery_clock: Callable[[], float] | None = None,
         task_intent_interpreter: TaskIntentInterpreter | None = None,
+        chat_adapter: ChatModelAdapter | None = None,
+        natural_language_routing_enabled: bool = False,
     ) -> None:
         if (
             isinstance(queue_capacity, bool)
@@ -143,6 +179,10 @@ class InboxRunner:
         self._settings = settings
         self._event_sink = event_sink
         self._task_intent_interpreter = task_intent_interpreter
+        self._chat_adapter = chat_adapter
+        self._natural_language_routing_enabled = (
+            natural_language_routing_enabled
+        )
         self._recovery_clock = recovery_clock or time.monotonic
         self._state_lock = threading.Lock()
         self._generation = 0
@@ -404,6 +444,8 @@ class InboxRunner:
         *,
         prepared_submission: (
             PreparedTaskSubmission
+            | PreparedUnboundTaskSubmission
+            | PreparedProjectTaskSubmission
             | PreparedConversationSubmission
             | RejectedTaskSubmission
             | None
@@ -419,6 +461,33 @@ class InboxRunner:
                     connector_id,
                     inbound_id,
                     prepared_conversation_submission=prepared_submission,
+                )
+            if isinstance(
+                prepared_submission,
+                PreparedUnboundTaskSubmission,
+            ):
+                return service.process_task_creation(
+                    connector_id,
+                    inbound_id,
+                    prepared_unbound_submission=prepared_submission,
+                )
+            if isinstance(
+                prepared_submission,
+                PreparedProjectTaskSubmission,
+            ):
+                return service.process_task_creation(
+                    connector_id,
+                    inbound_id,
+                    prepared_project_task_submission=prepared_submission,
+                )
+            if isinstance(
+                prepared_submission,
+                PreparedProjectManagementSubmission,
+            ):
+                return service.process_task_creation(
+                    connector_id,
+                    inbound_id,
+                    prepared_project_management_submission=prepared_submission,
                 )
             if isinstance(
                 prepared_submission,
@@ -440,6 +509,105 @@ class InboxRunner:
                 prepared_submission=prepared_submission,
             )
 
+    def _process_chat_submission(
+        self,
+        connector_id: UUID,
+        inbound_id: UUID,
+        prepared: PreparedChatSubmission,
+    ) -> InboundProcessingResult:
+        with self._session_factory() as db:
+            started = (
+                self._new_inbox_service(db)
+                .begin_chat_submission(
+                    connector_id,
+                    inbound_id,
+                    prepared,
+                )
+            )
+        if started.outcome == "not_claimed":
+            return InboundProcessingResult(
+                outcome="not_claimed",
+                inbound_id=inbound_id,
+            )
+        if started.outcome == "rejected":
+            return InboundProcessingResult(
+                outcome="rejected",
+                inbound_id=inbound_id,
+                result_code=started.result_code,
+            )
+        if started.content is None:
+            raise RuntimeError("Started chat turn is missing user content")
+
+        if prepared.route is ChatRoute.CLARIFY:
+            with self._session_factory() as db:
+                self._new_inbox_service(db).store_chat_success(
+                    connector_id,
+                    inbound_id,
+                    content=CHAT_CLARIFICATION_MESSAGE,
+                    result_code="chat_clarified",
+                )
+        else:
+            adapter = self._chat_adapter
+            if adapter is None:
+                error_code = "chat_unavailable"
+                failure_text = CHAT_FAILURE_MESSAGES[error_code]
+                with self._session_factory() as db:
+                    self._new_inbox_service(db).store_chat_failure(
+                        connector_id,
+                        inbound_id,
+                        content=failure_text,
+                        result_code=error_code,
+                        error_code=error_code,
+                    )
+            else:
+                try:
+                    answer = adapter.respond(
+                        text=started.content,
+                        history_text=started.history_text,
+                    )
+                except ChatAdapterError as error:
+                    error_code = error.code.value
+                    failure_text = CHAT_FAILURE_MESSAGES.get(
+                        error_code,
+                        CHAT_FAILURE_MESSAGES["chat_unavailable"],
+                    )
+                    with self._session_factory() as db:
+                        self._new_inbox_service(db).store_chat_failure(
+                            connector_id,
+                            inbound_id,
+                            content=failure_text,
+                            result_code=error_code,
+                            error_code=error_code,
+                        )
+                except Exception:
+                    error_code = "chat_unavailable"
+                    failure_text = CHAT_FAILURE_MESSAGES[error_code]
+                    with self._session_factory() as db:
+                        self._new_inbox_service(db).store_chat_failure(
+                            connector_id,
+                            inbound_id,
+                            content=failure_text,
+                            result_code=error_code,
+                            error_code=error_code,
+                        )
+                else:
+                    with self._session_factory() as db:
+                        self._new_inbox_service(db).store_chat_success(
+                            connector_id,
+                            inbound_id,
+                            content=answer,
+                            result_code="chat_responded",
+                        )
+
+        with self._session_factory() as db:
+            return (
+                self._new_inbox_service(db)
+                .finalize_chat_inbound(
+                    connector_id,
+                    inbound_id,
+                )
+            )
+
     def _prepare_task_submission(
         self,
         connector_id: UUID,
@@ -449,7 +617,11 @@ class InboxRunner:
     ) -> (
         PreparedTaskSubmission
         | PreparedConversationSubmission
-            | PreparedConversationManagementSubmission
+        | PreparedConversationManagementSubmission
+        | PreparedChatSubmission
+        | PreparedUnboundTaskSubmission
+        | PreparedProjectManagementSubmission
+        | PreparedProjectTaskSubmission
         | RejectedTaskSubmission
         | None
     ):
@@ -469,20 +641,77 @@ class InboxRunner:
             return RejectedTaskSubmission(
                 TaskSubmissionFailureCode.INBOUND_UNAUTHORIZED
             )
-        management_intent = parse_conversation_management_intent(
+        conversation_management_intent = parse_conversation_management_intent(
             request.text
         )
-        if management_intent is not None:
+        project_management_intent = parse_project_management_intent(
+            request.text
+        )
+        if (
+            conversation_management_intent is not None
+            and project_management_intent is not None
+        ):
+            return PreparedProjectManagementSubmission(
+                ProjectManagementIntent(
+                    action="clarify",
+                    clarification=(
+                        "这条消息同时包含 Project 和聊天管理操作。"
+                        "请一次只指定一个动作。"
+                    ),
+                )
+            )
+        if project_management_intent is not None:
+            return PreparedProjectManagementSubmission(
+                project_management_intent
+            )
+        if conversation_management_intent is not None:
             return PreparedConversationManagementSubmission(
-                management_intent
+                conversation_management_intent
             )
-        with self._session_factory() as db:
-            conversation_submission = (
-                self._new_inbox_service(db)
-                .prepare_conversation_submission(connector_id, inbound_id)
+        if self._natural_language_routing_enabled:
+            routed = self._route_natural_language_submission(
+                connector_id,
+                inbound_id,
+                routing_state=request.routing_state,
+                routing=request.routing,
             )
-        if conversation_submission is not None:
-            return conversation_submission
+            if isinstance(routed, _PersistedExecuteRoute):
+                if (
+                    routed.binding_id is not None
+                    or routed.conversation_id is not None
+                ):
+                    with self._session_factory() as db:
+                        target_valid = (
+                            self._new_inbox_service(db)
+                            .validate_execute_conversation_target(
+                                connector_id,
+                                inbound_id,
+                                expected_binding_id=routed.binding_id,
+                                expected_conversation_id=routed.conversation_id,
+                            )
+                        )
+                    if not target_valid:
+                        return RejectedTaskSubmission(
+                            TaskSubmissionFailureCode.CHAT_TARGET_UNAVAILABLE
+                        )
+                resolved = self._resolve_project_task(
+                    request,
+                    prompt=request.text,
+                )
+                return resolved
+            if routed is not None:
+                return routed
+        else:
+            with self._session_factory() as db:
+                conversation_submission = (
+                    self._new_inbox_service(db)
+                    .prepare_conversation_submission(
+                        connector_id,
+                        inbound_id,
+                    )
+                )
+            if conversation_submission is not None:
+                return conversation_submission
         interpreter = self._task_intent_interpreter
         if interpreter is None:
             return RejectedTaskSubmission(
@@ -562,6 +791,294 @@ class InboxRunner:
             TaskSubmissionFailureCode.INVALID_TASK_INTENT,
         )
         return RejectedTaskSubmission(failure)
+
+    def _resolve_project_task(
+        self,
+        request: Any,
+        *,
+        prompt: str,
+    ):
+        if self._settings is None or request.identity_id is None:
+            return RejectedTaskSubmission(
+                TaskSubmissionFailureCode.TASK_TARGET_UNAVAILABLE
+            )
+        with self._session_factory() as db:
+            user = db.get(User, request.user_id)
+            if user is None or user.status != "active":
+                return RejectedTaskSubmission(
+                    TaskSubmissionFailureCode.INBOUND_UNAUTHORIZED
+                )
+            resolution = ProjectTargetResolver(
+                db,
+                self._settings,
+            ).resolve(
+                user,
+                original_text=request.text,
+                selected_project_id=request.selected_project_id,
+            )
+            if not resolution.resolved:
+                return self._rejected_project_resolution(resolution.code)
+            assert resolution.project_id is not None
+            return PreparedProjectTaskSubmission(
+                connector_id=request.connector_id,
+                inbound_id=request.inbound_id,
+                identity_id=request.identity_id,
+                project_id=resolution.project_id,
+                prompt=prompt,
+            )
+
+    @staticmethod
+    def _rejected_project_resolution(
+        code: ProjectTargetResolutionCode,
+    ) -> RejectedTaskSubmission:
+        failure = {
+            ProjectTargetResolutionCode.REQUIRED: (
+                TaskSubmissionFailureCode.PROJECT_REQUIRED
+            ),
+            ProjectTargetResolutionCode.NOT_FOUND: (
+                TaskSubmissionFailureCode.PROJECT_NOT_FOUND
+            ),
+            ProjectTargetResolutionCode.AMBIGUOUS: (
+                TaskSubmissionFailureCode.PROJECT_AMBIGUOUS
+            ),
+            ProjectTargetResolutionCode.INACTIVE: (
+                TaskSubmissionFailureCode.PROJECT_INACTIVE
+            ),
+        }.get(
+            code,
+            TaskSubmissionFailureCode.TASK_TARGET_UNAVAILABLE,
+        )
+        return RejectedTaskSubmission(failure)
+
+    def _route_natural_language_submission(
+        self,
+        connector_id: UUID,
+        inbound_id: UUID,
+        *,
+        routing_state: str | None,
+        routing: PersistedRoutingMetadata,
+    ) -> (
+        PreparedChatSubmission
+        | PreparedConversationSubmission
+        | _PersistedExecuteRoute
+        | RejectedTaskSubmission
+        | None
+    ):
+        if routing_state in {
+            ROUTE_STATE_PENDING,
+            ROUTE_STATE_FAILED,
+        }:
+            return RejectedTaskSubmission(
+                TaskSubmissionFailureCode.CHAT_ROUTE_UNAVAILABLE
+            )
+        route_by_state = {
+            ROUTE_STATE_CHAT: ChatRoute.CHAT,
+            ROUTE_STATE_EXECUTE: ChatRoute.EXECUTE_READ,
+            ROUTE_STATE_EXECUTE_READ: ChatRoute.EXECUTE_READ,
+            ROUTE_STATE_EXECUTE_WRITE: ChatRoute.EXECUTE_WRITE,
+            ROUTE_STATE_CLARIFY: ChatRoute.CLARIFY,
+        }
+        if routing_state is None and routing.present:
+            return RejectedTaskSubmission(
+                TaskSubmissionFailureCode.CHAT_ROUTE_UNAVAILABLE
+            )
+        if routing_state is not None:
+            route = route_by_state.get(routing_state)
+            if route is None:
+                return RejectedTaskSubmission(
+                    TaskSubmissionFailureCode.CHAT_ROUTE_UNAVAILABLE
+                )
+            if (
+                not routing.present
+                or not routing.valid
+                or routing.state != routing_state
+            ):
+                return RejectedTaskSubmission(
+                    TaskSubmissionFailureCode.CHAT_TARGET_UNAVAILABLE
+                )
+            return self._continue_routed_submission(
+                connector_id,
+                inbound_id,
+                route,
+                binding_id=routing.binding_id,
+                conversation_id=routing.conversation_id,
+            )
+
+        adapter = self._chat_adapter
+        if adapter is None:
+            return RejectedTaskSubmission(
+                TaskSubmissionFailureCode.CHAT_DISABLED
+            )
+        try:
+            with self._session_factory() as db:
+                context = (
+                    self._new_inbox_service(db)
+                    .load_natural_language_route_context(
+                        connector_id,
+                        inbound_id,
+                    )
+                )
+        except DomainError:
+            return RejectedTaskSubmission(
+                TaskSubmissionFailureCode.CHAT_ROUTE_UNAVAILABLE
+            )
+        if context is None:
+            return RejectedTaskSubmission(
+                TaskSubmissionFailureCode.INBOUND_UNAUTHORIZED
+            )
+        with self._session_factory() as db:
+            claimed = (
+                self._new_inbox_service(db)
+                .claim_natural_language_route(
+                    connector_id,
+                    inbound_id,
+                    pending_state=ROUTE_STATE_PENDING,
+                    binding_id=context.binding_id,
+                    conversation_id=context.conversation_id,
+                )
+            )
+        if not claimed:
+            return RejectedTaskSubmission(
+                TaskSubmissionFailureCode.CHAT_ROUTE_UNAVAILABLE
+            )
+        try:
+            route = adapter.classify(
+                text=context.text,
+                history_text=context.history_text,
+            )
+        except Exception:
+            self._store_failed_route(connector_id, inbound_id)
+            return RejectedTaskSubmission(
+                TaskSubmissionFailureCode.CHAT_ROUTE_UNAVAILABLE
+            )
+        if route not in {
+            ChatRoute.CHAT,
+            ChatRoute.EXECUTE,
+            ChatRoute.EXECUTE_READ,
+            ChatRoute.EXECUTE_WRITE,
+            ChatRoute.CLARIFY,
+        }:
+            self._store_failed_route(connector_id, inbound_id)
+            return RejectedTaskSubmission(
+                TaskSubmissionFailureCode.CHAT_ROUTE_UNAVAILABLE
+            )
+        route_state = {
+            ChatRoute.CHAT: ROUTE_STATE_CHAT,
+            ChatRoute.EXECUTE: ROUTE_STATE_EXECUTE_READ,
+            ChatRoute.EXECUTE_READ: ROUTE_STATE_EXECUTE_READ,
+            ChatRoute.EXECUTE_WRITE: ROUTE_STATE_EXECUTE_WRITE,
+            ChatRoute.CLARIFY: ROUTE_STATE_CLARIFY,
+        }[route]
+        with self._session_factory() as db:
+            stored = (
+                self._new_inbox_service(db)
+                .set_natural_language_route_state(
+                    connector_id,
+                    inbound_id,
+                    expected_state=ROUTE_STATE_PENDING,
+                    new_state=route_state,
+                )
+            )
+        if not stored:
+            return RejectedTaskSubmission(
+                TaskSubmissionFailureCode.CHAT_ROUTE_UNAVAILABLE
+            )
+        return self._continue_routed_submission(
+            connector_id,
+            inbound_id,
+            route,
+            binding_id=context.binding_id,
+            conversation_id=context.conversation_id,
+        )
+
+    def _store_failed_route(
+        self,
+        connector_id: UUID,
+        inbound_id: UUID,
+    ) -> None:
+        with self._session_factory() as db:
+            self._new_inbox_service(
+                db
+            ).set_natural_language_route_state(
+                connector_id,
+                inbound_id,
+                expected_state=ROUTE_STATE_PENDING,
+                new_state=ROUTE_STATE_FAILED,
+            )
+
+    def _continue_routed_submission(
+        self,
+        connector_id: UUID,
+        inbound_id: UUID,
+        route: ChatRoute,
+        *,
+        binding_id: UUID | None,
+        conversation_id: UUID | None,
+    ) -> (
+        PreparedChatSubmission
+        | PreparedConversationSubmission
+        | _PersistedExecuteRoute
+        | RejectedTaskSubmission
+        | None
+    ):
+        if route in {
+            ChatRoute.EXECUTE,
+            ChatRoute.EXECUTE_READ,
+            ChatRoute.EXECUTE_WRITE,
+        }:
+            write_requested = route is ChatRoute.EXECUTE_WRITE
+            if binding_id is None and conversation_id is None:
+                return _PersistedExecuteRoute(
+                    None,
+                    None,
+                    write_requested=write_requested,
+                )
+            if binding_id is None or conversation_id is None:
+                return RejectedTaskSubmission(
+                    TaskSubmissionFailureCode.CHAT_TARGET_UNAVAILABLE
+                )
+            return _PersistedExecuteRoute(
+                binding_id,
+                conversation_id,
+                write_requested=write_requested,
+            )
+        if route not in {ChatRoute.CHAT, ChatRoute.CLARIFY}:
+            return RejectedTaskSubmission(
+                TaskSubmissionFailureCode.CHAT_ROUTE_UNAVAILABLE
+            )
+        if binding_id is None and conversation_id is None:
+            return RejectedTaskSubmission(
+                TaskSubmissionFailureCode.CHAT_CONVERSATION_REQUIRED
+            )
+        if binding_id is None or conversation_id is None:
+            return RejectedTaskSubmission(
+                TaskSubmissionFailureCode.CHAT_TARGET_UNAVAILABLE
+            )
+        if route is ChatRoute.CHAT and self._chat_adapter is None:
+            return RejectedTaskSubmission(
+                TaskSubmissionFailureCode.CHAT_DISABLED
+            )
+        try:
+            with self._session_factory() as db:
+                prepared = (
+                    self._new_inbox_service(db)
+                    .prepare_chat_submission(
+                        connector_id,
+                        inbound_id,
+                        route=route,
+                        expected_binding_id=binding_id,
+                        expected_conversation_id=conversation_id,
+                    )
+                )
+        except DomainError:
+            return RejectedTaskSubmission(
+                TaskSubmissionFailureCode.CHAT_TARGET_UNAVAILABLE
+            )
+        if prepared is None:
+            return RejectedTaskSubmission(
+                TaskSubmissionFailureCode.CHAT_TARGET_UNAVAILABLE
+            )
+        return prepared
 
     def _active_recovery_deferrals(self, now: float) -> frozenset[UUID]:
         return frozenset(
@@ -682,12 +1199,23 @@ class InboxRunner:
             )
         try:
             with self._session_factory() as db:
-                inbound_id = self._new_inbox_service(
-                    db
-                ).next_recoverable_inbound_id(
-                    self._connector_id,
-                    excluded_ids=self._active_recovery_deferrals(now),
+                service = self._new_inbox_service(db)
+                deferred = self._active_recovery_deferrals(now)
+                chat_inbound_id = (
+                    service.next_recoverable_chat_inbound_id(
+                        self._connector_id,
+                        excluded_ids=deferred,
+                    )
                 )
+                if chat_inbound_id is not None:
+                    inbound_id = chat_inbound_id
+                    recovering_chat = True
+                else:
+                    inbound_id = service.next_recoverable_inbound_id(
+                        self._connector_id,
+                        excluded_ids=deferred,
+                    )
+                    recovering_chat = False
         except Exception as error:
             return self._defer_recovery_lookup(error, now=now)
         self._recovery_query_attempts = 0
@@ -702,21 +1230,36 @@ class InboxRunner:
             )
 
         try:
-            prepared = self._prepare_task_submission(
-                self._connector_id,
-                inbound_id,
-            )
-            if prepared is None:
-                processed = self._process_task_creation(
-                    self._connector_id,
-                    inbound_id,
-                )
+            if recovering_chat:
+                with self._session_factory() as db:
+                    processed = (
+                        self._new_inbox_service(db).recover_chat_inbound(
+                            self._connector_id,
+                            inbound_id,
+                        )
+                    )
             else:
-                processed = self._process_task_creation(
+                prepared = self._prepare_task_submission(
                     self._connector_id,
                     inbound_id,
-                    prepared_submission=prepared,
                 )
+                if isinstance(prepared, PreparedChatSubmission):
+                    processed = self._process_chat_submission(
+                        self._connector_id,
+                        inbound_id,
+                        prepared,
+                    )
+                elif prepared is None:
+                    processed = self._process_task_creation(
+                        self._connector_id,
+                        inbound_id,
+                    )
+                else:
+                    processed = self._process_task_creation(
+                        self._connector_id,
+                        inbound_id,
+                        prepared_submission=prepared,
+                    )
         except Exception as error:
             return self._defer_recovery(
                 inbound_id,
@@ -852,7 +1395,13 @@ class InboxRunner:
             return self._record_error_summary(error)
 
         if recorded.outcome == "duplicate":
-            if recorded.command_status == "processing":
+            if (
+                recorded.command_status == "processing"
+                or (
+                    recorded.command_status == "received"
+                    and recorded.result_code == ROUTE_STATE_PENDING
+                )
+            ):
                 return InboxWorkerSummary(
                     outcome="duplicate_in_progress",
                     inbound_id=recorded.inbound_id,
@@ -887,7 +1436,13 @@ class InboxRunner:
             return self._process_error_summary(error, recorded.inbound_id)
 
         try:
-            if prepared is None:
+            if isinstance(prepared, PreparedChatSubmission):
+                processed = self._process_chat_submission(
+                    item.connector_id,
+                    recorded.inbound_id,
+                    prepared,
+                )
+            elif prepared is None:
                 processed = self._process_task_creation(
                     item.connector_id,
                     recorded.inbound_id,

@@ -11,9 +11,11 @@ from sqlalchemy.orm import sessionmaker
 
 from backend.channels.outbox_consumer import (
     ChannelOutboxConsumer,
+    _InvalidMessage,
     _render_natural_language_task_created,
     _render_safe_message,
     _render_task_success,
+    _change_summary,
     _task_status_message,
 )
 from backend.channels.task_intent import PreparedTaskSubmission
@@ -1915,6 +1917,30 @@ def test_project_task_notifications_keep_project_id_format():
     assert "对话：" not in success_text
 
 
+def test_change_summary_distinguishes_complete_incomplete_and_partial():
+    complete = SimpleNamespace(
+        metadata_json={
+            "status": "complete",
+            "added": ["a.txt"],
+            "modified": ["b.txt"],
+            "deleted": [],
+        }
+    )
+    incomplete = SimpleNamespace(
+        metadata_json={
+            "status": "incomplete",
+            "reason_code": "scan_time_limit",
+            "added": [],
+            "modified": [],
+            "deleted": [],
+        }
+    )
+    assert "新增 1，修改 1，删除 0" in _change_summary(complete)
+    partial = _change_summary(incomplete)
+    assert "核验不完整" in partial
+    assert "部分文件变化" in partial
+
+
 def test_projectless_task_notifications_use_conversation_title_not_none():
     task = _notification_task(project_id=None)
     title = "Architecture Review"
@@ -1976,3 +2002,121 @@ def test_conversation_management_response_renders_outbox_payload():
         _render_safe_message(claim)
         == "已新建并切换到聊天：文献检索"
     )
+
+
+def test_task_command_response_renders_only_owner_scoped_outbox_text():
+    claim = OutboxClaim(
+        outbox_id=uuid4(),
+        connector_id=uuid4(),
+        identity_id=uuid4(),
+        message_kind="inbound_task_command_response",
+        message_type="markdown",
+        dedupe_key=f"inbound-response:{uuid4()}",
+        payload_summary="**待审批任务**\nApproval ID：example",
+        task_id=None,
+        claim_owner="consumer",
+        claim_token=uuid4(),
+        attempt_count=1,
+        lease_expires_at=datetime.now(UTC) + timedelta(minutes=1),
+    )
+    assert _render_safe_message(claim) == claim.payload_summary
+
+    tampered = OutboxClaim(
+        outbox_id=claim.outbox_id,
+        connector_id=claim.connector_id,
+        identity_id=claim.identity_id,
+        message_kind=claim.message_kind,
+        message_type=claim.message_type,
+        dedupe_key=claim.dedupe_key,
+        payload_summary=claim.payload_summary,
+        task_id=uuid4(),
+        claim_owner=claim.claim_owner,
+        claim_token=claim.claim_token,
+        attempt_count=claim.attempt_count,
+        lease_expires_at=claim.lease_expires_at,
+    )
+    with pytest.raises(_InvalidMessage, match="unsupported_message_format"):
+        _render_safe_message(tampered)
+
+
+def test_chat_response_renders_bounded_outbox_text():
+    claim = OutboxClaim(
+        outbox_id=uuid4(),
+        connector_id=uuid4(),
+        identity_id=uuid4(),
+        message_kind="inbound_chat_response",
+        message_type="markdown",
+        dedupe_key=f"inbound-response:{uuid4()}",
+        payload_summary="普通聊天回答。",
+        task_id=None,
+        claim_owner="consumer",
+        claim_token=uuid4(),
+        attempt_count=1,
+        lease_expires_at=datetime.now(UTC) + timedelta(minutes=1),
+    )
+    assert _render_safe_message(claim) == "普通聊天回答。"
+
+    invalid = OutboxClaim(
+        outbox_id=claim.outbox_id,
+        connector_id=claim.connector_id,
+        identity_id=claim.identity_id,
+        message_kind=claim.message_kind,
+        message_type=claim.message_type,
+        dedupe_key=claim.dedupe_key,
+        payload_summary=claim.payload_summary,
+        task_id=uuid4(),
+        claim_owner=claim.claim_owner,
+        claim_token=claim.claim_token,
+        attempt_count=claim.attempt_count,
+        lease_expires_at=claim.lease_expires_at,
+    )
+    with pytest.raises(_InvalidMessage, match="unsupported_message_format"):
+        _render_safe_message(invalid)
+
+
+def test_chat_response_is_delivered_through_existing_consumer(
+    engine,
+    db,
+    user,
+    project,
+    remote_session,
+):
+    ids = _setup(db, user, project, remote_session)
+    _mark_initial_response_sent(db, ids)
+    service = ChannelInboxService(
+        db,
+        task_service=TaskService(db, SETTINGS),
+        templates=TEMPLATES,
+    )
+    recorded = service.record_inbound(
+        ids["connector_id"],
+        ids["platform_user_id"],
+        f"chat-consumer-{uuid4()}",
+        {
+            "name": "natural_language_task",
+            "version": 1,
+            "text": "普通聊天问题",
+        },
+    )
+    inbound = db.get(ChannelInboundMessage, recorded.inbound_id)
+    inbound.command_status = "completed"
+    inbound.result_code = "chat_responded"
+    db.commit()
+    with db.begin_nested():
+        enqueued = service.outbox_service.enqueue_chat_response(
+            inbound.id,
+            "**普通聊天回答**",
+        )
+    db.commit()
+    sender = FakeSender()
+
+    _consumer, result = _consume(
+        engine,
+        {**ids, "outbox_id": enqueued.outbox_id},
+        sender,
+    )
+
+    assert result.outcome == "sent"
+    assert sender.calls == [
+        (ids["platform_user_id"], "**普通聊天回答**")
+    ]

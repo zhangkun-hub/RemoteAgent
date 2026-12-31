@@ -51,6 +51,52 @@ def test_parse_status_command_returns_exact_inbox_schema():
     assert list(result) == ["name", "version", "task_id"]
 
 
+def test_parse_task_and_approval_commands_returns_exact_schema():
+    assert parse_command("/approvals") == {
+        "name": "approval_list",
+        "version": 1,
+    }
+    assert parse_command("/tasks") == {
+        "name": "task_list",
+        "version": 1,
+    }
+    approval_id = "ABCDEF01-2345-6789-ABCD-EF0123456789"
+    assert parse_command(f"/approve {approval_id}") == {
+        "name": "approval_decide",
+        "version": 1,
+        "approval_id": approval_id.lower(),
+        "approve": True,
+    }
+    assert parse_command(f"/reject {approval_id}") == {
+        "name": "approval_decide",
+        "version": 1,
+        "approval_id": approval_id.lower(),
+        "approve": False,
+    }
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "/approvals extra",
+        "/approvals ",
+        "/tasks extra",
+        "/approve",
+        "/approve not-a-uuid",
+        "/approve {" + str(uuid4()) + "}",
+        "/approve " + str(uuid4()) + " extra",
+        "/reject",
+        "/reject not-a-uuid",
+        "/reject " + str(uuid4()) + " extra",
+        "/APPROVE " + str(uuid4()),
+    ],
+)
+def test_invalid_task_and_approval_commands_are_rejected(command):
+    with pytest.raises(CommandParseError) as error:
+        parse_command(command)
+    assert error.value.error_code == "invalid_command"
+
+
 def test_template_limits_follow_inbox_service_policy():
     result = parse_command(_text(template_id="a" + "b" * 127))
     assert len(result["template_id"]) == 128

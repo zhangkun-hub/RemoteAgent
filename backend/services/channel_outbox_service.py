@@ -72,11 +72,27 @@ INBOUND_FAILURE_MESSAGES = {
     "task_conflict_or_policy": "无法创建任务：当前任务策略或状态不允许创建。",
     "task_failed": "无法创建任务。",
     "inbound_unauthorized": "当前企业微信身份或绑定用户不可用，无法创建任务。",
+    "chat_disabled": "普通聊天功能未启用，未创建任务。",
+    "chat_route_unavailable": (
+        "暂时无法判断该消息是普通聊天还是执行任务，"
+        "未创建任务，请稍后重试。"
+    ),
+    "chat_conversation_required": (
+        "当前没有活动聊天，请先使用 /new 创建聊天。"
+    ),
+    "chat_target_unavailable": (
+        "原聊天目标已变化或不可用，未创建任务，请重新发送。"
+    ),
     "task_intent_timeout": "自然语言任务解析超时，未创建任务，请稍后重试。",
     "task_intent_unavailable": "自然语言任务解析暂不可用，未创建任务。",
     "invalid_task_intent": "无法识别该任务提交内容，请说明要执行的任务和已登记 Project。",
     "project_not_found": "未找到可用的已登记 Project，请提供准确的 Project 名称或完整路径。",
     "project_ambiguous": "匹配到多个 Project，请提供更明确的 Project 名称或完整路径。",
+      "project_required": "当前没有默认 Project。请先切换 Project，或在任务中明确指定 Project。",
+      "project_inactive": "目标 Project 已归档，请先恢复项目或切换到 active Project。",
+    "project_write_disabled": "Project 文件写入功能当前已关闭，未创建写入任务。",
+    "project_write_requires_managed": "只有 RemoteAgent 专用 managed Project 允许写入；mapped Project 始终只读。",
+    "project_path_unsafe": "Project 路径未通过安全检查，未创建写入任务。",
     "session_not_found": "未找到该项目下可用的 active Session，请先通过 Mobile Web 创建 Session，或明确提供已有 Session。",
     "session_ambiguous": "当前 Project 存在多个 active Session，请明确选择要使用的 Session。",
     "session_project_mismatch": "指定的 Session 不属于该 Project，请重新选择 Session。",
@@ -359,6 +375,73 @@ class ChannelOutboxService:
         message_type: str = "markdown",
     ) -> OutboxEnqueueResult:
         """Queue a bounded, redacted response to a chat-management request."""
+        return self._enqueue_text_response(
+            inbound_id,
+            text,
+            message_kind="inbound_conversation_management",
+            message_type=message_type,
+            allowed_statuses=frozenset({"completed"}),
+        )
+
+    def enqueue_project_management_response(
+        self,
+        inbound_id: UUID,
+        text: str,
+        *,
+        message_type: str = "markdown",
+    ) -> OutboxEnqueueResult:
+        """Queue a bounded, redacted response to Project management."""
+        return self._enqueue_text_response(
+            inbound_id,
+            text,
+            message_kind="inbound_project_management",
+            message_type=message_type,
+            allowed_statuses=frozenset({"completed"}),
+        )
+
+    def enqueue_task_command_response(
+        self,
+        inbound_id: UUID,
+        text: str,
+        *,
+        message_type: str = "markdown",
+    ) -> OutboxEnqueueResult:
+        """Queue a bounded, redacted task or approval command response."""
+        return self._enqueue_text_response(
+            inbound_id,
+            text,
+            message_kind="inbound_task_command_response",
+            message_type=message_type,
+            allowed_statuses=frozenset({"completed"}),
+        )
+
+    def enqueue_chat_response(
+        self,
+        inbound_id: UUID,
+        text: str,
+        *,
+        message_type: str = "markdown",
+    ) -> OutboxEnqueueResult:
+        """Queue one bounded, redacted response to ordinary chat."""
+        return self._enqueue_text_response(
+            inbound_id,
+            text,
+            message_kind="inbound_chat_response",
+            message_type=message_type,
+            allowed_statuses=frozenset(
+                {"completed", "failed", "rejected"}
+            ),
+        )
+
+    def _enqueue_text_response(
+        self,
+        inbound_id: UUID,
+        text: str,
+        *,
+        message_kind: str,
+        message_type: str,
+        allowed_statuses: frozenset[str],
+    ) -> OutboxEnqueueResult:
         self._require_caller_transaction()
         inbound = self.db.scalar(
             select(ChannelInboundMessage)
@@ -371,22 +454,22 @@ class ChannelOutboxService:
             inbound.connector_id,
             message_type,
         )
-        if inbound.command_status != "completed":
+        if inbound.command_status not in allowed_statuses:
             raise DomainError(
                 409,
-                "Conversation management response requires completed inbound",
+                "Inbound status does not permit this response",
             )
         identity = self.db.get(ChannelIdentity, inbound.identity_id)
         if identity is None or identity.connector_id != inbound.connector_id:
             raise DomainError(409, "Inbound identity relationship is inconsistent")
         payload = redact_text(text).strip()
         if not payload:
-            raise DomainError(422, "Conversation management response is empty")
+            raise DomainError(422, "Command response is empty")
         payload = payload[:4000]
         outbox = ChannelOutboxMessage(
             connector_id=inbound.connector_id,
             identity_id=inbound.identity_id,
-            message_kind="inbound_conversation_management",
+            message_kind=message_kind,
             message_type=message_type,
             dedupe_key=f"inbound-response:{inbound.id}",
             source_inbound_message_id=inbound.id,

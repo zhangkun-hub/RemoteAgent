@@ -317,7 +317,12 @@ def _render_safe_message(
         if claim.task_id is not None or payload is not None:
             raise _InvalidMessage("unsupported_message_format")
         return _TASK_UNAVAILABLE_MESSAGE
-    if kind == "inbound_conversation_management":
+    if kind in {
+        "inbound_conversation_management",
+        "inbound_project_management",
+        "inbound_task_command_response",
+        "inbound_chat_response",
+    }:
         if (
             claim.task_id is not None
             or not isinstance(payload, str)

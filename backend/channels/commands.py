@@ -16,6 +16,18 @@ _TEMPLATE_ID = re.compile(r"[a-z0-9][a-z0-9_.-]{0,127}")
 _SELECTOR_INDEX = re.compile(r"[1-9][0-9]{0,8}")
 
 
+def _selector(value: str) -> str:
+    selector = value.strip()
+    if not selector or len(selector) > 1024:
+        raise CommandParseError()
+    if _UUID_TOKEN.fullmatch(selector):
+        try:
+            return str(UUID(selector.lower()))
+        except ValueError:
+            raise CommandParseError() from None
+    return selector
+
+
 class CommandParseError(ValueError):
     """Fixed command error that never embeds the original message."""
 
@@ -44,6 +56,90 @@ def parse_command(text: str) -> dict[str, Any]:
         return {"name": "conversation_archive", "version": 1}
     if text == "/help":
         return {"name": "conversation_help", "version": 1}
+    if text == "/projects":
+        return {
+            "name": "project_list",
+            "version": 1,
+            "status": "all",
+        }
+    if text.startswith("/projects "):
+        status = text[10:].strip()
+        if status not in {"active", "archived", "all"}:
+            raise CommandParseError()
+        return {
+            "name": "project_list",
+            "version": 1,
+            "status": status,
+        }
+    if text == "/project":
+        return {"name": "project_current", "version": 1}
+    if text == "/project clear":
+        return {"name": "project_clear", "version": 1}
+    if text.startswith("/project create "):
+        payload = text[16:].strip()
+        if not payload:
+            raise CommandParseError()
+        if "|" in payload:
+            name, root_path = (part.strip() for part in payload.split("|", 1))
+            if not name or not root_path:
+                raise CommandParseError()
+        else:
+            name, root_path = payload, None
+        if not name or len(name) > 160:
+            raise CommandParseError()
+        return {
+            "name": "project_create",
+            "version": 1,
+            "project_name": name,
+            "root_path": root_path,
+        }
+    if text.startswith("/project switch "):
+        return {
+            "name": "project_switch",
+            "version": 1,
+            "selector": _selector(text[16:]),
+        }
+    if text.startswith("/project archive "):
+        return {
+            "name": "project_archive",
+            "version": 1,
+            "selector": _selector(text[17:]),
+        }
+    if text.startswith("/project restore "):
+        return {
+            "name": "project_restore",
+            "version": 1,
+            "selector": _selector(text[17:]),
+        }
+    if text.startswith("/project rename "):
+        payload = text[16:].strip()
+        if "|" in payload:
+            selector_raw, new_name = (
+                part.strip() for part in payload.split("|", 1)
+            )
+        else:
+            parts = payload.split(None, 1)
+            if len(parts) != 2:
+                raise CommandParseError()
+            selector_raw, new_name = parts
+        if not new_name or len(new_name) > 160:
+            raise CommandParseError()
+        return {
+            "name": "project_rename",
+            "version": 1,
+            "selector": _selector(selector_raw),
+            "new_name": new_name,
+        }
+    if text.startswith("/project "):
+        return {
+            "name": "project_detail",
+            "version": 1,
+            "selector": _selector(text[9:]),
+        }
+    if text == "/approvals":
+        return {"name": "approval_list", "version": 1}
+    if text == "/tasks":
+        return {"name": "task_list", "version": 1}
     if text == "/new":
         return {"name": "conversation_new", "version": 1, "title": None}
     if text.startswith("/new "):
@@ -123,5 +219,18 @@ def parse_command(text: str) -> dict[str, Any]:
             "name": "status",
             "version": 1,
             "task_id": task_id,
+        }
+    if parts[0] in {"/approve", "/reject"}:
+        if len(parts) != 2 or not _UUID_TOKEN.fullmatch(parts[1]):
+            raise CommandParseError()
+        try:
+            approval_id = str(UUID(parts[1].lower()))
+        except ValueError:
+            raise CommandParseError() from None
+        return {
+            "name": "approval_decide",
+            "version": 1,
+            "approval_id": approval_id,
+            "approve": parts[0] == "/approve",
         }
     raise CommandParseError()

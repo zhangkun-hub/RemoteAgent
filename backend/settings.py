@@ -138,6 +138,17 @@ class Settings(BaseSettings):
         ge=128,
         le=2048,
     )
+    deepseek_chat_enabled: bool = False
+    deepseek_chat_timeout_seconds: float = Field(
+        default=30.0,
+        gt=0,
+        le=60,
+    )
+    deepseek_chat_max_output_tokens: int = Field(
+        default=1024,
+        ge=128,
+        le=2048,
+    )
 
     @field_validator(
         "connector_runtime_poll_interval_seconds",
@@ -145,6 +156,8 @@ class Settings(BaseSettings):
         "conversation_history_max_message_chars",
         "deepseek_task_intent_timeout_seconds",
         "deepseek_task_intent_max_output_tokens",
+        "deepseek_chat_timeout_seconds",
+        "deepseek_chat_max_output_tokens",
         mode="before",
     )
     @classmethod

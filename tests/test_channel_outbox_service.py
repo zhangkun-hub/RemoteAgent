@@ -259,6 +259,121 @@ def test_enqueue_requires_caller_transaction_and_duplicate_conflict_is_strict(
     assert message_type.value.status_code == 422
 
 
+def test_task_command_response_is_bounded_redacted_and_uses_dedicated_kind(
+    db,
+    user,
+    project,
+    remote_session,
+):
+    connector, identity, service, _command = _setup(
+        db,
+        user,
+        project,
+        remote_session,
+    )
+    recorded = service.record_inbound(
+        connector.id,
+        identity.platform_user_id,
+        "task-command-response",
+        {"name": "task_list", "version": 1},
+    )
+    inbound = db.get(ChannelInboundMessage, recorded.inbound_id)
+    inbound.command_status = "completed"
+    inbound.result_code = "tasks_listed"
+    db.commit()
+
+    with db.begin_nested():
+        created = service.outbox_service.enqueue_task_command_response(
+            inbound.id,
+            "safe api_key=SECRET_VALUE " + "x" * 5000,
+        )
+
+    outbox = db.get(ChannelOutboxMessage, created.outbox_id)
+    assert created.outcome == "created"
+    assert outbox is not None
+    assert outbox.message_kind == "inbound_task_command_response"
+    assert outbox.message_type == "markdown"
+    assert outbox.task_id is None
+    assert "SECRET_VALUE" not in outbox.payload_summary
+    assert "[REDACTED]" in outbox.payload_summary
+    assert len(outbox.payload_summary) == 4000
+
+
+def test_task_command_response_rejects_empty_text(
+    db,
+    user,
+    project,
+    remote_session,
+):
+    connector, identity, service, _command = _setup(
+        db,
+        user,
+        project,
+        remote_session,
+    )
+    recorded = service.record_inbound(
+        connector.id,
+        identity.platform_user_id,
+        "empty-task-command-response",
+        {"name": "approval_list", "version": 1},
+    )
+    inbound = db.get(ChannelInboundMessage, recorded.inbound_id)
+    inbound.command_status = "completed"
+    inbound.result_code = "approvals_listed"
+    db.commit()
+
+    with pytest.raises(DomainError) as error:
+        with db.begin_nested():
+            service.outbox_service.enqueue_task_command_response(
+                inbound.id,
+                "   ",
+            )
+    assert error.value.status_code == 422
+    assert _count(db, ChannelOutboxMessage) == 0
+
+
+def test_chat_response_uses_dedicated_kind_redaction_and_terminal_status(
+    db,
+    user,
+    project,
+    remote_session,
+):
+    connector, identity, service, _command = _setup(
+        db,
+        user,
+        project,
+        remote_session,
+    )
+    recorded = service.record_inbound(
+        connector.id,
+        identity.platform_user_id,
+        "chat-response-outbox",
+        {
+            "name": "natural_language_task",
+            "version": 1,
+            "text": "普通聊天问题",
+        },
+    )
+    inbound = db.get(ChannelInboundMessage, recorded.inbound_id)
+    inbound.command_status = "failed"
+    inbound.result_code = "chat_timeout"
+    db.commit()
+
+    with db.begin_nested():
+        created = service.outbox_service.enqueue_chat_response(
+            inbound.id,
+            "api_key=SECRET_CHAT_VALUE " + "x" * 5000,
+        )
+
+    outbox = db.get(ChannelOutboxMessage, created.outbox_id)
+    assert outbox is not None
+    assert outbox.message_kind == "inbound_chat_response"
+    assert outbox.task_id is None
+    assert "SECRET_CHAT_VALUE" not in outbox.payload_summary
+    assert "[REDACTED]" in outbox.payload_summary
+    assert len(outbox.payload_summary) == 4000
+
+
 def test_task_event_whitelist_uses_link_identity_and_never_copies_content(
     db, user, project, remote_session
 ):

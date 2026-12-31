@@ -30,6 +30,7 @@ from backend.channels.connector_control import (
     REPORTED_STATES,
 )
 from backend.channels.deepseek_task_intent import DeepSeekTaskIntentInterpreter
+from backend.channels.deepseek_chat import DeepSeekChatAdapter
 from backend.channels.inbox_runner import InboxRunner
 from backend.channels.outbox_consumer import ChannelOutboxConsumer
 from backend.channels.outbox_runner import OutboxRunner
@@ -1457,6 +1458,22 @@ def build_connector_runtime(
         if settings.deepseek_task_intent_enabled
         else None
     )
+    chat_adapter = (
+        DeepSeekChatAdapter(
+            model=settings.codex_deepseek_model,
+            credential_store=credential_store,
+            timeout_seconds=(
+                settings.deepseek_chat_timeout_seconds
+            ),
+            max_output_tokens=(
+                settings.deepseek_chat_max_output_tokens
+            ),
+            proxy_url=settings.codex_proxy_url,
+            no_proxy=settings.codex_no_proxy,
+        )
+        if settings.deepseek_chat_enabled
+        else None
+    )
     inbox_runner = InboxRunner(
         session_factory,
         connector_id,
@@ -1464,6 +1481,8 @@ def build_connector_runtime(
         settings=settings,
         event_sink=inbox_event_sink,
         task_intent_interpreter=task_intent_interpreter,
+        chat_adapter=chat_adapter,
+        natural_language_routing_enabled=True,
     )
 
     def log_sdk_event(event_code: str) -> None:

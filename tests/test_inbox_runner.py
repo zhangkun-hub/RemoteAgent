@@ -2639,6 +2639,10 @@ def test_managed_identity_without_active_binding_prompts_instead_of_m3(
             "m47a-no-active",
             "请分析一个普通问题。",
         )
+        results["no_active_chat_words"] = await send(
+            "m47a-no-active-chat-words",
+            "测试普通消息：当前没有活动聊天。",
+        )
         results["restore"] = await send(
             "m47a-restore",
             "恢复之前归档的归档目标聊天。",
@@ -2675,6 +2679,11 @@ def test_managed_identity_without_active_binding_prompts_instead_of_m3(
     assert results["archive"].result_code == "conversation_archived"
     assert results["no_active"].outcome == "completed"
     assert results["no_active"].result_code == "conversation_clarification"
+    assert results["no_active_chat_words"].outcome == "completed"
+    assert (
+        results["no_active_chat_words"].result_code
+        == "conversation_clarification"
+    )
     assert results["restore"].result_code == "conversation_restored"
     assert results["restored_message"].result_code == "task_created"
     assert results["natural_new"].result_code == "conversation_created"
@@ -2684,24 +2693,28 @@ def test_managed_identity_without_active_binding_prompts_instead_of_m3(
     with inbox_env.session_factory() as db:
         tasks = list(db.scalars(select(Task)))
         assert {task.project_id for task in tasks} == {None}
-        no_active_link = db.scalar(
-            select(ChannelTaskLink.id).where(
-                ChannelTaskLink.origin_inbound_message_id
-                == results["no_active"].inbound_id
+        for result_key in ("no_active", "no_active_chat_words"):
+            no_active_link = db.scalar(
+                select(ChannelTaskLink.id).where(
+                    ChannelTaskLink.origin_inbound_message_id
+                    == results[result_key].inbound_id
+                )
             )
-        )
-        assert no_active_link is None
-        no_active_outbox = db.scalar(
-            select(ChannelOutboxMessage).where(
-                ChannelOutboxMessage.source_inbound_message_id
-                == results["no_active"].inbound_id
+            assert no_active_link is None
+            no_active_outbox = db.scalar(
+                select(ChannelOutboxMessage).where(
+                    ChannelOutboxMessage.source_inbound_message_id
+                    == results[result_key].inbound_id
+                )
             )
-        )
-        assert no_active_outbox.message_kind == "inbound_conversation_management"
-        assert no_active_outbox.payload_summary == (
-            NO_ACTIVE_CONVERSATION_MESSAGE
-        )
-        assert no_active_outbox.task_id is None
+            assert (
+                no_active_outbox.message_kind
+                == "inbound_conversation_management"
+            )
+            assert no_active_outbox.payload_summary == (
+                NO_ACTIVE_CONVERSATION_MESSAGE
+            )
+            assert no_active_outbox.task_id is None
         conversations = list(
             db.scalars(
                 select(Conversation).where(

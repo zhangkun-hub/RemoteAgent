@@ -10,6 +10,8 @@ from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from backend.channels.chat import CHAT_RESPONSE_CHARACTER_LIMIT
+from backend.security.redaction import redact_text
 from backend.services.conversation_projection import (
     ASSISTANT_CONTENT_LIMIT,
     project_task_assistant_message,
@@ -78,6 +80,14 @@ class ConversationTurnResult:
     @property
     def approval_status(self) -> str:
         return self.approval.status
+
+
+@dataclass(frozen=True)
+class ConversationChatTurn:
+    conversation_id: UUID
+    user_message: ConversationMessage
+    assistant_message: ConversationMessage
+    created: bool
 
 
 @dataclass(frozen=True)
@@ -457,6 +467,283 @@ class ConversationMessageService:
             client_message_id=normalized_client_id,
             source_inbound_message_id=source_inbound_message_id,
             workspace_root=preflight.workspace_root,
+        )
+
+    def _assistant_for_chat_user(
+        self,
+        user_message: ConversationMessage,
+    ) -> ConversationMessage:
+        assistant = self.db.scalar(
+            select(ConversationMessage)
+            .where(
+                ConversationMessage.conversation_id
+                == user_message.conversation_id,
+                ConversationMessage.sequence
+                == user_message.sequence + 1,
+                ConversationMessage.role == "assistant",
+                ConversationMessage.task_id.is_(None),
+            )
+            .execution_options(populate_existing=True)
+        )
+        if assistant is None:
+            raise DomainError(409, "conversation_turn_incomplete")
+        return assistant
+
+    def get_chat_turn_for_inbound(
+        self,
+        user: User,
+        inbound_id: UUID,
+    ) -> ConversationChatTurn | None:
+        user_message = self.db.scalar(
+            select(ConversationMessage)
+            .join(
+                Conversation,
+                Conversation.id
+                == ConversationMessage.conversation_id,
+            )
+            .where(
+                Conversation.user_id == user.id,
+                ConversationMessage.source_inbound_message_id == inbound_id,
+                ConversationMessage.role == "user",
+                ConversationMessage.task_id.is_(None),
+            )
+            .execution_options(populate_existing=True)
+        )
+        if user_message is None:
+            return None
+        assistant = self._assistant_for_chat_user(user_message)
+        return ConversationChatTurn(
+            conversation_id=user_message.conversation_id,
+            user_message=user_message,
+            assistant_message=assistant,
+            created=False,
+        )
+
+    def begin_chat_turn(
+        self,
+        user: User,
+        conversation_id: UUID,
+        *,
+        content: str,
+        client_message_id: str,
+        source_inbound_message_id: UUID,
+    ) -> ConversationChatTurn:
+        """Persist one taskless user message and pending assistant message."""
+        normalized_content = self._normalize_content(content)
+        normalized_client_id = self._normalize_client_id(
+            client_message_id
+        )
+        if not isinstance(source_inbound_message_id, UUID):
+            raise DomainError(
+                422,
+                "source_inbound_message_id must be a UUID",
+            )
+        try:
+            with transaction(self.db):
+                conversation = self._owned_conversation(
+                    user,
+                    conversation_id,
+                    active_only=True,
+                    reserve_write=True,
+                )
+                existing = self.db.scalar(
+                    select(ConversationMessage)
+                    .where(
+                        ConversationMessage.conversation_id
+                        == conversation.id,
+                        ConversationMessage.client_message_id
+                        == normalized_client_id,
+                    )
+                    .execution_options(populate_existing=True)
+                )
+                if existing is not None:
+                    if (
+                        existing.role != "user"
+                        or existing.content != normalized_content
+                        or existing.source_inbound_message_id
+                        != source_inbound_message_id
+                        or existing.task_id is not None
+                    ):
+                        raise DomainError(409, "idempotency_conflict")
+                    assistant = self._assistant_for_chat_user(existing)
+                    return ConversationChatTurn(
+                        conversation_id=conversation.id,
+                        user_message=existing,
+                        assistant_message=assistant,
+                        created=False,
+                    )
+
+                pending_assistant = self.db.scalar(
+                    select(ConversationMessage.id)
+                    .where(
+                        ConversationMessage.conversation_id
+                        == conversation.id,
+                        ConversationMessage.role == "assistant",
+                        ConversationMessage.status == "pending",
+                    )
+                    .limit(1)
+                )
+                active_task = self.db.scalar(
+                    select(Task.id)
+                    .join(
+                        ConversationMessage,
+                        ConversationMessage.task_id == Task.id,
+                    )
+                    .where(
+                        ConversationMessage.conversation_id
+                        == conversation.id,
+                        Task.status.in_(_ACTIVE_TASK_STATUSES),
+                    )
+                    .limit(1)
+                )
+                if pending_assistant is not None or active_task is not None:
+                    raise DomainError(409, "conversation_busy")
+
+                last_sequence = (
+                    self.db.scalar(
+                        select(func.max(ConversationMessage.sequence)).where(
+                            ConversationMessage.conversation_id
+                            == conversation.id
+                        )
+                    )
+                    or 0
+                )
+                now = utc_now()
+                user_message = ConversationMessage(
+                    conversation_id=conversation.id,
+                    sequence=last_sequence + 1,
+                    role="user",
+                    content=normalized_content,
+                    status="completed",
+                    task_id=None,
+                    client_message_id=normalized_client_id,
+                    source_inbound_message_id=source_inbound_message_id,
+                    created_at=now,
+                    updated_at=now,
+                )
+                assistant_message = ConversationMessage(
+                    conversation_id=conversation.id,
+                    sequence=last_sequence + 2,
+                    role="assistant",
+                    content="",
+                    status="pending",
+                    task_id=None,
+                    created_at=now,
+                    updated_at=now,
+                )
+                self.db.add_all([user_message, assistant_message])
+                conversation.last_message_at = now
+                conversation.updated_at = now
+                self.db.flush()
+                return ConversationChatTurn(
+                    conversation_id=conversation.id,
+                    user_message=user_message,
+                    assistant_message=assistant_message,
+                    created=True,
+                )
+        except IntegrityError as exc:
+            raise DomainError(
+                409,
+                "Conversation update conflicted; refresh and retry",
+            ) from exc
+
+    @staticmethod
+    def _normalize_chat_assistant_content(content: object) -> str:
+        if not isinstance(content, str):
+            raise DomainError(422, "Chat response must be a string")
+        normalized = redact_text(content).strip()
+        if not normalized:
+            raise DomainError(422, "Chat response cannot be empty")
+        if len(normalized) > CHAT_RESPONSE_CHARACTER_LIMIT:
+            raise DomainError(422, "Chat response is too long")
+        return normalized
+
+    def _transition_chat_assistant(
+        self,
+        user: User,
+        message_id: UUID,
+        *,
+        status: str,
+        content: str,
+        metadata: dict,
+    ) -> ConversationMessage:
+        normalized = self._normalize_chat_assistant_content(content)
+        with transaction(self.db):
+            message = self._owned_message(user, message_id)
+            if message.role != "assistant" or message.task_id is not None:
+                raise DomainError(
+                    409,
+                    "Chat assistant message is inconsistent",
+                )
+            if message.status == status:
+                if message.content == normalized:
+                    return message
+                raise DomainError(409, "Chat message already finalized")
+            if message.status != "pending":
+                raise DomainError(409, "Chat message was already finalized")
+            changed = self.db.execute(
+                update(ConversationMessage)
+                .where(
+                    ConversationMessage.id == message.id,
+                    ConversationMessage.role == "assistant",
+                    ConversationMessage.status == "pending",
+                    ConversationMessage.task_id.is_(None),
+                )
+                .values(
+                    status=status,
+                    content=normalized,
+                    metadata_json=metadata,
+                    updated_at=utc_now(),
+                )
+            )
+            if changed.rowcount != 1:
+                raise DomainError(
+                    409,
+                    "Chat message changed concurrently",
+                )
+            self.db.refresh(message)
+        return message
+
+    def complete_chat_assistant(
+        self,
+        user: User,
+        message_id: UUID,
+        *,
+        content: str,
+        result_code: str,
+    ) -> ConversationMessage:
+        return self._transition_chat_assistant(
+            user,
+            message_id,
+            status="completed",
+            content=content,
+            metadata={
+                "mode": "chat",
+                "result_code": result_code,
+            },
+        )
+
+    def fail_chat_assistant(
+        self,
+        user: User,
+        message_id: UUID,
+        *,
+        content: str,
+        result_code: str,
+        error_code: str | None = None,
+    ) -> ConversationMessage:
+        metadata = {
+            "mode": "chat",
+            "result_code": result_code,
+        }
+        if error_code is not None:
+            metadata["error_code"] = error_code
+        return self._transition_chat_assistant(
+            user,
+            message_id,
+            status="failed",
+            content=content,
+            metadata=metadata,
         )
 
     def append_user_message(

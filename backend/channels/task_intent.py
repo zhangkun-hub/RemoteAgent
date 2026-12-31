@@ -204,6 +204,8 @@ class TaskTargetResolutionCode(StrEnum):
     RESOLVED = "resolved"
     PROJECT_NOT_FOUND = "project_not_found"
     PROJECT_AMBIGUOUS = "project_ambiguous"
+    PROJECT_REQUIRED = "project_required"
+    PROJECT_INACTIVE = "project_inactive"
     SESSION_NOT_FOUND = "session_not_found"
     SESSION_AMBIGUOUS = "session_ambiguous"
     SESSION_PROJECT_MISMATCH = "session_project_mismatch"
@@ -213,11 +215,19 @@ class TaskTargetResolutionCode(StrEnum):
 
 class TaskSubmissionFailureCode(StrEnum):
     INBOUND_UNAUTHORIZED = "inbound_unauthorized"
+    CHAT_DISABLED = "chat_disabled"
+    CHAT_ROUTE_UNAVAILABLE = "chat_route_unavailable"
+    CHAT_CONVERSATION_REQUIRED = "chat_conversation_required"
+    CHAT_TARGET_UNAVAILABLE = "chat_target_unavailable"
     TASK_INTENT_TIMEOUT = "task_intent_timeout"
     TASK_INTENT_UNAVAILABLE = "task_intent_unavailable"
     INVALID_TASK_INTENT = "invalid_task_intent"
     PROJECT_NOT_FOUND = "project_not_found"
     PROJECT_AMBIGUOUS = "project_ambiguous"
+    PROJECT_REQUIRED = "project_required"
+    PROJECT_INACTIVE = "project_inactive"
+    PROJECT_WRITE_DISABLED = "project_write_disabled"
+    PROJECT_WRITE_REQUIRES_MANAGED = "project_write_requires_managed"
     SESSION_NOT_FOUND = "session_not_found"
     SESSION_AMBIGUOUS = "session_ambiguous"
     SESSION_PROJECT_MISMATCH = "session_project_mismatch"
@@ -238,6 +248,8 @@ class RejectedTaskSubmission:
     @property
     def outcome(self) -> str:
         if self.code in {
+            TaskSubmissionFailureCode.CHAT_DISABLED,
+            TaskSubmissionFailureCode.CHAT_ROUTE_UNAVAILABLE,
             TaskSubmissionFailureCode.TASK_INTENT_TIMEOUT,
             TaskSubmissionFailureCode.TASK_INTENT_UNAVAILABLE,
         }:

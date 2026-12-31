@@ -40,7 +40,7 @@ class ConversationContextMessage:
 @dataclass(frozen=True)
 class ConversationContext:
     conversation_id: UUID | None
-    current_task_id: UUID
+    current_task_id: UUID | None
     current_user_sequence: int | None
     history_messages: tuple[ConversationContextMessage, ...]
     history_text: str
@@ -80,7 +80,7 @@ class ConversationContextBuilder:
     def _empty(
         *,
         conversation_id: UUID | None,
-        current_task_id: UUID,
+        current_task_id: UUID | None,
         current_user_sequence: int | None,
     ) -> ConversationContext:
         return ConversationContext(
@@ -291,9 +291,24 @@ class ConversationContextBuilder:
         *,
         conversation_id: UUID,
         owner_id: UUID,
-        current_task_id: UUID,
-        current_user_sequence: int,
+        current_task_id: UUID | None,
+        before_sequence: int | None,
     ) -> list[_EligibleRound]:
+        task_conditions = [
+            ConversationMessage.conversation_id == conversation_id,
+            ConversationMessage.task_id.is_not(None),
+            ConversationMessage.role.in_(("user", "assistant")),
+            Task.user_id == owner_id,
+            SessionRecord.conversation_id == conversation_id,
+        ]
+        if before_sequence is not None:
+            task_conditions.append(
+                ConversationMessage.sequence < before_sequence
+            )
+        if current_task_id is not None:
+            task_conditions.append(
+                ConversationMessage.task_id != current_task_id
+            )
         rows = list(
             self.db.execute(
                 select(ConversationMessage, Task)
@@ -302,17 +317,7 @@ class ConversationContextBuilder:
                     SessionRecord,
                     Task.session_id == SessionRecord.id,
                 )
-                .where(
-                    ConversationMessage.conversation_id
-                    == conversation_id,
-                    ConversationMessage.sequence
-                    < current_user_sequence,
-                    ConversationMessage.task_id.is_not(None),
-                    ConversationMessage.task_id != current_task_id,
-                    ConversationMessage.role.in_(("user", "assistant")),
-                    Task.user_id == owner_id,
-                    SessionRecord.conversation_id == conversation_id,
-                )
+                .where(*task_conditions)
                 .order_by(ConversationMessage.sequence.asc())
             )
         )
@@ -355,8 +360,102 @@ class ConversationContextBuilder:
                     assistant=assistant_message,
                 )
             )
+
+        chat_conditions = [
+            ConversationMessage.conversation_id == conversation_id,
+            ConversationMessage.task_id.is_(None),
+            ConversationMessage.role.in_(("user", "assistant")),
+            ConversationMessage.status == "completed",
+        ]
+        if before_sequence is not None:
+            chat_conditions.append(
+                ConversationMessage.sequence < before_sequence
+            )
+        chat_messages = list(
+            self.db.scalars(
+                select(ConversationMessage)
+                .where(*chat_conditions)
+                .order_by(ConversationMessage.sequence.asc())
+            )
+        )
+        pending_user: ConversationMessage | None = None
+        for message in chat_messages:
+            if not message.content.strip():
+                pending_user = None
+                continue
+            if message.role == "user":
+                pending_user = message
+                continue
+            if (
+                pending_user is not None
+                and message.sequence == pending_user.sequence + 1
+            ):
+                rounds.append(
+                    _EligibleRound(
+                        user=pending_user,
+                        assistant=message,
+                    )
+                )
+            pending_user = None
+
         rounds.sort(key=lambda item: item.user.sequence)
         return rounds
+
+    def build_for_conversation(
+        self,
+        conversation_id: UUID,
+        owner_id: UUID,
+        *,
+        before_sequence: int | None = None,
+    ) -> ConversationContext:
+        """Return completed history for one Conversation before a sequence."""
+        with self.db.no_autoflush:
+            conversation = self.db.get(Conversation, conversation_id)
+            if conversation is None or conversation.user_id != owner_id:
+                raise DomainError(
+                    409,
+                    "Conversation ownership is inconsistent",
+                )
+            eligible_rounds = self._eligible_rounds(
+                conversation_id=conversation.id,
+                owner_id=owner_id,
+                current_task_id=None,
+                before_sequence=before_sequence,
+            )
+            rendered_rounds, truncated = self._fit_history(
+                eligible_rounds
+            )
+            history_messages = tuple(
+                message
+                for round_item in rendered_rounds
+                for message in (
+                    round_item.user,
+                    round_item.assistant,
+                )
+            )
+            history_text = self._render_rounds(rendered_rounds)
+            return ConversationContext(
+                conversation_id=conversation.id,
+                current_task_id=None,
+                current_user_sequence=before_sequence,
+                history_messages=history_messages,
+                history_text=history_text,
+                included_message_count=len(history_messages),
+                included_round_count=len(rendered_rounds),
+                first_sequence=(
+                    history_messages[0].sequence
+                    if history_messages
+                    else None
+                ),
+                last_sequence=(
+                    history_messages[-1].sequence
+                    if history_messages
+                    else None
+                ),
+                history_char_count=len(history_text),
+                truncated=truncated,
+                has_history=bool(history_messages),
+            )
 
     def build_for_task(self, task_id: UUID) -> ConversationContext:
         """Return immutable prior successful turns for one Task."""
@@ -410,7 +509,7 @@ class ConversationContextBuilder:
                 conversation_id=conversation.id,
                 owner_id=task.user_id,
                 current_task_id=task.id,
-                current_user_sequence=current_user_message.sequence,
+                before_sequence=current_user_message.sequence,
             )
             rendered_rounds, truncated = self._fit_history(
                 eligible_rounds

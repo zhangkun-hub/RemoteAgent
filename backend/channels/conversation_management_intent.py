@@ -9,29 +9,24 @@ from backend.services.conversation_management_service import (
 )
 
 _PUNCTUATION = "。！？.!?，,；;"
-_MANAGEMENT_WORDS = (
+_CREATE_WORDS = (
     "新建",
     "新开",
     "创建",
     "另外开",
     "再开",
     "开一个",
+)
+_SWITCH_WORDS = (
     "切换",
     "切到",
     "回到",
     "返回",
     "打开",
     "进入",
-    "归档",
-    "恢复",
-    "改名",
-    "重命名",
-    "命名",
-    "有哪些",
-    "列出",
-    "查看",
-    "当前",
 )
+_RENAME_WORDS = ("改名", "重命名", "命名")
+_HELP_WORDS = ("帮助", "怎么用", "有什么命令", "命令列表")
 _CHAT_WORDS = ("聊天", "对话", "会话")
 _NON_MANAGEMENT_CHAT_TERMS = (
     "聊天机器人",
@@ -46,26 +41,88 @@ _AMBIGUOUS_MANAGEMENT_CUES = (
     "聊天管理",
     "聊天操作",
 )
+_OUTER_QUOTE_PAIRS = (
+    ("“", "”"),
+    ("‘", "’"),
+    ("「", "」"),
+    ("『", "』"),
+    ("《", "》"),
+    ('"', '"'),
+    ("'", "'"),
+)
+_LIST_REQUEST_PATTERNS = (
+    re.compile(r"(?:有哪些|哪些)(?:聊天|对话|会话)$"),
+    re.compile(
+        r"(?:列出|显示|查看|看看)[^，。！？]{0,12}"
+        r"(?:聊天|对话|会话)(?:列表)?$"
+    ),
+    re.compile(r"(?:聊天|对话|会话)列表(?:是什么|有哪些)?$"),
+)
+_CURRENT_REQUEST_PATTERNS = (
+    re.compile(
+        r"^(?:请问|请|告诉我|查一下|查看)?(?:我)?"
+        r"(?:现在|目前)?(?:的)?(?:当前)?(?:聊天|对话)"
+        r"(?:是什么|是哪个|呢)?$"
+    ),
+    re.compile(
+        r"^(?:请问|请|告诉我|查一下|查看)?(?:我)?"
+        r"(?:现在|目前)?(?:的)?(?:当前)?(?:是)?(?:哪个|什么)"
+        r"(?:聊天|对话)(?:呢)?$"
+    ),
+    re.compile(
+        r"^(?:请问|请|告诉我|查一下|查看)?(?:我)?"
+        r"(?:现在|目前)?在(?:哪个|什么)(?:聊天|对话)"
+        r"(?:里|中)?(?:呢)?$"
+    ),
+)
 
 
 def _strip_trailing_punctuation(value: str) -> str:
     return value.strip().rstrip(_PUNCTUATION).strip()
 
 
-def _clean_title(value: str | None) -> str | None:
+def _strip_matching_quotes(value: str) -> tuple[str, bool]:
+    title = value.strip()
+    stripped = False
+    while len(title) >= 2:
+        matched = False
+        for left, right in _OUTER_QUOTE_PAIRS:
+            if title.startswith(left) and title.endswith(right):
+                inner = title[len(left) : -len(right)].strip()
+                if inner:
+                    title = inner
+                    stripped = True
+                    matched = True
+                    break
+        if not matched:
+            break
+    return title, stripped
+
+
+def _clean_explicit_title(value: str | None) -> str | None:
+    """Clean an explicitly delimited title without removing its words."""
     if value is None:
         return None
     title = _strip_trailing_punctuation(value)
+    title, _stripped = _strip_matching_quotes(title)
+    title = _strip_trailing_punctuation(title)
+    return title[:200] or None
+
+
+def _clean_title(value: str | None) -> str | None:
+    """Clean a title extracted from a natural-language wrapper phrase."""
+    if value is None:
+        return None
+    title = _strip_trailing_punctuation(value)
+    title, quoted = _strip_matching_quotes(title)
+    if quoted:
+        return title[:200] or None
     title = re.sub(
         r"^(?:请|帮我|把|将|我想|我要|想|一个|专门|用来|用于|讨论|关于|研究|的)+",
         "",
         title,
     ).strip()
-    title = re.sub(
-        r"(?:的聊天|的对话|聊天|对话|会话|吧|呢)+$",
-        "",
-        title,
-    ).strip()
+    title = re.sub(r"(?:吧|呢)+$", "", title).strip()
     return title[:200] or None
 
 
@@ -77,6 +134,19 @@ def _extract_after(text: str, pattern: str) -> str | None:
 
 
 def _extract_create_title(text: str) -> str | None:
+    quoted = re.search(
+        r"(?:标题为|标题是|标题[：:])\s*"
+        r"[“\"「『‘'](?P<value>[^”\"」』’']+)[”\"」』’']",
+        text,
+    )
+    if quoted is not None:
+        return _clean_explicit_title(quoted.group("value"))
+    explicit = _extract_after(
+        text,
+        r"(?:标题为|标题是|标题[：:])\s*(?P<value>.+)$",
+    )
+    if explicit is not None:
+        return _clean_explicit_title(explicit)
     title = _extract_after(
         text,
         r"(?:新建|新开|创建|另外开|再开|开一个)(?:一个)?"
@@ -117,7 +187,18 @@ def _extract_rename_title(text: str) -> str | None:
         r"(?:改名为|改名成|重命名为|重命名成|命名为|改名|重命名|命名)"
         r"(?P<value>.+)$",
     )
-    return _clean_title(title)
+    return _clean_explicit_title(title)
+
+
+def _is_current_query(text: str) -> bool:
+    return any(
+        pattern.fullmatch(text)
+        for pattern in _CURRENT_REQUEST_PATTERNS
+    )
+
+
+def _is_list_query(text: str) -> bool:
+    return any(pattern.search(text) for pattern in _LIST_REQUEST_PATTERNS)
 
 
 def parse_conversation_management_intent(
@@ -133,62 +214,28 @@ def parse_conversation_management_intent(
     has_chat_word = any(
         word in chat_detection_text for word in _CHAT_WORDS
     )
-    has_management_word = any(
-        word in normalized for word in _MANAGEMENT_WORDS
-    )
     has_ambiguous_cue = any(
         cue in normalized for cue in _AMBIGUOUS_MANAGEMENT_CUES
     )
-    if not has_management_word:
-        if has_ambiguous_cue:
-            return ConversationManagementIntent(
-                action="clarify",
-                clarification=(
-                    "请明确你要创建、切换、重命名、归档还是恢复聊天，"
-                    "也可使用 /help 查看命令。"
-                ),
-            )
-        return None
-    if not has_chat_word:
-        return None
 
-    create = any(
-        word in normalized
-        for word in ("新建", "新开", "创建", "另外开", "再开", "开一个")
-    )
-    switch = any(
-        word in normalized
-        for word in ("切换", "切到", "回到", "返回", "打开", "进入")
-    )
+    create = any(word in normalized for word in _CREATE_WORDS)
+    switch = any(word in normalized for word in _SWITCH_WORDS)
     restore = "恢复" in normalized and (
         "归档" in normalized or "之前" in normalized
     )
     archive = "归档" in normalized and not restore
-    rename = any(
-        word in normalized for word in ("改名", "重命名", "命名")
-    )
-    list_requested = any(
-        word in normalized
-        for word in ("有哪些", "列出", "查看", "看看", "显示")
-    ) and not any((create, switch, restore, archive, rename))
+    rename = any(word in normalized for word in _RENAME_WORDS)
+    has_other_action = any((create, switch, restore, archive, rename))
     current_requested = (
-        any(
-            phrase in normalized
-            for phrase in (
-                "当前是哪个聊天",
-                "当前是哪个对话",
-                "现在在哪个聊天",
-                "现在在哪个对话",
-                "当前聊天",
-                "当前对话",
-            )
-        )
-        and not any((create, switch, restore, archive, rename, list_requested))
+        _is_current_query(normalized)
+        and not has_other_action
     )
-    help_requested = any(
-        word in normalized
-        for word in ("帮助", "怎么用", "有什么命令", "命令列表")
+    list_requested = (
+        _is_list_query(normalized)
+        and not has_other_action
+        and not current_requested
     )
+    help_requested = any(word in normalized for word in _HELP_WORDS)
 
     selected = [
         name
@@ -204,6 +251,18 @@ def parse_conversation_management_intent(
         )
         if enabled
     ]
+    if not selected:
+        if has_ambiguous_cue:
+            return ConversationManagementIntent(
+                action="clarify",
+                clarification=(
+                    "请明确你要创建、切换、重命名、归档还是恢复聊天，"
+                    "也可使用 /help 查看命令。"
+                ),
+            )
+        return None
+    if not has_chat_word:
+        return None
     if len(selected) > 1 and not (restore and switch):
         return ConversationManagementIntent(
             action="clarify",
@@ -264,9 +323,4 @@ def parse_conversation_management_intent(
             action="switch",
             selector=selector,
         )
-    return ConversationManagementIntent(
-        action="clarify",
-        clarification=(
-            "无法确定要执行的聊天操作，请使用 /help 查看支持的命令。"
-        ),
-    )
+    return None
