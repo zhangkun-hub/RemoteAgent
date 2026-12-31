@@ -1021,7 +1021,7 @@ _FINAL_ANSWER_UNSET = object()
 
 def _task(
     task_id: str,
-    project_id: str,
+    project_id: str | None,
     session_id: str,
     description: str,
     *,
@@ -1094,6 +1094,101 @@ def _approval(
         "requested_by": "user-1",
         "reviewed_by": None,
         "request_details": details,
+        "decision_details": None,
+        "created_at": "2026-12-19T12:00:00Z",
+        "reviewed_at": None,
+    }
+
+
+def _hpc_dmrg_approval(
+    approval_id: str,
+    task_id: str,
+    description: str,
+    *,
+    hpc: dict | None = None,
+) -> dict:
+    artifact_hashes = {
+        "params.json": "1" * 64,
+        "spec.json": "2" * 64,
+        "run.sbatch": "3" * 64,
+    }
+    hpc_details = {
+        "schema_version": 1,
+        "task_id": task_id,
+        "job_name": "ra-1234567890abcdef12345678",
+        "remote_root": "/share/home/zhangkun/RemoteAgent",
+        "binary": {
+            "path": "/share/home/zhangkun/DMRGtJModel/build/dmrg",
+            "sha256": "a" * 64,
+        },
+        "resources": {
+            "partition": "256G56c",
+            "nodes": 1,
+            "ntasks": 1,
+            "cpus_per_task": 1,
+            "memory_gb": 1,
+            "time_minutes": 1,
+        },
+        "run_spec": {
+            "schema_version": 1,
+            "geometry": "HoneycombXC",
+            "lx": 2,
+            "ly": 2,
+            "t": 0.3,
+            "t2": 0.01,
+            "j": 0.1,
+            "j2": 0.01,
+            "phi": 0.0,
+            "mu": 0.0,
+            "num_hole": 0,
+            "sweeps": 1,
+            "dmin": 1,
+            "dmax": 1,
+            "cutoff": 1e-9,
+            "lanczos_error": 1e-9,
+            "max_lanczos_iter": 70,
+            "threads": 1,
+            "noise": [0.0],
+            "perturbation": 0.0,
+            "bond_singlet_pair_perturbation": 0.0,
+            "wavelength": 4,
+            "complex_init_eps": 0.0,
+            "complex_init_seed": 12345,
+            "bond_dimensions": None,
+        },
+        "paths": {
+            "workdir": f"/share/home/zhangkun/RemoteAgent/work/{task_id}/job",
+            "script": f"/share/home/zhangkun/RemoteAgent/work/{task_id}/run.sbatch",
+            "stdout": f"/share/home/zhangkun/RemoteAgent/work/{task_id}/logs/stdout.log",
+            "stderr": f"/share/home/zhangkun/RemoteAgent/work/{task_id}/logs/stderr.log",
+        },
+        "artifact_sha256": artifact_hashes,
+    }
+    if hpc is not None:
+        hpc_details = hpc
+    return {
+        "id": approval_id,
+        "task_id": task_id,
+        "approval_type": "task_execution",
+        "status": "pending",
+        "requested_by": "user-1",
+        "reviewed_by": None,
+        "request_details": {
+            "task_type": "hpc_dmrg",
+            "description": description,
+            "project_id": None,
+            "workspace_scope": "conversation",
+            "policy": {
+                "risk": "high",
+                "approval_scope": "owner",
+                "rule_id": "hpc_slurm_execution",
+                "rule_version": "policy-rules-1",
+                "operation_type": "hpc.slurm.execute",
+                "adapter_type": "hpc_slurm",
+                "execution_profile_id": "hpc.sustech.slurm",
+            },
+            "hpc": hpc_details,
+        },
         "decision_details": None,
         "created_at": "2026-12-19T12:00:00Z",
         "reviewed_at": None,
@@ -3070,6 +3165,295 @@ def test_pending_approvals_render_policy_and_missing_policy_safely():
     approval_url = result["calls"][2]["url"]
     assert approval_url == "/api/approvals?status=pending&offset=0&limit=100"
     assert "task_id=" not in approval_url
+
+
+def test_hpc_dmrg_approval_renders_complete_review_metadata_and_copy():
+    approval = _hpc_dmrg_approval(
+        "approval-hpc",
+        "task-hpc",
+        "HPC DMRG staging review",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _approvals_response([approval]),
+        ],
+        """
+        const e = test.elements;
+        const walk = (node) => [
+          node,
+          ...(node.children || []).flatMap(walk),
+        ];
+        const button = walk(e["approval-list"]).find(
+          (item) =>
+            item.getAttribute("aria-label") === "复制binary SHA256",
+        );
+        if (!button) {
+          throw new Error("binary SHA256 copy button missing");
+        }
+        button.dispatch("click");
+        await test.sleep(0);
+        await test.sleep(0);
+        return {
+          label: button.getAttribute("aria-label"),
+          clipboardCalls: test.clipboardCalls.slice(),
+        };
+        """,
+    )
+
+    text = result["snapshot"]["approvalListText"]
+    assert "HPC DMRG 执行审查" in text
+    assert "task_type：hpc_dmrg" in text
+    assert "geometry： HoneycombXC" in text
+    assert "lx： 2" in text
+    assert "ly： 2" in text
+    assert "sweeps： 1" in text
+    assert "dmin： 1" in text
+    assert "dmax： 1" in text
+    assert "noise： [0]" in text
+    assert "bond_dimensions： null" in text
+    assert "partition： 256G56c" in text
+    assert "cpus_per_task： 1" in text
+    assert "memory_gb： 1" in text
+    assert "time_minutes： 1" in text
+    assert "binary 路径： /share/home/zhangkun/DMRGtJModel/build/dmrg" in text
+    assert f"binary SHA256： {'a' * 64}" in text
+    assert f"params.json SHA256： {'1' * 64}" in text
+    assert f"spec.json SHA256： {'2' * 64}" in text
+    assert f"run.sbatch SHA256： {'3' * 64}" in text
+    assert "Slurm job_name： ra-1234567890abcdef12345678" in text
+    assert (
+        "workdir： /share/home/zhangkun/RemoteAgent/work/task-hpc/job"
+        in text
+    )
+    assert (
+        "script： /share/home/zhangkun/RemoteAgent/work/task-hpc/run.sbatch"
+        in text
+    )
+    assert (
+        "stdout： /share/home/zhangkun/RemoteAgent/work/task-hpc/logs/stdout.log"
+        in text
+    )
+    assert (
+        "stderr： /share/home/zhangkun/RemoteAgent/work/task-hpc/logs/stderr.log"
+        in text
+    )
+    assert result["result"] == {
+        "label": "复制binary SHA256",
+        "clipboardCalls": ["a" * 64],
+    }
+    assert result["snapshot"]["approvalMessage"] == "已复制binary SHA256。"
+
+
+def test_hpc_dmrg_approval_missing_fields_render_missing_without_defaults():
+    partial = _hpc_dmrg_approval(
+        "approval-partial",
+        "task-partial",
+        "Partial HPC metadata",
+        hpc={
+            "run_spec": {"geometry": "HoneycombXC"},
+            "artifact_sha256": {"params.json": "9" * 64},
+        },
+    )
+    absent = _hpc_dmrg_approval(
+        "approval-absent",
+        "task-absent",
+        "Missing HPC metadata",
+    )
+    absent["request_details"].pop("hpc")
+
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _approvals_response([partial, absent]),
+        ]
+    )
+
+    assert result["snapshot"]["approvalListCount"] == 2
+    text = result["snapshot"]["approvalListText"]
+    assert "geometry： HoneycombXC" in text
+    assert "HPC 执行元数据缺失" in text
+    assert "partition： 缺失" in text
+    assert "binary SHA256： 缺失" in text
+    assert "spec.json SHA256： 缺失" in text
+    assert "workdir： 缺失" in text
+    assert f"params.json SHA256： {'9' * 64}" in text
+    assert "256G56c" not in text
+    assert "a" * 64 not in text
+    assert "undefined" not in text
+    assert "[object Object]" not in text
+
+
+def test_non_hpc_approval_keeps_existing_display_without_hpc_panel():
+    approval = _approval(
+        "approval-generic",
+        "task-generic",
+        "Ordinary approval",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _approvals_response([approval]),
+        ]
+    )
+
+    text = result["snapshot"]["approvalListText"]
+    assert "Ordinary approval" in text
+    assert "规则：generic_agent_prompt (policy-rules-1)" in text
+    assert "HPC DMRG 执行审查" not in text
+
+
+def test_projectless_hpc_approval_refreshes_task_and_keeps_formal_csrf_post():
+    task = _task(
+        "task-hpc",
+        None,
+        "session-hpc",
+        "HPC DMRG staging review",
+        status="queued",
+    )
+    task["agent_type"] = None
+    task["task_type"] = "hpc_dmrg"
+    approval = _hpc_dmrg_approval(
+        "approval-hpc",
+        "task-hpc",
+        "HPC DMRG staging review",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me("csrf-hpc-approve"),
+            _projects_response([]),
+            _approvals_response([approval]),
+            _json_response(200, {**approval, "status": "approved"}),
+            _json_response(200, task),
+            _approvals_response([]),
+        ],
+        """
+        const e = test.elements;
+        const approval = e["approval-list"].children[0];
+        approval.children[1].children[2].children[0].dispatch("click");
+        await test.waitFor(
+          () => e["approval-message"].textContent.includes("等待 Worker"),
+          "projectless approval completion",
+        );
+        return true;
+        """,
+    )
+
+    assert result["snapshot"]["approvalMessage"] == (
+        "已批准，任务已进入队列，等待 Worker 执行。"
+    )
+    assert "任务状态刷新失败" not in result["snapshot"]["approvalMessage"]
+    posts = [
+        call
+        for call in result["calls"]
+        if call["url"] == "/api/approvals/approval-hpc/approve"
+    ]
+    assert len(posts) == 1
+    assert posts[0]["method"] == "POST"
+    assert posts[0]["headers"]["X-CSRF-Token"] == "csrf-hpc-approve"
+    assert json.loads(posts[0]["body"]) == {}
+
+
+def test_projectless_task_still_rejects_other_invalid_required_fields():
+    invalid_task = _task(
+        "task-hpc",
+        None,
+        "session-hpc",
+        "Invalid task response",
+        status="queued",
+    )
+    invalid_task["session_id"] = 123
+    approval = _hpc_dmrg_approval(
+        "approval-hpc",
+        "task-hpc",
+        "Invalid task response",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _approvals_response([approval]),
+            _json_response(200, {**approval, "status": "approved"}),
+            _json_response(200, invalid_task),
+            _approvals_response([]),
+        ],
+        """
+        const e = test.elements;
+        e["approval-list"].children[0].children[1].children[2].children[0].dispatch(
+          "click",
+        );
+        await test.waitFor(
+          () =>
+            e["approval-message"].textContent.includes(
+              "任务状态刷新失败",
+            ),
+          "invalid task rejection",
+        );
+        return true;
+        """,
+    )
+
+    assert (
+        result["snapshot"]["approvalMessage"]
+        == "审批已提交，但任务状态刷新失败。"
+    )
+
+
+def test_approval_opens_projectless_hpc_task_detail():
+    task = _task(
+        "task-hpc",
+        None,
+        "session-hpc",
+        "HPC DMRG staging review",
+    )
+    task["agent_type"] = None
+    task["task_type"] = "hpc_dmrg"
+    approval = _hpc_dmrg_approval(
+        "approval-hpc",
+        "task-hpc",
+        "HPC DMRG staging review",
+    )
+    result = _run_frontend(
+        [
+            _authenticated_me(),
+            _projects_response([]),
+            _approvals_response([approval]),
+            _json_response(200, task),
+            _json_response(
+                200,
+                [_event(1, "task.created", task_id="task-hpc")],
+            ),
+        ],
+        """
+        const e = test.elements;
+        const walk = (node) => [
+          node,
+          ...(node.children || []).flatMap(walk),
+        ];
+        const button = walk(e["approval-list"]).find(
+          (item) => item.textContent === "查看关联任务",
+        );
+        if (!button) {
+          throw new Error("associated task button missing");
+        }
+        button.dispatch("click");
+        await test.waitFor(
+          () =>
+            e["task-detail-load-status"].dataset.state === "ready" &&
+            e["task-events-status"].dataset.state === "ready",
+          "projectless task detail",
+        );
+        return true;
+        """,
+    )
+
+    detail = result["snapshot"]["taskDetailBodyText"]
+    assert "Projectless（无项目）" in detail
+    assert "hpc_dmrg" in detail
+    assert "task-hpc" in detail
 
 
 def test_approval_list_error_retry_and_pagination_deduplicate_ids():

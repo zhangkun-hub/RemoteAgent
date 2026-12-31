@@ -603,7 +603,8 @@
       value &&
       typeof value === "object" &&
       typeof value.id === "string" &&
-      typeof value.project_id === "string" &&
+      (value.project_id === null ||
+        typeof value.project_id === "string") &&
       typeof value.session_id === "string" &&
       typeof value.task_type === "string" &&
       typeof value.description === "string" &&
@@ -1391,7 +1392,13 @@
         createTextElement(
           "p",
           "resource-meta path",
-          `项目：${project ? project.name : task.project_id}`,
+          `项目：${
+            task.project_id === null
+              ? "Projectless（无项目）"
+              : project
+                ? project.name
+                : task.project_id
+          }`,
         ),
       );
       main.appendChild(
@@ -2939,9 +2946,11 @@
     grid.appendChild(
       createDetailRow(
         "项目",
-        project
-          ? `${project.name} (${task.project_id})`
-          : task.project_id,
+        task.project_id === null
+          ? "Projectless（无项目）"
+          : project
+            ? `${project.name} (${task.project_id})`
+            : task.project_id,
       ),
     );
     grid.appendChild(
@@ -3823,6 +3832,202 @@
     }
   }
 
+  async function copyApprovalValue(text, label) {
+    const clipboard =
+      typeof navigator !== "undefined" && navigator
+        ? navigator.clipboard
+        : null;
+    if (!clipboard || typeof clipboard.writeText !== "function") {
+      setMessage(
+        elements.approvalMessage,
+        "当前浏览器不支持自动复制，请手动选择文本复制。",
+        "error",
+      );
+      return;
+    }
+    try {
+      await clipboard.writeText(text);
+      setMessage(elements.approvalMessage, `已复制${label}。`, "success");
+    } catch (_error) {
+      setMessage(
+        elements.approvalMessage,
+        "复制失败，请手动选择文本复制。",
+        "error",
+      );
+    }
+  }
+
+  function createApprovalCopyButton(text, label) {
+    const button = createTextElement(
+      "button",
+      "copy-button secondary-button compact-button",
+      "复制",
+    );
+    button.type = "button";
+    button.setAttribute("aria-label", `复制${label}`);
+    button.addEventListener("click", () => {
+      copyApprovalValue(text, label);
+    });
+    return button;
+  }
+
+  function hpcApprovalRawValue(record, key) {
+    if (!isRecord(record) || !hasOwn(record, key)) {
+      return undefined;
+    }
+    return record[key];
+  }
+
+  function formatHpcApprovalValue(record, key, { allowNull = false } = {}) {
+    const value = hpcApprovalRawValue(record, key);
+    if (value === undefined) {
+      return "缺失";
+    }
+    if (value === null) {
+      return allowNull ? "null" : "缺失";
+    }
+    if (typeof value === "string") {
+      return value.trim() ? value : "缺失";
+    }
+    if (typeof value === "number") {
+      return Number.isFinite(value) ? String(value) : "缺失";
+    }
+    if (typeof value === "boolean") {
+      return String(value);
+    }
+    try {
+      const serialized = JSON.stringify(value);
+      return serialized === undefined ? "缺失" : serialized;
+    } catch (_error) {
+      return "缺失";
+    }
+  }
+
+  function appendHpcApprovalRow(
+    list,
+    label,
+    record,
+    key,
+    { allowNull = false, copy = false } = {},
+  ) {
+    const entry = document.createElement("div");
+    entry.appendChild(createTextElement("dt", "", `${label}：`));
+    entry.appendChild(
+      createTextElement(
+        "dd",
+        "",
+        formatHpcApprovalValue(record, key, { allowNull }),
+      ),
+    );
+    const rawValue = hpcApprovalRawValue(record, key);
+    if (copy && isNonEmptyString(rawValue)) {
+      entry.appendChild(createApprovalCopyButton(rawValue, label));
+    }
+    list.appendChild(entry);
+  }
+
+  function appendHpcApprovalGroup(panel, title, rows) {
+    panel.appendChild(
+      createTextElement("h4", "detail-content-title", title),
+    );
+    const list = createTextElement("dl", "resource-meta");
+    for (const [label, record, key, options = {}] of rows) {
+      appendHpcApprovalRow(list, label, record, key, options);
+    }
+    panel.appendChild(list);
+  }
+
+  function createHpcApprovalReview(details) {
+    const hpcSource = details.hpc;
+    const hpc = isRecord(hpcSource) ? hpcSource : {};
+    const runSpec = isRecord(hpc.run_spec) ? hpc.run_spec : {};
+    const resources = isRecord(hpc.resources) ? hpc.resources : {};
+    const binary = isRecord(hpc.binary) ? hpc.binary : {};
+    const paths = isRecord(hpc.paths) ? hpc.paths : {};
+    const artifacts = isRecord(hpc.artifact_sha256)
+      ? hpc.artifact_sha256
+      : {};
+
+    const panel = createTextElement("section", "approval-policy");
+    panel.appendChild(
+      createTextElement("h4", "detail-content-title", "HPC DMRG 执行审查"),
+    );
+    panel.appendChild(
+      createTextElement(
+        "p",
+        "resource-meta",
+        `task_type：${formatHpcApprovalValue(details, "task_type")}`,
+      ),
+    );
+    if (!isRecord(hpcSource)) {
+      panel.appendChild(
+        createTextElement("p", "resource-error", "HPC 执行元数据缺失"),
+      );
+    }
+
+    appendHpcApprovalGroup(panel, "DMRG 参数", [
+      ["geometry", runSpec, "geometry"],
+      ["schema_version", runSpec, "schema_version"],
+      ["lx", runSpec, "lx"],
+      ["ly", runSpec, "ly"],
+      ["t", runSpec, "t"],
+      ["t2", runSpec, "t2"],
+      ["j", runSpec, "j"],
+      ["j2", runSpec, "j2"],
+      ["phi", runSpec, "phi"],
+      ["mu", runSpec, "mu"],
+      ["num_hole", runSpec, "num_hole"],
+      ["sweeps", runSpec, "sweeps"],
+      ["dmin", runSpec, "dmin"],
+      ["dmax", runSpec, "dmax"],
+      ["cutoff", runSpec, "cutoff"],
+      ["lanczos_error", runSpec, "lanczos_error"],
+      ["max_lanczos_iter", runSpec, "max_lanczos_iter"],
+      ["threads", runSpec, "threads"],
+      ["noise", runSpec, "noise"],
+      ["perturbation", runSpec, "perturbation"],
+      [
+        "bond_singlet_pair_perturbation",
+        runSpec,
+        "bond_singlet_pair_perturbation",
+      ],
+      ["wavelength", runSpec, "wavelength"],
+      ["complex_init_eps", runSpec, "complex_init_eps"],
+      ["complex_init_seed", runSpec, "complex_init_seed"],
+      ["bond_dimensions", runSpec, "bond_dimensions", { allowNull: true }],
+    ]);
+
+    appendHpcApprovalGroup(panel, "资源参数", [
+      ["partition", resources, "partition"],
+      ["nodes", resources, "nodes"],
+      ["ntasks", resources, "ntasks"],
+      ["cpus_per_task", resources, "cpus_per_task"],
+      ["memory_gb", resources, "memory_gb"],
+      ["time_minutes", resources, "time_minutes"],
+    ]);
+
+    appendHpcApprovalGroup(panel, "执行环境", [
+      ["binary 路径", binary, "path"],
+      ["binary SHA256", binary, "sha256", { copy: true }],
+    ]);
+
+    appendHpcApprovalGroup(panel, "Artifact SHA256", [
+      ["params.json SHA256", artifacts, "params.json", { copy: true }],
+      ["spec.json SHA256", artifacts, "spec.json", { copy: true }],
+      ["run.sbatch SHA256", artifacts, "run.sbatch", { copy: true }],
+    ]);
+
+    appendHpcApprovalGroup(panel, "远端执行位置", [
+      ["Slurm job_name", hpc, "job_name"],
+      ["workdir", paths, "workdir"],
+      ["script", paths, "script"],
+      ["stdout", paths, "stdout"],
+      ["stderr", paths, "stderr"],
+    ]);
+
+    return panel;
+  }
+
   function createFileOperationReview(details) {
     if (
       !Array.isArray(details.file_operations) ||
@@ -3932,6 +4137,9 @@
         );
       }
 
+      if (details.task_type === "hpc_dmrg") {
+        main.appendChild(createHpcApprovalReview(details));
+      }
       const fileOperationReview = createFileOperationReview(details);
       if (fileOperationReview) {
         main.appendChild(fileOperationReview);
